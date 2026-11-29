@@ -1,0 +1,11 @@
+axion-bench baseline
+schema: 1
+commit: 05b65bf3e2a165f8483be31b19f23c13a8ea0044  rustc: rustc 1.100.0 (0ef1bc386 2026-11-09) (Arch Linux rust 1:1.100.0-1)
+host: m70q-gen5 (linux x86_64, 4 CPUs, kernel 7.3.6-arch1-1)
+config: clients=8 ticks=240 warmup=32 pings=96 chat/client=2 move/client=2 runs=3
+status-ping RTT ns: p50=9937 p99=16473 max=20667 samples=288
+tick ns (median of per-run percentiles): p50=48260 p99=57038 max=86970 samples=624
+baseline p99: n/a (baseline run)
+allocations (status/setup/tick): 2988/915/958167 calls, 28416 bytes live in tick section
+rss: 2859008 bytes  bytes_processed=1238880 frames_processed=184608
+scope: loopback status TCP plus in-process synthetic client workload; not the axion-server tick loop

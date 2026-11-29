@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "generated_at_unix_secs": 1795993697,
+  "mode": "baseline",
+  "config": {
+    "clients": 8, "ticks": 240, "warmup_ticks": 32, "pings": 96,
+    "chat_per_client": 2, "movement_per_client": 2, "runs": 3, "compression_threshold": 256,
+    "bind": "127.0.0.1:0"
+  },
+  "environment": {
+    "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Arch Linux rust 1:1.100.0-1)",
+    "commit": "05b65bf3e2a165f8483be31b19f23c13a8ea0044",
+    "host": "m70q-gen5",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu_count": 4,
+    "kernel": "7.3.6-arch1-1",
+    "page_size": 4096
+  },
+  "status_ping": {
+    "samples": 288, "p50_ns": 9937, "p99_ns": 16473, "max_ns": 20667
+  },
+  "tick": {
+    "samples": 624, "p50_ns": 48260, "p99_ns": 57038, "max_ns": 86970,
+    "aggregation": "median of per-run percentiles", "max_of_runs_ns": 86970
+  },
+  "allocations": {
+    "status": {"allocs": 2988, "reallocs": 15, "deallocs": 2985, "live_bytes": 4608},
+    "setup": {"allocs": 915, "reallocs": 72, "deallocs": 888, "live_bytes": 1872},
+    "tick": {"allocs": 958167, "reallocs": 57708, "deallocs": 958140, "live_bytes": 28416}
+  },
+  "rss_bytes": 2859008,
+  "bytes_processed": 1238880,
+  "frames_processed": 184608,
+  "scope": "loopback status TCP plus in-process synthetic client workload; not the axion-server tick loop"
+}
