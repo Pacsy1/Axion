@@ -10,6 +10,7 @@ pub mod player;
 pub mod plugins;
 pub mod server;
 pub mod state;
+pub mod world;
 
 pub use config::ServerConfig;
 pub use plugins::{LoadedPlugin, PluginManager};

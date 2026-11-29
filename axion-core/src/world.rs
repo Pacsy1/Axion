@@ -1,0 +1,1380 @@
+//! In-memory chunk model and 26.3 `map_chunk` section encoding.
+//!
+//! This module is deliberately dependency-free apart from `axion-protocol`: it uses
+//! flat `Vec<i32>` arrays for block states and biome holder ids, so a section is one
+//! contiguous allocation per array rather than one heap object per block.
+//!
+//! Dimension sizes and biome holder ids come from the vendored 26.3 registry blob
+//! (no JSON is parsed at runtime). The block-state table is a curated subset of the
+//! 26.3 state registry: the configuration registries do not contain block states,
+//! so a full generated table remains a follow-up (§4 of `TODO.md`). Unknown state
+//! ids are rejected instead of being silently accepted or causing a panic.
+//!
+//! Wire layout follows the modern paletted-container encoding:
+//!
+//! ```text
+//! bits: varint
+//! if bits == 0: value: varint
+//! else if bits <= 8: palette_len: varint, palette: varint[], data_len: varint, data: i64[]
+//! else (direct ids): data_len: varint, data: i64[]
+//! ```
+//!
+//! Data longs are little-endian bit streams written as big-endian `i64` values.
+
+use std::fmt;
+
+use axion_protocol::codec::{Cursor, DecodeError, Result as DecodeResult, Writer};
+use axion_protocol::packets::{PROTOCOL_VERSION, VERSION_NAME};
+use axion_protocol::registries::registry;
+
+// These constants only describe protocol 777 / 26.3. A future protocol version must
+// be added as a new table rather than silently reusing these ids.
+const _: () = assert!(PROTOCOL_VERSION == 777);
+const _: () = assert!(VERSION_NAME.len() == 4);
+const _: () = assert!(
+    VERSION_NAME.as_bytes()[0] == b'2'
+        && VERSION_NAME.as_bytes()[1] == b'6'
+        && VERSION_NAME.as_bytes()[2] == b'.'
+        && VERSION_NAME.as_bytes()[3] == b'3'
+);
+
+/// Blocks in one 16x16x16 section.
+pub const BLOCKS_PER_SECTION: usize = 16 * 16 * 16;
+/// Biome cells in one section (one cell per 4x4x4 blocks).
+pub const BIOMES_PER_SECTION: usize = 4 * 4 * 4;
+/// Largest inline palette supported by the 26.3 container format.
+pub const MAX_INLINE_PALETTE: usize = 256;
+/// Bits used when block/biome ids are written directly instead of through a palette.
+pub const DIRECT_PALETTE_BITS: u8 = 15;
+/// Largest id representable with [`DIRECT_PALETTE_BITS`].
+pub const MAX_BLOCK_STATE_ID: i32 = (1 << DIRECT_PALETTE_BITS) - 1;
+/// Mapper id of the `world_surface` heightmap.
+pub const WORLD_SURFACE_MAPPER: i32 = 1;
+/// Mapper id of the `motion_blocking` heightmap.
+pub const MOTION_BLOCKING_MAPPER: i32 = 4;
+/// Number of columns in a heightmap (16x16).
+pub const HEIGHTMAP_COLUMNS: usize = 16 * 16;
+
+/// A dimension whose chunk geometry is known for protocol 777.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dimension {
+    /// `minecraft:overworld`.
+    Overworld,
+    /// `minecraft:overworld_caves` (same geometry as the overworld).
+    OverworldCaves,
+    /// `minecraft:the_nether`.
+    Nether,
+    /// `minecraft:the_end`.
+    End,
+}
+
+impl Dimension {
+    /// Registry holder id of `minecraft:overworld` in the vendored 26.3 blob.
+    pub const OVERWORLD_ID: usize = 0;
+    /// Registry holder id of `minecraft:overworld_caves` in the vendored 26.3 blob.
+    pub const OVERWORLD_CAVES_ID: usize = 1;
+    /// Registry holder id of `minecraft:the_end` in the vendored 26.3 blob.
+    pub const END_ID: usize = 2;
+    /// Registry holder id of `minecraft:the_nether` in the vendored 26.3 blob.
+    pub const NETHER_ID: usize = 3;
+
+    /// Resolves a dimension key, with or without the `minecraft:` prefix.
+    pub fn by_key(key: &str) -> Option<Self> {
+        let key = key.strip_prefix("minecraft:").unwrap_or(key);
+        match key {
+            "overworld" => Some(Self::Overworld),
+            "overworld_caves" => Some(Self::OverworldCaves),
+            "the_nether" | "nether" => Some(Self::Nether),
+            "the_end" | "end" => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    /// Returns the position of this dimension in `minecraft:dimension_type`.
+    pub const fn registry_index(self) -> usize {
+        match self {
+            Self::Overworld => Self::OVERWORLD_ID,
+            Self::OverworldCaves => Self::OVERWORLD_CAVES_ID,
+            Self::Nether => Self::NETHER_ID,
+            Self::End => Self::END_ID,
+        }
+    }
+
+    /// Returns the vertical geometry derived from the vendored registry data.
+    pub const fn info(self) -> DimensionInfo {
+        match self {
+            Self::Overworld | Self::OverworldCaves => DimensionInfo {
+                min_y: -64,
+                height: 384,
+                sections: 24,
+            },
+            Self::Nether | Self::End => DimensionInfo {
+                min_y: 0,
+                height: 256,
+                sections: 16,
+            },
+        }
+    }
+}
+
+/// Vertical geometry of a dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DimensionInfo {
+    /// Lowest legal block y coordinate.
+    pub min_y: i32,
+    /// Number of legal block y coordinates.
+    pub height: i32,
+    /// Number of 16-block sections in a column.
+    pub sections: usize,
+}
+
+impl DimensionInfo {
+    /// Highest legal block y coordinate.
+    pub const fn max_y(self) -> i32 {
+        self.min_y + self.height - 1
+    }
+}
+
+/// Identity of one chunk column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkKey {
+    /// Dimension containing the column.
+    pub dimension: Dimension,
+    /// Chunk x coordinate (not a block coordinate).
+    pub x: i32,
+    /// Chunk z coordinate (not a block coordinate).
+    pub z: i32,
+}
+
+impl ChunkKey {
+    /// Creates a chunk key.
+    pub const fn new(dimension: Dimension, x: i32, z: i32) -> Self {
+        Self { dimension, x, z }
+    }
+
+    /// Returns the vertical geometry for this key's dimension.
+    pub const fn info(self) -> DimensionInfo {
+        self.dimension.info()
+    }
+}
+
+/// Error returned when a numeric id is not in the curated 26.3 block-state table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownBlockState(pub i32);
+
+impl fmt::Display for UnknownBlockState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown 26.3 block state id {}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownBlockState {}
+
+/// A 26.3 block state id, resolved through the curated lookup table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockState(i32);
+
+impl BlockState {
+    /// `minecraft:air`, state id 0.
+    pub const AIR: Self = Self(0);
+    /// `minecraft:stone`, state id 1.
+    pub const STONE: Self = Self(1);
+    /// `minecraft:grass_block` (default `snowy=false`), state id 9.
+    pub const GRASS_BLOCK: Self = Self(9);
+    /// `minecraft:dirt`, state id 10.
+    pub const DIRT: Self = Self(10);
+    /// `minecraft:water` (default `level=0`), state id 86.
+    pub const WATER: Self = Self(86);
+
+    /// Returns the numeric state id used on the wire.
+    pub const fn id(self) -> i32 {
+        self.0
+    }
+
+    /// Whether this state is air.
+    pub const fn is_air(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether this state is water or lava (any level).
+    pub const fn is_fluid(self) -> bool {
+        matches!(self.0, 86..=117)
+    }
+
+    /// Returns the canonical key of a known state id.
+    pub fn key(self) -> Option<&'static str> {
+        BLOCK_STATES
+            .iter()
+            .find(|(_, id)| *id == self.0)
+            .map(|(key, _)| *key)
+    }
+
+    /// Looks up a state by key, with or without the `minecraft:` prefix.
+    ///
+    /// Default states are accepted under their plain block name; explicit
+    /// property variants are accepted when present in the table (for example
+    /// `minecraft:grass_block[snowy=true]`).
+    pub fn by_key(key: &str) -> Option<Self> {
+        let key = key.strip_prefix("minecraft:").unwrap_or(key);
+        BLOCK_STATES
+            .iter()
+            .find(|(candidate, _)| candidate.strip_prefix("minecraft:").unwrap_or(candidate) == key)
+            .map(|(_, id)| Self(*id))
+    }
+
+    /// Looks up a state by numeric id, rejecting ids outside the curated table.
+    pub fn from_id(id: i32) -> Option<Self> {
+        if id < 0 || id > MAX_BLOCK_STATE_ID {
+            return None;
+        }
+        BLOCK_STATES
+            .iter()
+            .any(|(_, known)| *known == id)
+            .then_some(Self(id))
+    }
+}
+
+impl TryFrom<i32> for BlockState {
+    type Error = UnknownBlockState;
+
+    fn try_from(id: i32) -> Result<Self, Self::Error> {
+        Self::from_id(id).ok_or(UnknownBlockState(id))
+    }
+}
+
+impl From<BlockState> for i32 {
+    fn from(state: BlockState) -> Self {
+        state.0
+    }
+}
+
+// Curated 26.3 block states (default state of each listed block, plus a few
+// common property variants). Ids match the 26.x block-state registry layout;
+// a generated full table is a later TODO item.
+static BLOCK_STATES: &[(&str, i32)] = &[
+    ("minecraft:air", 0),
+    ("minecraft:stone", 1),
+    ("minecraft:granite", 2),
+    ("minecraft:polished_granite", 3),
+    ("minecraft:diorite", 4),
+    ("minecraft:polished_diorite", 5),
+    ("minecraft:andesite", 6),
+    ("minecraft:polished_andesite", 7),
+    ("minecraft:grass_block[snowy=true]", 8),
+    ("minecraft:grass_block", 9),
+    ("minecraft:dirt", 10),
+    ("minecraft:coarse_dirt", 11),
+    ("minecraft:podzol", 13),
+    ("minecraft:cobblestone", 14),
+    ("minecraft:oak_planks", 15),
+    ("minecraft:spruce_planks", 16),
+    ("minecraft:birch_planks", 17),
+    ("minecraft:jungle_planks", 18),
+    ("minecraft:acacia_planks", 19),
+    ("minecraft:cherry_planks", 20),
+    ("minecraft:dark_oak_planks", 21),
+    ("minecraft:mangrove_planks", 26),
+    ("minecraft:bedrock", 85),
+    ("minecraft:water", 86),
+    ("minecraft:water[level=1]", 87),
+    ("minecraft:water[level=15]", 101),
+    ("minecraft:lava", 102),
+    ("minecraft:sand", 118),
+    ("minecraft:red_sand", 123),
+    ("minecraft:gravel", 124),
+    ("minecraft:gold_ore", 129),
+    ("minecraft:iron_ore", 131),
+    ("minecraft:coal_ore", 133),
+    ("minecraft:oak_log", 137),
+    ("minecraft:spruce_log", 140),
+    ("minecraft:birch_log", 143),
+    ("minecraft:oak_leaves", 279),
+    ("minecraft:spruce_leaves", 307),
+    ("minecraft:glass", 562),
+    ("minecraft:sandstone", 578),
+    ("minecraft:white_wool", 2293),
+    ("minecraft:dandelion", 2321),
+    ("minecraft:poppy", 2324),
+    ("minecraft:gold_block", 2338),
+    ("minecraft:iron_block", 2339),
+    ("minecraft:bricks", 2340),
+    ("minecraft:bookshelf", 2343),
+    ("minecraft:diamond_block", 5309),
+    ("minecraft:crafting_table", 5310),
+    ("minecraft:wheat", 5311),
+    ("minecraft:farmland", 5319),
+    ("minecraft:furnace", 5328),
+    ("minecraft:obsidian", 3369),
+    ("minecraft:torch", 3370),
+    ("minecraft:chest", 3988),
+    ("minecraft:ice", 6927),
+    ("minecraft:snow_block", 6928),
+    ("minecraft:clay", 6946),
+    ("minecraft:netherrack", 6997),
+    ("minecraft:soul_sand", 6998),
+    ("minecraft:glowstone", 7016),
+    ("minecraft:stone_bricks", 7754),
+    ("minecraft:mossy_stone_bricks", 7755),
+    ("minecraft:packed_mud", 7758),
+    ("minecraft:iron_bars", 7989),
+    ("minecraft:glass_pane", 8331),
+    ("minecraft:pumpkin", 8332),
+    ("minecraft:nether_bricks", 9334),
+    ("minecraft:end_stone", 9477),
+    ("minecraft:emerald_block", 9727),
+    ("minecraft:redstone_block", 11311),
+    ("minecraft:sea_lantern", 12892),
+    ("minecraft:hay_block", 12894),
+    ("minecraft:terracotta", 12912),
+    ("minecraft:coal_block", 12913),
+    ("minecraft:red_sandstone", 13247),
+    ("minecraft:purpur_block", 14712),
+    ("minecraft:end_stone_bricks", 14796),
+    ("minecraft:dirt_path", 14815),
+    ("minecraft:crimson_nylium", 20974),
+    ("minecraft:warped_nylium", 20957),
+    ("minecraft:blackstone", 21831),
+    ("minecraft:tuff", 23452),
+    ("minecraft:calcite", 24687),
+    ("minecraft:moss_block", 27862),
+    ("minecraft:mud", 27922),
+    ("minecraft:deepslate", 27924),
+    ("minecraft:cobbled_deepslate", 27926),
+    ("minecraft:polished_deepslate", 28337),
+];
+
+/// Resolves a biome holder id from the vendored `minecraft:worldgen/biome` registry.
+///
+/// The returned id is the index in the registry sent during configuration, which is
+/// the value used by 26.3 section biome containers and `chunk_biomes`.
+pub fn biome_id(key: &str) -> Option<i32> {
+    let key = key.strip_prefix("minecraft:").unwrap_or(key);
+    let registry = registry("minecraft:worldgen/biome")?;
+    registry
+        .entries
+        .iter()
+        .position(|entry| entry.key.strip_prefix("minecraft:").unwrap_or(entry.key) == key)
+        .and_then(|index| i32::try_from(index).ok())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainerKind {
+    Block,
+    Biome,
+}
+
+impl ContainerKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Block => "block state id",
+            Self::Biome => "biome id",
+        }
+    }
+
+    fn validate_id(self, id: i32) -> DecodeResult<()> {
+        let known = match self {
+            Self::Block => BlockState::from_id(id).is_some(),
+            Self::Biome => registry("minecraft:worldgen/biome")
+                .is_some_and(|biomes| id >= 0 && (id as usize) < biomes.entries.len()),
+        };
+        if known {
+            Ok(())
+        } else {
+            Err(DecodeError::InvalidValue(self.name()))
+        }
+    }
+}
+
+fn bits_needed(entries: usize) -> u8 {
+    let mut bits = 1;
+    while (1usize << bits) < entries {
+        bits += 1;
+    }
+    bits
+}
+
+fn bits_for_entries(entries: usize) -> u8 {
+    bits_needed(entries).min(8)
+}
+
+fn long_count(entries: usize, bits: u8) -> usize {
+    (entries * bits as usize + 63) / 64
+}
+
+fn pack_values(values: &[u32], bits: u8) -> Vec<i64> {
+    debug_assert!(bits > 0 && bits <= DIRECT_PALETTE_BITS);
+    let mask = (1u128 << bits) - 1;
+    let mut data = Vec::with_capacity(long_count(values.len(), bits));
+    let mut acc = 0u128;
+    let mut used = 0u32;
+    for &value in values {
+        acc |= (u128::from(value) & mask) << used;
+        used += u32::from(bits);
+        while used >= 64 {
+            data.push((acc as u64) as i64);
+            acc >>= 64;
+            used -= 64;
+        }
+    }
+    if used > 0 {
+        data.push((acc as u64) as i64);
+    }
+    data
+}
+
+fn unpack_values(data: &[i64], bits: u8, len: usize) -> DecodeResult<Vec<u32>> {
+    if bits == 0 || bits > DIRECT_PALETTE_BITS {
+        return Err(DecodeError::InvalidValue("palette bits"));
+    }
+    if data.len() != long_count(len, bits) {
+        return Err(DecodeError::InvalidValue("palette data length"));
+    }
+    let mask = (1u128 << bits) - 1;
+    let mut values = Vec::with_capacity(len);
+    let mut acc = 0u128;
+    let mut available = 0u32;
+    let mut next = 0usize;
+    for _ in 0..len {
+        while available < u32::from(bits) {
+            let long = *data
+                .get(next)
+                .ok_or(DecodeError::InvalidValue("palette data length"))?;
+            acc |= u128::from(long as u64) << available;
+            available += 64;
+            next += 1;
+        }
+        values.push((acc & mask) as u32);
+        acc >>= bits;
+        available -= u32::from(bits);
+    }
+    Ok(values)
+}
+
+fn encode_container(out: &mut Writer, values: &[i32], kind: ContainerKind) -> DecodeResult<()> {
+    for &value in values {
+        kind.validate_id(value)?;
+    }
+    let Some(&first) = values.first() else {
+        out.write_varint(0).write_varint(0);
+        return Ok(());
+    };
+    if values.iter().all(|&value| value == first) {
+        out.write_varint(0).write_varint(first);
+        return Ok(());
+    }
+
+    // Build the inline palette before writing anything: if it overflows, this
+    // container switches to direct ids without having emitted a partial palette.
+    let mut palette: Vec<i32> = Vec::new();
+    let mut indices = Vec::with_capacity(values.len());
+    for &value in values {
+        match palette.iter().position(|&entry| entry == value) {
+            Some(index) => indices.push(index as u32),
+            None if palette.len() < MAX_INLINE_PALETTE => {
+                indices.push(palette.len() as u32);
+                palette.push(value);
+            }
+            None => {
+                out.write_varint(i32::from(DIRECT_PALETTE_BITS));
+                let raw: Vec<u32> = values.iter().map(|&value| value as u32).collect();
+                let data = pack_values(&raw, DIRECT_PALETTE_BITS);
+                out.write_varint(data.len() as i32);
+                for long in data {
+                    out.write_i64(long);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let bits = bits_for_entries(palette.len());
+    out.write_varint(i32::from(bits));
+    out.write_varint(palette.len() as i32);
+    for entry in palette {
+        out.write_varint(entry);
+    }
+    let data = pack_values(&indices, bits);
+    out.write_varint(data.len() as i32);
+    for long in data {
+        out.write_i64(long);
+    }
+    Ok(())
+}
+
+fn decode_container(
+    cursor: &mut Cursor<'_>,
+    len: usize,
+    kind: ContainerKind,
+) -> DecodeResult<Vec<i32>> {
+    let bits = cursor.read_varint()?;
+    if bits == 0 {
+        let value = cursor.read_varint()?;
+        kind.validate_id(value)?;
+        return Ok(vec![value; len]);
+    }
+    if !(1..=i32::from(DIRECT_PALETTE_BITS)).contains(&bits) {
+        return Err(DecodeError::InvalidValue("palette bits"));
+    }
+    let bits = bits as u8;
+
+    let palette: Vec<i32> = if bits <= 8 {
+        let palette_len = cursor.read_varint()?;
+        if palette_len <= 0 || palette_len as usize > MAX_INLINE_PALETTE {
+            return Err(DecodeError::TooLarge {
+                limit: MAX_INLINE_PALETTE,
+            });
+        }
+        let mut entries = Vec::with_capacity(palette_len as usize);
+        for _ in 0..palette_len {
+            let id = cursor.read_varint()?;
+            kind.validate_id(id)?;
+            entries.push(id);
+        }
+        if bits < bits_for_entries(entries.len()) {
+            return Err(DecodeError::InvalidValue("palette bits"));
+        }
+        entries
+    } else {
+        Vec::new()
+    };
+
+    let longs = cursor.read_varint()?;
+    if longs < 0 || longs as usize != long_count(len, bits) {
+        return Err(DecodeError::InvalidValue("palette data length"));
+    }
+    let mut data = Vec::with_capacity(longs as usize);
+    for _ in 0..longs {
+        data.push(cursor.read_i64()?);
+    }
+    let entries = unpack_values(&data, bits, len)?;
+    if palette.is_empty() {
+        entries
+            .into_iter()
+            .map(|id| {
+                let id = id as i32;
+                kind.validate_id(id)?;
+                Ok(id)
+            })
+            .collect()
+    } else {
+        entries
+            .into_iter()
+            .map(|index| {
+                palette
+                    .get(index as usize)
+                    .copied()
+                    .ok_or(DecodeError::InvalidValue("palette index"))
+            })
+            .collect()
+    }
+}
+
+/// One 16x16x16 section of a chunk column.
+///
+/// Blocks are indexed as `y * 256 + z * 16 + x`; biome cells are indexed as
+/// `y * 16 + z * 4 + x`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkSection {
+    blocks: Vec<i32>,
+    biomes: Vec<i32>,
+}
+
+impl ChunkSection {
+    /// Creates an all-air section with one biome holder id in every cell.
+    pub fn new(default_biome: i32) -> Self {
+        Self {
+            blocks: vec![BlockState::AIR.id(); BLOCKS_PER_SECTION],
+            biomes: vec![default_biome; BIOMES_PER_SECTION],
+        }
+    }
+
+    /// Borrows the flat block-state array.
+    pub fn blocks(&self) -> &[i32] {
+        &self.blocks
+    }
+
+    /// Borrows the flat biome holder id array.
+    pub fn biomes(&self) -> &[i32] {
+        &self.biomes
+    }
+
+    /// Reads a block state at section-local coordinates (each 0..16).
+    pub fn block(&self, x: u8, y: u8, z: u8) -> DecodeResult<BlockState> {
+        let index = local_block_index(x, y, z)?;
+        Ok(BlockState(self.blocks[index]))
+    }
+
+    /// Writes a block state at section-local coordinates (each 0..16).
+    pub fn set_block(&mut self, x: u8, y: u8, z: u8, state: BlockState) -> DecodeResult<()> {
+        let index = local_block_index(x, y, z)?;
+        self.blocks[index] = state.id();
+        Ok(())
+    }
+
+    /// Reads a biome holder id at section-local cell coordinates (each 0..4).
+    pub fn biome(&self, x: u8, y: u8, z: u8) -> DecodeResult<i32> {
+        let index = local_biome_index(x, y, z)?;
+        Ok(self.biomes[index])
+    }
+
+    /// Writes a biome holder id at section-local cell coordinates (each 0..4).
+    pub fn set_biome(&mut self, x: u8, y: u8, z: u8, biome: i32) -> DecodeResult<()> {
+        let index = local_biome_index(x, y, z)?;
+        self.biomes[index] = biome;
+        Ok(())
+    }
+
+    /// Encodes counts, block container and biome container into `out`.
+    pub fn encode(&self, out: &mut Writer) -> DecodeResult<()> {
+        let non_air = self.blocks.iter().filter(|&&id| id != 0).count();
+        let fluids = self
+            .blocks
+            .iter()
+            .filter(|&&id| BlockState(id).is_fluid())
+            .count();
+        out.write_u16(non_air as u16).write_u16(fluids as u16);
+        encode_container(out, &self.blocks, ContainerKind::Block)?;
+        encode_container(out, &self.biomes, ContainerKind::Biome)
+    }
+
+    /// Decodes one section and verifies all lengths and ids.
+    pub fn decode(cursor: &mut Cursor<'_>) -> DecodeResult<Self> {
+        let non_air = cursor.read_u16()?;
+        let fluids = cursor.read_u16()?;
+        if fluids > non_air {
+            return Err(DecodeError::InvalidValue("fluid count"));
+        }
+        let blocks = decode_container(cursor, BLOCKS_PER_SECTION, ContainerKind::Block)?;
+        let biomes = decode_container(cursor, BIOMES_PER_SECTION, ContainerKind::Biome)?;
+        Ok(Self { blocks, biomes })
+    }
+}
+
+fn local_block_index(x: u8, y: u8, z: u8) -> DecodeResult<usize> {
+    if x >= 16 || y >= 16 || z >= 16 {
+        return Err(DecodeError::InvalidValue("section block coordinate"));
+    }
+    Ok(usize::from(y) * 256 + usize::from(z) * 16 + usize::from(x))
+}
+
+fn local_biome_index(x: u8, y: u8, z: u8) -> DecodeResult<usize> {
+    if x >= 4 || y >= 4 || z >= 4 {
+        return Err(DecodeError::InvalidValue("section biome coordinate"));
+    }
+    Ok(usize::from(y) * 16 + usize::from(z) * 4 + usize::from(x))
+}
+
+/// 26.3 heightmap entries for one column.
+///
+/// Values are absolute y coordinates; the wire encoding stores them offset by
+/// `min_y` with `ceil(log2(height + 1))` bits per column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeightmapSet {
+    min_y: i32,
+    height: i32,
+    world_surface: [i16; HEIGHTMAP_COLUMNS],
+    motion_blocking: [i16; HEIGHTMAP_COLUMNS],
+}
+
+impl HeightmapSet {
+    /// Creates zeroed heightmaps for `dimension`.
+    pub fn new(dimension: Dimension) -> Self {
+        let info = dimension.info();
+        Self {
+            min_y: info.min_y,
+            height: info.height,
+            world_surface: [0; HEIGHTMAP_COLUMNS],
+            motion_blocking: [0; HEIGHTMAP_COLUMNS],
+        }
+    }
+
+    /// Borrows the 256 `world_surface` values (indexed `z * 16 + x`).
+    pub fn world_surface(&self) -> &[i16; HEIGHTMAP_COLUMNS] {
+        &self.world_surface
+    }
+
+    /// Borrows the 256 `motion_blocking` values (indexed `z * 16 + x`).
+    pub fn motion_blocking(&self) -> &[i16; HEIGHTMAP_COLUMNS] {
+        &self.motion_blocking
+    }
+
+    /// Sets both heightmap values for one column coordinate.
+    pub fn set(
+        &mut self,
+        x: u8,
+        z: u8,
+        world_surface: i16,
+        motion_blocking: i16,
+    ) -> DecodeResult<()> {
+        if x >= 16 || z >= 16 {
+            return Err(DecodeError::InvalidValue("heightmap coordinate"));
+        }
+        let index = usize::from(z) * 16 + usize::from(x);
+        self.world_surface[index] = world_surface;
+        self.motion_blocking[index] = motion_blocking;
+        Ok(())
+    }
+
+    /// Recomputes both heightmaps from the current blocks of `column`.
+    pub fn recompute(&mut self, column: &ChunkColumn) -> DecodeResult<()> {
+        if column.key().dimension.info().min_y != self.min_y
+            || column.key().dimension.info().height != self.height
+        {
+            return Err(DecodeError::InvalidValue("heightmap dimension"));
+        }
+        let info = column.key().info();
+        for z in 0..16 {
+            for x in 0..16 {
+                let mut surface = self.min_y;
+                let mut motion = self.min_y;
+                for y in info.min_y..=info.max_y() {
+                    let state = column.block_at(i32::from(x), y, i32::from(z))?;
+                    if !state.is_air() {
+                        surface = y;
+                    }
+                    if !state.is_air() && !state.is_fluid() {
+                        motion = y;
+                    }
+                }
+                self.set(x, z, surface as i16, motion as i16)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes the varint-counted heightmap entries used by `map_chunk`.
+    pub fn encode(&self, out: &mut Writer) -> DecodeResult<()> {
+        out.write_varint(2);
+        self.encode_one(out, WORLD_SURFACE_MAPPER, &self.world_surface)?;
+        self.encode_one(out, MOTION_BLOCKING_MAPPER, &self.motion_blocking)
+    }
+
+    fn encode_one(
+        &self,
+        out: &mut Writer,
+        mapper: i32,
+        values: &[i16; HEIGHTMAP_COLUMNS],
+    ) -> DecodeResult<()> {
+        let bits = bits_needed((self.height + 1) as usize);
+        let offsets: Vec<u32> = values
+            .iter()
+            .map(|&y| {
+                let offset = i64::from(y) - i64::from(self.min_y);
+                if !(0..=i64::from(self.height)).contains(&offset) {
+                    return Err(DecodeError::InvalidValue("heightmap value"));
+                }
+                Ok(offset as u32)
+            })
+            .collect::<DecodeResult<_>>()?;
+        let data = pack_values(&offsets, bits);
+        out.write_varint(mapper)
+            .write_varint(HEIGHTMAP_COLUMNS as i32)
+            .write_varint(data.len() as i32);
+        for long in data {
+            out.write_i64(long);
+        }
+        Ok(())
+    }
+
+    /// Decodes the varint-counted `world_surface` and `motion_blocking` entries.
+    pub fn decode(cursor: &mut Cursor<'_>, dimension: Dimension) -> DecodeResult<Self> {
+        let count = cursor.read_varint()?;
+        if count != 2 {
+            return Err(DecodeError::InvalidValue("heightmap count"));
+        }
+        let mut result = Self::new(dimension);
+        result.world_surface = result.decode_one(cursor, WORLD_SURFACE_MAPPER)?;
+        result.motion_blocking = result.decode_one(cursor, MOTION_BLOCKING_MAPPER)?;
+        Ok(result)
+    }
+
+    fn decode_one(
+        &self,
+        cursor: &mut Cursor<'_>,
+        expected_mapper: i32,
+    ) -> DecodeResult<[i16; HEIGHTMAP_COLUMNS]> {
+        let mapper = cursor.read_varint()?;
+        if mapper != expected_mapper {
+            return Err(DecodeError::InvalidValue("heightmap mapper"));
+        }
+        let count = cursor.read_varint()?;
+        if count as usize != HEIGHTMAP_COLUMNS {
+            return Err(DecodeError::InvalidValue("heightmap length"));
+        }
+        let bits = bits_needed((self.height + 1) as usize);
+        let longs = cursor.read_varint()?;
+        if longs < 0 || longs as usize != long_count(HEIGHTMAP_COLUMNS, bits) {
+            return Err(DecodeError::InvalidValue("heightmap data length"));
+        }
+        let mut data = Vec::with_capacity(longs as usize);
+        for _ in 0..longs {
+            data.push(cursor.read_i64()?);
+        }
+        let offsets = unpack_values(&data, bits, HEIGHTMAP_COLUMNS)?;
+        let mut values = [0i16; HEIGHTMAP_COLUMNS];
+        for (index, &offset) in offsets.iter().enumerate() {
+            if offset as i64 > i64::from(self.height) {
+                return Err(DecodeError::InvalidValue("heightmap value"));
+            }
+            values[index] = (self.min_y + offset as i32) as i16;
+        }
+        Ok(values)
+    }
+}
+
+/// One generated or loaded chunk column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkColumn {
+    key: ChunkKey,
+    sections: Vec<ChunkSection>,
+    heightmaps: HeightmapSet,
+}
+
+impl ChunkColumn {
+    /// Creates an all-air column with uniform biome holder id `default_biome`.
+    pub fn new(key: ChunkKey, default_biome: i32) -> Self {
+        let info = key.info();
+        Self {
+            key,
+            sections: (0..info.sections)
+                .map(|_| ChunkSection::new(default_biome))
+                .collect(),
+            heightmaps: HeightmapSet::new(key.dimension),
+        }
+    }
+
+    /// Returns the column identity.
+    pub const fn key(&self) -> ChunkKey {
+        self.key
+    }
+
+    /// Borrows the sections in bottom-to-top order.
+    pub fn sections(&self) -> &[ChunkSection] {
+        &self.sections
+    }
+
+    /// Mutably borrows the sections in bottom-to-top order.
+    pub fn sections_mut(&mut self) -> &mut [ChunkSection] {
+        &mut self.sections
+    }
+
+    /// Borrows this column's heightmaps.
+    pub fn heightmaps(&self) -> &HeightmapSet {
+        &self.heightmaps
+    }
+
+    /// Mutably borrows this column's heightmaps.
+    pub fn heightmaps_mut(&mut self) -> &mut HeightmapSet {
+        &mut self.heightmaps
+    }
+
+    /// Returns the section index containing absolute y, if y is in range.
+    pub fn section_index(&self, y: i32) -> Option<usize> {
+        let info = self.key.info();
+        let offset = y.checked_sub(info.min_y)?;
+        if offset < 0 || offset >= info.height {
+            return None;
+        }
+        Some((offset / 16) as usize)
+    }
+
+    /// Reads a block state using column-local x/z (0..16) and absolute y.
+    pub fn block_at(&self, x: i32, y: i32, z: i32) -> DecodeResult<BlockState> {
+        if !(0..16).contains(&x) || !(0..16).contains(&z) {
+            return Err(DecodeError::InvalidValue("column coordinate"));
+        }
+        let info = self.key.info();
+        let offset = y
+            .checked_sub(info.min_y)
+            .filter(|offset| (0..info.height).contains(offset))
+            .ok_or(DecodeError::InvalidValue("block y"))?;
+        let section = self
+            .sections
+            .get((offset / 16) as usize)
+            .ok_or(DecodeError::InvalidValue("section index"))?;
+        section.block(x as u8, (offset % 16) as u8, z as u8)
+    }
+
+    /// Writes a block state using column-local x/z (0..16) and absolute y.
+    pub fn set_block(&mut self, x: i32, y: i32, z: i32, state: BlockState) -> DecodeResult<()> {
+        if !(0..16).contains(&x) || !(0..16).contains(&z) {
+            return Err(DecodeError::InvalidValue("column coordinate"));
+        }
+        let info = self.key.info();
+        let offset = y
+            .checked_sub(info.min_y)
+            .filter(|offset| (0..info.height).contains(offset))
+            .ok_or(DecodeError::InvalidValue("block y"))?;
+        let section = self
+            .sections
+            .get_mut((offset / 16) as usize)
+            .ok_or(DecodeError::InvalidValue("section index"))?;
+        section.set_block(x as u8, (offset % 16) as u8, z as u8, state)
+    }
+
+    /// Reads a biome holder id using 4x4 cell x/z and absolute y.
+    pub fn biome_at(&self, x: i32, y: i32, z: i32) -> DecodeResult<i32> {
+        if !(0..4).contains(&x) || !(0..4).contains(&z) {
+            return Err(DecodeError::InvalidValue("biome cell coordinate"));
+        }
+        let info = self.key.info();
+        let offset = y
+            .checked_sub(info.min_y)
+            .filter(|offset| (0..info.height).contains(offset))
+            .ok_or(DecodeError::InvalidValue("biome y"))?;
+        let section = self
+            .sections
+            .get((offset / 16) as usize)
+            .ok_or(DecodeError::InvalidValue("section index"))?;
+        section.biome(x as u8, ((offset % 16) / 4) as u8, z as u8)
+    }
+
+    /// Writes a biome holder id using 4x4 cell x/z and absolute y.
+    pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: i32) -> DecodeResult<()> {
+        if !(0..4).contains(&x) || !(0..4).contains(&z) {
+            return Err(DecodeError::InvalidValue("biome cell coordinate"));
+        }
+        let info = self.key.info();
+        let offset = y
+            .checked_sub(info.min_y)
+            .filter(|offset| (0..info.height).contains(offset))
+            .ok_or(DecodeError::InvalidValue("biome y"))?;
+        let section = self
+            .sections
+            .get_mut((offset / 16) as usize)
+            .ok_or(DecodeError::InvalidValue("section index"))?;
+        section.set_biome(x as u8, ((offset % 16) / 4) as u8, z as u8, biome)
+    }
+
+    /// Serialises only the section byte array of `map_chunk`.
+    pub fn encode_chunk_data(&self) -> DecodeResult<Vec<u8>> {
+        let mut out = Writer::with_capacity(self.sections.len() * 1024);
+        for section in &self.sections {
+            section.encode(&mut out)?;
+        }
+        Ok(out.into_inner())
+    }
+
+    /// Parses a `map_chunk` section byte array for `key`.
+    pub fn decode_chunk_data(key: ChunkKey, data: &[u8]) -> DecodeResult<Self> {
+        let mut column = Self::new(key, 0);
+        let mut cursor = Cursor::new(data);
+        for section in &mut column.sections {
+            *section = ChunkSection::decode(&mut cursor)?;
+        }
+        if !cursor.is_empty() {
+            return Err(DecodeError::InvalidValue("trailing chunk data"));
+        }
+        Ok(column)
+    }
+
+    /// Serialises the biome container of every section for `chunk_biomes` (0x0d).
+    pub fn encode_biome_data(&self) -> DecodeResult<Vec<u8>> {
+        let mut out = Writer::with_capacity(self.sections.len() * 16);
+        for section in &self.sections {
+            encode_container(&mut out, &section.biomes, ContainerKind::Biome)?;
+        }
+        Ok(out.into_inner())
+    }
+
+    /// Builds the complete `map_chunk` (0x2e) body, including heightmaps.
+    ///
+    /// Block entities and light arrays remain empty placeholders for a later P0 item.
+    pub fn encode_map_chunk_body(&self) -> DecodeResult<Vec<u8>> {
+        let mut out = Writer::new();
+        out.write_i32(self.key.x).write_i32(self.key.z);
+        self.heightmaps.encode(&mut out)?;
+        out.write_byte_array(&self.encode_chunk_data()?);
+        out.write_varint(0); // block entities
+        for _ in 0..4 {
+            out.write_byte_array(&[]); // empty light masks
+        }
+        out.write_varint(0).write_varint(0); // no light arrays
+        Ok(out.into_inner())
+    }
+
+    /// Builds a `chunk_biomes` (0x0d) body for biome-only deltas.
+    ///
+    /// The `packedChunkPos` container in 26.3 writes z before x.
+    pub fn encode_chunk_biomes(columns: &[&ChunkColumn]) -> DecodeResult<Vec<u8>> {
+        if columns.len() > i32::MAX as usize {
+            return Err(DecodeError::TooLarge {
+                limit: i32::MAX as usize,
+            });
+        }
+        let mut out = Writer::new();
+        out.write_varint(columns.len() as i32);
+        for column in columns {
+            out.write_i32(column.key.z).write_i32(column.key.x);
+            out.write_byte_array(&column.encode_biome_data()?);
+        }
+        Ok(out.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axion_protocol::nbt::Nbt;
+    use axion_protocol::packets::empty_chunk_data;
+    use axion_protocol::registries::{registry, registry_index};
+
+    fn registry_int(key: &str, field: &str) -> i32 {
+        let entries = &registry("minecraft:dimension_type").unwrap().entries;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap_or_else(|| panic!("missing dimension {key}"));
+        let Nbt::Compound(root) = Nbt::decode(entry.nbt).unwrap() else {
+            panic!("dimension {key} is not a compound");
+        };
+        let Nbt::Int(number) = root
+            .iter()
+            .find(|(name, _)| name == field)
+            .map(|(_, value)| value)
+            .unwrap()
+        else {
+            panic!("dimension {key} has no {field}");
+        };
+        *number
+    }
+
+    #[test]
+    fn dimensions_match_vendored_registry() {
+        let overworld = Dimension::Overworld.info();
+        assert_eq!(
+            (overworld.min_y, overworld.height, overworld.sections),
+            (-64, 384, 24)
+        );
+        assert_eq!(overworld.max_y(), 319);
+        for dimension in [Dimension::Nether, Dimension::End] {
+            let info = dimension.info();
+            assert_eq!((info.min_y, info.height, info.sections), (0, 256, 16));
+        }
+        assert_eq!(Dimension::OverworldCaves.info(), overworld);
+
+        for (dimension, key) in [
+            (Dimension::Overworld, "minecraft:overworld"),
+            (Dimension::Nether, "minecraft:the_nether"),
+            (Dimension::End, "minecraft:the_end"),
+        ] {
+            let info = dimension.info();
+            assert_eq!(registry_int(key, "min_y"), info.min_y);
+            assert_eq!(registry_int(key, "height"), info.height);
+            assert_eq!(
+                registry_index("minecraft:dimension_type", key),
+                Some(dimension.registry_index())
+            );
+            assert_eq!(Dimension::by_key(key), Some(dimension));
+        }
+    }
+
+    #[test]
+    fn block_states_resolve_by_key_and_id() {
+        assert_eq!(BlockState::by_key("minecraft:air"), Some(BlockState::AIR));
+        assert_eq!(BlockState::by_key("stone"), Some(BlockState::STONE));
+        assert_eq!(BlockState::by_key("minecraft:dirt"), Some(BlockState::DIRT));
+        assert_eq!(
+            BlockState::by_key("grass_block"),
+            Some(BlockState::GRASS_BLOCK)
+        );
+        assert_eq!(
+            BlockState::by_key("minecraft:water"),
+            Some(BlockState::WATER)
+        );
+        assert_eq!(
+            BlockState::by_key("minecraft:grass_block[snowy=true]"),
+            Some(BlockState::from_id(8).unwrap())
+        );
+        assert!(BLOCK_STATES.len() >= 20);
+        for &(key, id) in BLOCK_STATES {
+            assert_eq!(BlockState::by_key(key), Some(BlockState(id)));
+            assert_eq!(BlockState::from_id(id), Some(BlockState(id)));
+            assert_eq!(BlockState(id).id(), id);
+        }
+        assert_eq!(BlockState::AIR.key(), Some("minecraft:air"));
+        assert!(BlockState::AIR.is_air());
+        assert!(BlockState::WATER.is_fluid());
+        assert!(!BlockState::STONE.is_fluid());
+    }
+
+    #[test]
+    fn unknown_block_states_are_rejected() {
+        assert_eq!(BlockState::from_id(-1), None);
+        assert_eq!(BlockState::from_id(i32::MAX), None);
+        assert_eq!(BlockState::from_id(MAX_BLOCK_STATE_ID + 1), None);
+        assert_eq!(BlockState::try_from(31_000), Err(UnknownBlockState(31_000)));
+        assert_eq!(BlockState::by_key("minecraft:not_a_block"), None);
+    }
+
+    #[test]
+    fn palette_bit_widths_are_bounded() {
+        assert_eq!(bits_for_entries(1), 1);
+        assert_eq!(bits_for_entries(2), 1);
+        assert_eq!(bits_for_entries(3), 2);
+        assert_eq!(bits_for_entries(5), 3);
+        assert_eq!(bits_for_entries(17), 5);
+        assert_eq!(bits_for_entries(MAX_INLINE_PALETTE), 8);
+        assert_eq!(long_count(4096, 1), 64);
+        assert_eq!(long_count(BLOCKS_PER_SECTION, DIRECT_PALETTE_BITS), 960);
+    }
+
+    #[test]
+    fn direct_id_container_decodes_and_rejects_unknown_ids() {
+        let values = [0, 1, 10, 9, 86, 102, 118, 562, 5309, 28337, 0, 1];
+        let raw: Vec<u32> = values.iter().map(|&id| id as u32).collect();
+        let data = pack_values(&raw, DIRECT_PALETTE_BITS);
+        assert_eq!(
+            unpack_values(&data, DIRECT_PALETTE_BITS, values.len()).unwrap(),
+            raw
+        );
+
+        let mut writer = Writer::new();
+        writer
+            .write_varint(i32::from(DIRECT_PALETTE_BITS))
+            .write_varint(data.len() as i32);
+        for &long in &data {
+            writer.write_i64(long);
+        }
+        let encoded = writer.into_inner();
+        let decoded = decode_container(
+            &mut Cursor::new(&encoded),
+            values.len(),
+            ContainerKind::Block,
+        )
+        .unwrap();
+        assert_eq!(decoded, values.to_vec());
+
+        let bad = [0, 12]; // id 12 is absent from the curated table
+        let bad_data = pack_values(&[bad[0] as u32, bad[1] as u32], DIRECT_PALETTE_BITS);
+        let mut bad_writer = Writer::new();
+        bad_writer
+            .write_varint(i32::from(DIRECT_PALETTE_BITS))
+            .write_varint(bad_data.len() as i32);
+        for &long in &bad_data {
+            bad_writer.write_i64(long);
+        }
+        assert!(decode_container(
+            &mut Cursor::new(bad_writer.as_slice()),
+            bad.len(),
+            ContainerKind::Block
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn single_value_sections_match_empty_chunk_data() {
+        let key = ChunkKey::new(Dimension::Overworld, 7, -3);
+        let column = ChunkColumn::new(key, 0);
+        let data = column.encode_chunk_data().unwrap();
+        assert_eq!(data, empty_chunk_data(24, 0));
+        let decoded = ChunkColumn::decode_chunk_data(key, &data).unwrap();
+        assert_eq!(decoded, column);
+
+        // The body carries two typed heightmap entries before the same section bytes.
+        let body = decoded.encode_map_chunk_body().unwrap();
+        let mut cursor = Cursor::new(&body);
+        assert_eq!(cursor.read_i32().unwrap(), 7);
+        assert_eq!(cursor.read_i32().unwrap(), -3);
+        let heightmaps = HeightmapSet::decode(&mut cursor, Dimension::Overworld).unwrap();
+        assert_eq!(heightmaps, *decoded.heightmaps());
+        assert_eq!(cursor.read_byte_array().unwrap(), data);
+        assert_eq!(cursor.read_varint().unwrap(), 0); // block entities
+        for _ in 0..4 {
+            assert!(cursor.read_byte_array().unwrap().is_empty());
+        }
+        assert_eq!(cursor.read_varint().unwrap(), 0); // sky light arrays
+        assert_eq!(cursor.read_varint().unwrap(), 0); // block light arrays
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn section_roundtrip_with_inline_and_direct_palettes() {
+        let key = ChunkKey::new(Dimension::End, 1, 2);
+        let mut column = ChunkColumn::new(key, biome_id("minecraft:plains").unwrap());
+        let stone = BlockState::STONE.id();
+        let dirt = BlockState::DIRT.id();
+        let grass = BlockState::GRASS_BLOCK.id();
+        let water = BlockState::WATER.id();
+        let rare = BlockState::by_key("minecraft:calcite").unwrap().id();
+        for i in 0..BLOCKS_PER_SECTION {
+            let x = (i % 16) as i32;
+            let z = ((i / 16) % 16) as i32;
+            let y = key.info().min_y + (i / 256) as i32;
+            let state = match i % 5 {
+                0 => stone,
+                1 => dirt,
+                2 => grass,
+                3 => water,
+                _ => rare,
+            };
+            column.set_block(x, y, z, BlockState(state)).unwrap();
+        }
+        for i in 0..BIOMES_PER_SECTION {
+            let x = (i % 4) as i32;
+            let z = ((i / 4) % 4) as i32;
+            let y = key.info().min_y + ((i / 16) * 4) as i32;
+            let biome = if i % 3 == 0 {
+                biome_id("minecraft:badlands").unwrap()
+            } else {
+                biome_id("minecraft:plains").unwrap()
+            };
+            column.set_biome(x, y, z, biome).unwrap();
+        }
+
+        let data = column.encode_chunk_data().unwrap();
+        let decoded = ChunkColumn::decode_chunk_data(key, &data).unwrap();
+        assert_eq!(decoded, column);
+        assert_eq!(decoded.encode_chunk_data().unwrap(), data);
+        assert_eq!(decoded.section_index(key.info().min_y), Some(0));
+        assert_eq!(decoded.section_index(key.info().max_y() + 1), None);
+    }
+
+    #[test]
+    fn uniform_biomes_compress_to_a_single_value() {
+        let key = ChunkKey::new(Dimension::Nether, 0, 0);
+        let plains = biome_id("minecraft:plains").unwrap();
+        let badlands = biome_id("minecraft:badlands").unwrap();
+        assert_eq!((plains, badlands), (41, 0));
+        let mut column = ChunkColumn::new(key, plains);
+        let data = column.encode_biome_data().unwrap();
+        assert_eq!(data.len(), key.info().sections * 2);
+        for section in column.sections() {
+            assert!(section.biomes().iter().all(|&biome| biome == plains));
+        }
+        column
+            .set_biome(3, key.info().min_y + 4, 2, badlands)
+            .unwrap();
+        let mixed = column.encode_biome_data().unwrap();
+        assert!(mixed.len() > data.len());
+        let mut cursor = Cursor::new(&mixed);
+        for section in column.sections() {
+            let biomes =
+                decode_container(&mut cursor, BIOMES_PER_SECTION, ContainerKind::Biome).unwrap();
+            assert_eq!(biomes, section.biomes());
+        }
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn chunk_biomes_body_uses_z_then_x() {
+        let key = ChunkKey::new(Dimension::Overworld, -2, 9);
+        let column = ChunkColumn::new(key, biome_id("minecraft:badlands").unwrap());
+        let body = ChunkColumn::encode_chunk_biomes(&[&column]).unwrap();
+        let mut cursor = Cursor::new(&body);
+        assert_eq!(cursor.read_varint().unwrap(), 1);
+        assert_eq!(cursor.read_i32().unwrap(), 9);
+        assert_eq!(cursor.read_i32().unwrap(), -2);
+        let biomes = cursor.read_byte_array().unwrap();
+        assert_eq!(biomes, column.encode_biome_data().unwrap());
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn heightmaps_roundtrip_with_fixture() {
+        let key = ChunkKey::new(Dimension::Overworld, 0, 0);
+        let mut column = ChunkColumn::new(key, 0);
+        column.set_block(0, 63, 0, BlockState::STONE).unwrap();
+        column.set_block(0, 62, 0, BlockState::WATER).unwrap();
+        let mut heightmaps = HeightmapSet::new(key.dimension);
+        heightmaps.recompute(&column).unwrap();
+        *column.heightmaps_mut() = heightmaps;
+        assert_eq!(column.heightmaps().world_surface()[0], 63);
+        assert_eq!(column.heightmaps().motion_blocking()[0], 63);
+
+        column.heightmaps_mut().set(1, 2, 63, 62).unwrap();
+        let mut writer = Writer::new();
+        column.heightmaps().encode(&mut writer).unwrap();
+        let encoded = writer.into_inner();
+        let bits = bits_needed(385);
+        assert_eq!(bits, 9);
+        // One count byte, two mapper bytes, two 2-byte counts (256 columns),
+        // two long-array lengths and 2 * 36 big-endian i64 values.
+        assert_eq!(encoded.len(), 1 + 2 * (1 + 2 + 1 + 36 * 8));
+
+        let mut cursor = Cursor::new(&encoded);
+        let decoded = HeightmapSet::decode(&mut cursor, Dimension::Overworld).unwrap();
+        assert!(cursor.is_empty());
+        assert_eq!(decoded, *column.heightmaps());
+        assert_eq!(decoded.motion_blocking()[2 * 16 + 1], 62);
+        let body = column.encode_map_chunk_body().unwrap();
+        assert!(body.starts_with(&[0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 128, 2]));
+    }
+
+    #[test]
+    fn heightmap_ignores_fluids_for_motion_blocking() {
+        let key = ChunkKey::new(Dimension::Overworld, 0, 0);
+        let mut column = ChunkColumn::new(key, 0);
+        column.set_block(5, 70, 6, BlockState::WATER).unwrap();
+        column.set_block(5, 60, 6, BlockState::STONE).unwrap();
+        let mut heightmaps = HeightmapSet::new(key.dimension);
+        heightmaps.recompute(&column).unwrap();
+        *column.heightmaps_mut() = heightmaps;
+        let index = 6 * 16 + 5;
+        assert_eq!(column.heightmaps().world_surface()[index], 70);
+        assert_eq!(column.heightmaps().motion_blocking()[index], 60);
+    }
+
+    #[test]
+    fn malformed_containers_are_rejected() {
+        let mut single = Writer::new();
+        encode_container(&mut single, &[1, 1], ContainerKind::Block).unwrap();
+        let mut cursor = Cursor::new(single.as_slice());
+        assert!(decode_container(&mut cursor, 2, ContainerKind::Block).is_ok());
+        assert!(cursor.is_empty());
+
+        let cases: [&[u8]; 9] = [
+            &[16],                  // bits above direct limit
+            &[9, 1, 1],             // direct bits with a palette
+            &[1, 0],                // empty palette
+            &[1, 129, 2],           // oversized palette (257)
+            &[1, 2, 1, 2, 0],       // zero longs
+            &[1, 2, 1, 2, 1, 0, 0], // wrong long count
+            &[1, 1, 12, 1, 0, 0],   // unknown block state id in palette
+            &[1, 1, 1, 1, 0, 0],    // palette index 1 outside one-entry palette
+            &[1, 1, 1, 0],          // truncated data array
+        ];
+        for case in cases {
+            assert!(
+                decode_container(&mut Cursor::new(case), 64, ContainerKind::Block).is_err(),
+                "accepted malformed container {case:?}"
+            );
+        }
+
+        let mut bad_biome = Writer::new();
+        bad_biome.write_varint(0).write_varint(10_000);
+        assert!(decode_container(
+            &mut Cursor::new(bad_biome.as_slice()),
+            64,
+            ContainerKind::Biome
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn malformed_sections_and_chunks_are_rejected() {
+        let key = ChunkKey::new(Dimension::End, 0, 0);
+        let mut writer = Writer::new();
+        writer.write_u16(1).write_u16(2); // fluid count above non-air count
+        assert!(ChunkSection::decode(&mut Cursor::new(writer.as_slice())).is_err());
+
+        let mut empty = Writer::new();
+        let section = ChunkSection::new(0);
+        section.encode(&mut empty).unwrap();
+        let mut truncated = empty.as_slice().to_vec();
+        truncated.pop();
+        assert!(ChunkSection::decode(&mut Cursor::new(&truncated)).is_err());
+
+        let mut extra = empty.into_inner();
+        extra.push(0);
+        assert!(ChunkColumn::decode_chunk_data(key, &extra).is_err());
+        assert!(ChunkColumn::decode_chunk_data(key, &[]).is_err());
+
+        let mut column = ChunkColumn::new(key, 0);
+        assert!(column.set_block(16, 0, 0, BlockState::STONE).is_err());
+        assert!(column.set_block(0, 257, 0, BlockState::STONE).is_err());
+        assert!(column.block_at(0, 255, 0).is_ok());
+        assert!(column.block_at(0, 256, 0).is_err());
+        assert!(column.set_biome(4, 0, 0, 0).is_err());
+    }
+}
