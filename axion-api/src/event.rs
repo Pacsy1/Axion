@@ -1,6 +1,8 @@
 //! Thread-safe Rust event registry used by in-process plugins and by the host.
 
 use crate::abi::AXION_HANDLE_NONE;
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -140,10 +142,13 @@ impl Drop for Subscription {
 #[derive(Clone)]
 struct Entry {
     id: u64,
+    plugin: u64,
     event_type: u32,
     priority: i32,
     handler: EventHandler,
 }
+
+type FailureHandler = Arc<dyn Fn(u64, u32, &str) + Send + Sync>;
 
 /// Dispatches native events to handlers ordered by priority, then registration
 /// order. Lower priority values run first.
@@ -153,6 +158,10 @@ struct Entry {
 pub struct EventRegistry {
     next_id: AtomicU64,
     entries: Mutex<Vec<Entry>>,
+    failure_budget: Mutex<u32>,
+    failures: Mutex<std::collections::HashMap<u64, u32>>,
+    disabled_plugins: Mutex<std::collections::HashSet<u64>>,
+    failure_handler: Mutex<Option<FailureHandler>>,
 }
 
 impl Default for EventRegistry {
@@ -171,11 +180,63 @@ impl std::fmt::Debug for EventRegistry {
 
 impl EventRegistry {
     /// Creates an empty registry.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
             entries: Mutex::new(Vec::new()),
+            failure_budget: Mutex::new(1),
+            failures: Mutex::new(std::collections::HashMap::new()),
+            disabled_plugins: Mutex::new(std::collections::HashSet::new()),
+            failure_handler: Mutex::new(None),
         }
+    }
+
+    /// Sets the number of panics/failures a plugin may trigger before it is disabled.
+    /// A budget of `0` disables a plugin on first failure.
+    pub fn set_failure_budget(&self, budget: u32) {
+        *self
+            .failure_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = budget;
+    }
+
+    /// Installs a host callback invoked when a plugin handler panics.
+    pub fn set_failure_handler<F>(&self, handler: F)
+    where
+        F: Fn(u64, u32, &str) + Send + Sync + 'static,
+    {
+        *self
+            .failure_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(handler));
+    }
+
+    /// Returns whether a plugin has been disabled by failure isolation.
+    pub fn is_plugin_disabled(&self, plugin: u64) -> bool {
+        self.disabled_plugins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&plugin)
+    }
+
+    /// Re-enables a plugin and clears its failure count.
+    pub fn enable_plugin(&self, plugin: u64) {
+        self.disabled_plugins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&plugin);
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&plugin);
+    }
+
+    /// Disables a plugin immediately, preventing further handler dispatch.
+    pub fn disable_plugin(&self, plugin: u64) {
+        self.disabled_plugins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(plugin);
     }
 
     /// Registers a handler with an explicit event id and priority.
@@ -189,11 +250,23 @@ impl EventRegistry {
         priority: i32,
         handler: Arc<dyn Fn(&EventPayload, &mut EventControl) + Send + Sync>,
     ) -> Subscription {
+        self.subscribe_for_plugin_raw(0, event_type, priority, handler)
+    }
+
+    /// Registers a handler attributed to a plugin id.
+    pub fn subscribe_for_plugin_raw(
+        self: &Arc<Self>,
+        plugin: u64,
+        event_type: u32,
+        priority: i32,
+        handler: Arc<dyn Fn(&EventPayload, &mut EventControl) + Send + Sync>,
+    ) -> Subscription {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         debug_assert_ne!(id, AXION_HANDLE_NONE);
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.push(Entry {
             id,
+            plugin,
             event_type,
             priority,
             handler,
@@ -212,6 +285,20 @@ impl EventRegistry {
         F: Fn(&EventPayload, &mut EventControl) + Send + Sync + 'static,
     {
         self.subscribe_raw(event_type, priority, Arc::new(handler))
+    }
+
+    /// Convenience form of [`EventRegistry::subscribe_for_plugin_raw`] taking a closure.
+    pub fn subscribe_for_plugin<F>(
+        self: &Arc<Self>,
+        plugin: u64,
+        event_type: u32,
+        priority: i32,
+        handler: F,
+    ) -> Subscription
+    where
+        F: Fn(&EventPayload, &mut EventControl) + Send + Sync + 'static,
+    {
+        self.subscribe_for_plugin_raw(plugin, event_type, priority, Arc::new(handler))
     }
 
     /// Removes a registration by id. Returns `true` if one was removed.
@@ -237,24 +324,75 @@ impl EventRegistry {
         entries.len()
     }
 
-    fn handlers_for(&self, event_type: u32) -> Vec<EventHandler> {
+    fn handlers_for(&self, event_type: u32) -> Vec<(u64, EventHandler)> {
+        let disabled = self
+            .disabled_plugins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let mut selected: Vec<(i32, u64, EventHandler)> = entries
+        let mut selected: Vec<(i32, u64, u64, EventHandler)> = entries
             .iter()
-            .filter(|e| e.event_type == event_type)
-            .map(|e| (e.priority, e.id, e.handler.clone()))
+            .filter(|e| e.event_type == event_type && !disabled.contains(&e.plugin))
+            .map(|e| (e.priority, e.id, e.plugin, e.handler.clone()))
             .collect();
         drop(entries);
         selected.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        selected.into_iter().map(|(_, _, h)| h).collect()
+        selected
+            .into_iter()
+            .map(|(_, _, plugin, h)| (plugin, h))
+            .collect()
+    }
+
+    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            (*message).to_owned()
+        } else if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else {
+            "unknown panic payload".to_owned()
+        }
+    }
+
+    fn report_failure(&self, plugin: u64, event_type: u32, message: &str) {
+        let failure_handler = self
+            .failure_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(handler) = failure_handler {
+            handler(plugin, event_type, message);
+        } else {
+            eprintln!("plugin handler failed: plugin_id={plugin} event_id={event_type}: {message}");
+        }
+
+        let budget = *self
+            .failure_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let count = failures.entry(plugin).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count > budget {
+            self.disabled_plugins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(plugin);
+        }
     }
 
     fn dispatch(&self, event_type: u32, payload: &EventPayload, control: &mut EventControl) {
         let mut payload = payload.clone();
-        for handler in self.handlers_for(event_type) {
+        for (plugin, handler) in self.handlers_for(event_type) {
             // Field replacements become visible to every later handler.
             apply_control_fields(&mut payload, control);
-            handler(&payload, control);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                handler(&payload, control);
+            }));
+            if let Err(panic) = result {
+                let message = Self::panic_message(panic);
+                self.report_failure(plugin, event_type, &message);
+            }
         }
     }
 
@@ -504,5 +642,30 @@ mod tests {
             ),
             Some(vec![9, 8, 7])
         );
+    }
+
+    #[test]
+    fn disabled_plugin_handlers_are_skipped_but_others_continue() {
+        let events = Arc::new(EventRegistry::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let _disabled = events.subscribe_for_plugin(7, EVENT_PLAYER_JOIN, 0, move |_, _| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        let seen = Arc::new(AtomicBool::new(false));
+        let seen_clone = Arc::clone(&seen);
+        let _later = events.subscribe_for_plugin(8, EVENT_PLAYER_JOIN, 1, move |_, _| {
+            seen_clone.store(true, Ordering::SeqCst);
+        });
+
+        events.disable_plugin(7);
+        assert!(events.is_plugin_disabled(7));
+        assert!(!events.emit_player(EVENT_PLAYER_JOIN, 1, "Alex", uuid()));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(seen.load(Ordering::SeqCst));
+
+        events.enable_plugin(7);
+        assert!(!events.emit_player(EVENT_PLAYER_JOIN, 1, "Alex", uuid()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

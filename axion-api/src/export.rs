@@ -62,11 +62,17 @@ impl<T: Default + Plugin> PluginSlot<T> {
             })
         };
 
-        let plugin = Arc::new(T::default());
-        let ctx = PluginContext::new(Arc::new(EventRegistry::new()), services);
-        if plugin.on_load(&ctx).is_err() {
+        let load_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let plugin = Arc::new(T::default());
+            let ctx = PluginContext::new(Arc::new(EventRegistry::new()), services.clone());
+            plugin.on_load(&ctx).map(|()| (plugin, ctx))
+        }));
+        let Ok(load_result) = load_result else {
             return AXION_ERR;
-        }
+        };
+        let Ok((plugin, ctx)) = load_result else {
+            return AXION_ERR;
+        };
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_some() {
@@ -78,27 +84,31 @@ impl<T: Default + Plugin> PluginSlot<T> {
 
     /// Calls `Plugin::on_enable` on the loaded instance.
     pub fn enable(&self) -> u32 {
-        match self.instance() {
-            // SAFETY note: no unsafe operation is needed here; host memory is
-            // only accessed through the services stored in the context.
-            Some(instance) => match instance.plugin.on_enable(&instance.ctx) {
-                Ok(()) => AXION_OK,
-                Err(_) => AXION_ERR,
-            },
-            None => AXION_ERR,
+        let Some(instance) = self.instance() else {
+            return AXION_ERR;
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            instance.plugin.on_enable(&instance.ctx)
+        })) {
+            Ok(Ok(())) => AXION_OK,
+            Ok(Err(_)) | Err(_) => AXION_ERR,
         }
     }
 
     /// Calls `Plugin::on_disable` on the loaded instance.
     pub fn disable(&self) {
         if let Some(instance) = self.instance() {
-            instance.plugin.on_disable();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                instance.plugin.on_disable();
+            }));
         }
     }
 
     /// Drops the stored instance, releasing its event registrations.
     pub fn unload(&self) {
-        let _ = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }));
     }
 }
 
@@ -209,27 +219,41 @@ macro_rules! export_plugin {
             host: *const $crate::abi::AxionHostApiV1,
             plugin: u64,
         ) -> u32 {
-            AXION_PLUGIN_SLOT.load(host, plugin)
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                AXION_PLUGIN_SLOT.load(host, plugin)
+            })) {
+                Ok(status) => status,
+                Err(_) => $crate::abi::AXION_ERR,
+            }
         }
 
         /// C entry point: enables the plugin.
         #[unsafe(no_mangle)]
         pub extern "C" fn axion_plugin_on_enable(plugin: u64) -> u32 {
             let _ = plugin;
-            AXION_PLUGIN_SLOT.enable()
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                AXION_PLUGIN_SLOT.enable()
+            })) {
+                Ok(status) => status,
+                Err(_) => $crate::abi::AXION_ERR,
+            }
         }
 
         /// C entry point: disables the plugin.
         #[unsafe(no_mangle)]
         pub extern "C" fn axion_plugin_on_disable(plugin: u64) {
             let _ = plugin;
-            AXION_PLUGIN_SLOT.disable()
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                AXION_PLUGIN_SLOT.disable()
+            }));
         }
 
         /// C entry point: final teardown.
         #[unsafe(no_mangle)]
         pub extern "C" fn axion_plugin_on_unload() {
-            AXION_PLUGIN_SLOT.unload()
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                AXION_PLUGIN_SLOT.unload()
+            }));
         }
     };
 }
@@ -285,5 +309,31 @@ mod tests {
         assert_eq!(axion_plugin_on_enable(1), AXION_OK);
         axion_plugin_on_disable(1);
         axion_plugin_on_unload();
+    }
+
+    #[test]
+    fn export_plugin_macro_catches_panicking_callbacks() {
+        use crate::abi::AXION_ERR;
+
+        #[derive(Default)]
+        struct PanicPlugin;
+
+        impl Plugin for PanicPlugin {
+            fn meta(&self) -> PluginMeta {
+                PluginMeta::new("panic", "0.1.0")
+            }
+
+            fn on_load(
+                &self,
+                _ctx: &crate::plugin::PluginContext,
+            ) -> Result<(), crate::plugin::PluginError> {
+                panic!("boom");
+            }
+        }
+
+        // Use slot directly to exercise catch_unwind behavior without colliding symbols.
+        static SLOT: PluginSlot<PanicPlugin> = PluginSlot::new();
+        assert_eq!(unsafe { SLOT.load(core::ptr::null(), 9) }, AXION_ERR);
+        SLOT.unload();
     }
 }

@@ -1,10 +1,12 @@
 //! Plugin management: native Rust plugins plus dynamically loaded v1 C ABI plugins.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::mem::size_of;
 use std::os::unix::ffi::OsStrExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -15,9 +17,11 @@ use axion_api::abi::{
     AxionPluginOnDisableFn, AxionPluginOnUnloadFn, AxionPluginV1, AxionServerEvent, AxionStr,
     AxionTaskCallback, AxionTickEvent, AXION_ABI_VERSION, AXION_CAP_MULTI_THREAD_DISPATCH,
     AXION_CAP_PACKET_INTERCEPT, AXION_CAP_SCHEDULER, AXION_EF_CANCELLED, AXION_ERR,
-    AXION_HANDLE_NONE, AXION_INVALID_ARG, AXION_OK, AXION_UNSUPPORTED,
+    AXION_HANDLE_NONE, AXION_INVALID_ARG, AXION_OK, AXION_UNSUPPORTED, AXION_VERSION_MISMATCH,
 };
-use axion_api::util::{axion_str, str_from_axion};
+use axion_api::util::{
+    axion_str, bytes_from_axion_checked, str_from_axion, str_from_axion_checked,
+};
 use axion_api::{
     EventControl, EventPayload, Plugin, PluginContext, EVENT_PACKET_INBOUND, EVENT_PACKET_OUTBOUND,
     EVENT_PLAYER_CHAT, EVENT_PLAYER_JOIN, EVENT_PLAYER_LEAVE, EVENT_SERVER_STARTED,
@@ -40,8 +44,68 @@ extern "C" {
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 const EVENT_CONTEXT_MAGIC: u32 = 0x4158_4e31; // "AXN1"
+const HOST_FAILURE_BUDGET: u32 = 3;
+const SUPPORTED_HOST_API_NAMES: &[(&str, u32, u32)] = &[];
 
 type DescriptorFn = unsafe extern "C" fn() -> *const AxionPluginV1;
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+fn call_plugin_callback<T>(
+    plugin: &str,
+    callback: &str,
+    action: impl FnOnce() -> T,
+) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(action))
+        .map_err(|panic| format!("{plugin}: {callback} panicked: {}", panic_message(panic)))
+}
+
+fn reject_unknown_required_flags(descriptor: &AxionPluginV1, name: &str) -> Result<(), String> {
+    let known_flags = 0u32;
+    let unknown = descriptor.flags & !known_flags;
+    if unknown != 0 {
+        return Err(format!(
+            "{name}: descriptor requires unknown plugin flags 0x{unknown:08x} (flags=0x{:08x})",
+            descriptor.flags
+        ));
+    }
+    Ok(())
+}
+
+fn validate_descriptor(descriptor: &AxionPluginV1, name: &str) -> Result<(), (u32, String)> {
+    if descriptor.struct_size as usize != size_of::<AxionPluginV1>() || descriptor.version != 1 {
+        return Err((
+            AXION_VERSION_MISMATCH,
+            format!(
+                "{name}: incompatible plugin descriptor (size={} version={} expected_size={} expected_version=1)",
+                descriptor.struct_size,
+                descriptor.version,
+                size_of::<AxionPluginV1>()
+            ),
+        ));
+    }
+    if descriptor.min_host_abi > AXION_ABI_VERSION {
+        return Err((
+            AXION_VERSION_MISMATCH,
+            format!(
+                "{name}: ABI version mismatch before on_load (min_host_abi={} host_abi={})",
+                descriptor.min_host_abi, AXION_ABI_VERSION
+            ),
+        ));
+    }
+    if let Err(err) = reject_unknown_required_flags(descriptor, name) {
+        return Err((AXION_INVALID_ARG, format!("{err} before on_load")));
+    }
+    Ok(())
+}
 
 /// Process-wide host table handed to every v1 plugin.
 static HOST_API: AxionHostApiV1 = AxionHostApiV1 {
@@ -191,6 +255,7 @@ struct SubscriptionTable {
 }
 
 struct ScheduledTask {
+    plugin: u64,
     due: u64,
     callback: AxionTaskCallback,
     userdata: usize,
@@ -217,6 +282,10 @@ impl HostState {
             tasks: Mutex::new(TaskTable::default()),
             owned_handles: Mutex::new(Vec::new()),
         }
+    }
+
+    fn shared_events(&self) -> Option<Arc<axion_api::EventRegistry>> {
+        self.shared.upgrade().map(|s| s.events().clone())
     }
 
     fn subscribe(
@@ -269,6 +338,7 @@ impl HostState {
 
     fn schedule(
         self: &Arc<Self>,
+        plugin: u64,
         delay_ticks: u32,
         callback: AxionTaskCallback,
         userdata: *mut c_void,
@@ -287,6 +357,7 @@ impl HostState {
             .insert(
                 id,
                 ScheduledTask {
+                    plugin,
                     due,
                     callback,
                     userdata: userdata as usize,
@@ -312,7 +383,7 @@ impl HostState {
 
     /// Invokes all tasks due at or before `tick` on the calling thread.
     fn run_due_tasks(self: &Arc<Self>, tick: u64) {
-        let due: Vec<ScheduledTask> = {
+        let due: Vec<(u64, ScheduledTask)> = {
             let mut table = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
             let ids: Vec<u64> = table
                 .entries
@@ -320,20 +391,35 @@ impl HostState {
                 .filter(|(_, task)| task.due <= tick)
                 .map(|(id, _)| *id)
                 .collect();
-            let tasks: Vec<ScheduledTask> = ids
-                .iter()
-                .filter_map(|id| table.entries.remove(id))
-                .collect();
+            let mut tasks = Vec::new();
             for id in ids {
+                if let Some(task) = table.entries.remove(&id) {
+                    tasks.push((id, task));
+                }
                 unregister_owner(id);
             }
             tasks
         };
-        for task in due {
+        for (task_id, task) in due {
             let _host = CurrentHostGuard::enter(self.clone());
-            // SAFETY: the plugin supplied this callback through `schedule` and
-            // remains loaded (v1 plugins are never unloaded from the process).
-            unsafe { (task.callback)(task.userdata as *mut c_void, tick) };
+            let plugin = task.plugin;
+            let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+                (task.callback)(task.userdata as *mut c_void, tick)
+            }));
+            if let Err(panic) = result {
+                let msg = panic_message(panic);
+                if let Some(events) = self.shared_events() {
+                    if let Some(shared) = self.shared.upgrade() {
+                        shared.log(
+                            0,
+                            &format!(
+                                "plugin handler failed: plugin_id={plugin} event_id=task:{task_id}: {msg}"
+                            ),
+                        );
+                    }
+                    events.disable_plugin(plugin);
+                }
+            }
         }
     }
 
@@ -345,13 +431,27 @@ impl HostState {
         control: &mut EventControl,
     ) {
         let _host = CurrentHostGuard::enter(self.clone());
+        let disabled: std::collections::HashSet<u64> = self
+            .shared_events()
+            .map(|e| {
+                // snapshot by checking known plugin owners is expensive; rely on registry disabled set via handler_count? No, use is_plugin_disabled per sub.
+                let _ = e;
+                std::collections::HashSet::new()
+            })
+            .unwrap_or_default();
+        let _ = disabled;
         let mut subscriptions: Vec<Arc<CSubscription>> = self
             .subscriptions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .entries
             .values()
-            .filter(|subscription| subscription.event_type == event_type)
+            .filter(|subscription| {
+                subscription.event_type == event_type
+                    && !self
+                        .shared_events()
+                        .is_some_and(|events| events.is_plugin_disabled(subscription.plugin))
+            })
             .cloned()
             .collect();
         subscriptions.sort_by_key(|subscription| (subscription.priority, subscription.id));
@@ -374,7 +474,13 @@ impl HostState {
                         header: header(event_type, size_of::<AxionServerEvent>(), control),
                         tick: *tick,
                     };
-                    call_handler(subscription.handler, &ctx, &mut event)
+                    call_handler(
+                        subscription.plugin,
+                        event_type,
+                        subscription.handler,
+                        &ctx,
+                        &mut event,
+                    )
                 }
                 EventPayload::Player { player, name, uuid } => {
                     let mut event = AxionPlayerEvent {
@@ -384,7 +490,13 @@ impl HostState {
                         uuid_be: *uuid,
                         reserved: [0; 2],
                     };
-                    call_handler(subscription.handler, &ctx, &mut event)
+                    call_handler(
+                        subscription.plugin,
+                        event_type,
+                        subscription.handler,
+                        &ctx,
+                        &mut event,
+                    )
                 }
                 EventPayload::PlayerChat {
                     player,
@@ -403,7 +515,13 @@ impl HostState {
                         base,
                         message: axion_str(message),
                     };
-                    call_handler(subscription.handler, &ctx, &mut event)
+                    call_handler(
+                        subscription.plugin,
+                        event_type,
+                        subscription.handler,
+                        &ctx,
+                        &mut event,
+                    )
                 }
                 EventPayload::Tick { tick, delta_ns } => {
                     let mut event = AxionTickEvent {
@@ -411,7 +529,13 @@ impl HostState {
                         tick: *tick,
                         delta_ns: *delta_ns,
                     };
-                    call_handler(subscription.handler, &ctx, &mut event)
+                    call_handler(
+                        subscription.plugin,
+                        event_type,
+                        subscription.handler,
+                        &ctx,
+                        &mut event,
+                    )
                 }
                 EventPayload::Packet {
                     connection,
@@ -434,7 +558,13 @@ impl HostState {
                             len: bytes.len() as u32,
                         },
                     };
-                    call_handler(subscription.handler, &ctx, &mut event)
+                    call_handler(
+                        subscription.plugin,
+                        event_type,
+                        subscription.handler,
+                        &ctx,
+                        &mut event,
+                    )
                 }
             });
             // Apply immediately so later handlers observe earlier replacements.
@@ -487,13 +617,35 @@ fn header(event_type: u32, size: usize, control: &EventControl) -> AxionEventHea
 }
 
 /// Every event struct starts with `AxionEventHeader`, so flags can be read uniformly.
-fn call_handler<T>(handler: AxionEventHandler, ctx: &AxionEventContext, event: &mut T) -> u32 {
-    // SAFETY: `event` is a live stack value of the correct `#[repr(C)]` type;
-    // its first field is `AxionEventHeader`. The plugin retains no pointers.
-    unsafe {
+fn call_handler<T>(
+    plugin: u64,
+    event_type: u32,
+    handler: AxionEventHandler,
+    ctx: &AxionEventContext,
+    event: &mut T,
+) -> u32 {
+    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
         handler(ctx, event as *mut T as *const c_void);
         let header = &*(event as *const T as *const AxionEventHeader);
         header.flags
+    }));
+    match result {
+        Ok(flags) => flags,
+        Err(panic) => {
+            let msg = panic_message(panic);
+            if let Some(state) = current_host() {
+                if let Some(shared) = state.shared.upgrade() {
+                    shared.log(
+                        0,
+                        &format!(
+                            "plugin handler failed: plugin_id={plugin} event_id={event_type}: {msg}"
+                        ),
+                    );
+                    shared.events().disable_plugin(plugin);
+                }
+            }
+            0
+        }
     }
 }
 
@@ -539,6 +691,19 @@ impl PluginManager {
     pub fn new(shared: Arc<SharedState>) -> Self {
         let events = shared.events().clone();
         let host_state = Arc::new(HostState::new(shared.clone()));
+
+        events.set_failure_budget(HOST_FAILURE_BUDGET);
+        let host_state_for_failures = host_state.clone();
+        events.set_failure_handler(move |plugin, event_id, message| {
+            if let Some(shared) = host_state_for_failures.shared.upgrade() {
+                shared.log(
+                    0,
+                    &format!(
+                        "plugin handler failed: plugin_id={plugin} event_id={event_id}: {message}"
+                    ),
+                );
+            }
+        });
 
         let mut bridges = Vec::new();
         for event_type in [
@@ -656,16 +821,28 @@ impl PluginManager {
             unsafe { &*pointer }
         };
 
-        if descriptor.struct_size as usize != size_of::<AxionPluginV1>()
-            || descriptor.version != 1
-            || descriptor.min_host_abi > AXION_ABI_VERSION
-        {
+        let plugin_name = unsafe { str_from_axion(descriptor.name) };
+        let plugin_name = if plugin_name.is_empty() {
+            name.clone()
+        } else {
+            plugin_name.to_owned()
+        };
+        if let Err((_status, err)) = validate_descriptor(descriptor, &plugin_name) {
             unsafe { dlclose(library) };
-            return Err(format!("{name}: incompatible plugin descriptor"));
+            self.shared.log(0, &err);
+            return Err(err);
         }
-        // SAFETY: descriptor strings are static borrowed UTF-8 by ABI contract.
-        let plugin_name = unsafe { str_from_axion(descriptor.name) }.to_owned();
-        let api_version = unsafe { str_from_axion(descriptor.api_version) }.to_owned();
+        let api_version = match unsafe { str_from_axion_checked(descriptor.api_version) } {
+            Ok(v) => v.to_owned(),
+            Err(status) => {
+                unsafe { dlclose(library) };
+                let err = format!(
+                    "{plugin_name}: invalid api_version string in descriptor (status={status})"
+                );
+                self.shared.log(0, &err);
+                return Err(err);
+            }
+        };
 
         let handle = next_handle();
         register_owner(handle, &self.host_state, OwnerKind::Plugin);
@@ -678,7 +855,17 @@ impl PluginManager {
         };
         // SAFETY: `HOST_API` is static and lives for the whole process; the plugin
         // handle is unique and registered in the host registry.
-        let status = unsafe { on_load(&HOST_API, handle) };
+        let status = match call_plugin_callback(&plugin_name, "on_load", || unsafe {
+            on_load(&HOST_API, handle)
+        }) {
+            Ok(status) => status,
+            Err(err) => {
+                unregister_owner(handle);
+                unsafe { dlclose(library) };
+                self.shared.log(0, &err);
+                return Err(err);
+            }
+        };
         if status != AXION_OK {
             unregister_owner(handle);
             unsafe { dlclose(library) };
@@ -686,13 +873,36 @@ impl PluginManager {
         }
         if let Some(on_enable) = descriptor.on_enable {
             // SAFETY: the plugin was loaded above and is never unloaded in v0.1.
-            let status = unsafe { on_enable(handle) };
+            let status = match call_plugin_callback(&plugin_name, "on_enable", || unsafe {
+                on_enable(handle)
+            }) {
+                Ok(status) => status,
+                Err(err) => {
+                    if let Some(on_disable) = descriptor.on_disable {
+                        let _ = call_plugin_callback(&plugin_name, "on_disable", || unsafe {
+                            on_disable(handle)
+                        });
+                    }
+                    if let Some(on_unload) = descriptor.on_unload {
+                        let _ = call_plugin_callback(&plugin_name, "on_unload", || unsafe {
+                            on_unload()
+                        });
+                    }
+                    unregister_owner(handle);
+                    unsafe { dlclose(library) };
+                    self.shared.log(0, &err);
+                    return Err(err);
+                }
+            };
             if status != AXION_OK {
                 if let Some(on_disable) = descriptor.on_disable {
-                    unsafe { on_disable(handle) };
+                    let _ = call_plugin_callback(&plugin_name, "on_disable", || unsafe {
+                        on_disable(handle)
+                    });
                 }
                 if let Some(on_unload) = descriptor.on_unload {
-                    unsafe { on_unload() };
+                    let _ =
+                        call_plugin_callback(&plugin_name, "on_unload", || unsafe { on_unload() });
                 }
                 unregister_owner(handle);
                 unsafe { dlclose(library) };
@@ -780,8 +990,13 @@ fn last_dlerror() -> String {
 
 unsafe extern "C" fn host_log(level: u32, message: AxionStr) {
     if let Some(shared) = current_host().and_then(|state| state.shared.upgrade()) {
-        // SAFETY: ABI strings are valid UTF-8 for the duration of the call.
-        shared.log(level, str_from_axion(message));
+        match str_from_axion_checked(message) {
+            Ok(msg) => shared.log(level, msg),
+            Err(status) => shared.log(
+                0,
+                &format!("plugin log rejected: invalid AxionStr (status={status})"),
+            ),
+        }
     }
 }
 
@@ -790,11 +1005,34 @@ unsafe extern "C" fn host_capabilities() -> u32 {
 }
 
 unsafe extern "C" fn host_get_api(
-    _name: AxionStr,
-    _version: u32,
-    _out: *mut *const c_void,
-    _out_size: *mut u32,
+    name: AxionStr,
+    version: u32,
+    out: *mut *const c_void,
+    out_size: *mut u32,
 ) -> u32 {
+    let name = match str_from_axion_checked(name) {
+        Ok(name) => name,
+        Err(status) => return status,
+    };
+    if out.is_null() || out_size.is_null() {
+        return AXION_INVALID_ARG;
+    }
+
+    for (api_name, api_version, struct_size) in SUPPORTED_HOST_API_NAMES {
+        if *api_name == name {
+            if *api_version != version {
+                return AXION_VERSION_MISMATCH;
+            }
+            // SAFETY: out pointers are validated above.
+            unsafe {
+                *out = std::ptr::null();
+                *out_size = *struct_size;
+            }
+            // No additive v1 APIs exposed yet; this keeps name/version validation explicit.
+            return AXION_UNSUPPORTED;
+        }
+    }
+
     AXION_UNSUPPORTED
 }
 
@@ -840,9 +1078,13 @@ unsafe extern "C" fn host_replace_field(
     field: u32,
     value: AxionBytes,
 ) -> u32 {
-    if ctx.is_null() || (value.ptr.is_null() && value.len != 0) {
+    if ctx.is_null() {
         return AXION_INVALID_ARG;
     }
+    let bytes = match bytes_from_axion_checked(value) {
+        Ok(bytes) => bytes,
+        Err(status) => return status,
+    };
     // SAFETY: the plugin supplied a readable event context for the call.
     let ctx = unsafe { &*ctx };
     if ctx.size != size_of::<AxionEventContext>() as u32
@@ -853,12 +1095,6 @@ unsafe extern "C" fn host_replace_field(
     {
         return AXION_INVALID_ARG;
     }
-    let bytes = if value.len == 0 {
-        &[][..]
-    } else {
-        // SAFETY: the plugin supplies a readable buffer of `len` bytes for the call.
-        unsafe { std::slice::from_raw_parts(value.ptr, value.len as usize) }
-    };
     EVENT_CAPTURES.with(|stack| {
         let mut stack = stack.borrow_mut();
         match stack.last_mut() {
@@ -884,7 +1120,7 @@ unsafe extern "C" fn host_schedule(
     if kind != OwnerKind::Plugin || out.is_null() {
         return AXION_INVALID_ARG;
     }
-    let id = state.schedule(delay_ticks, callback, userdata);
+    let id = state.schedule(plugin, delay_ticks, callback, userdata);
     if id == AXION_HANDLE_NONE {
         return AXION_INVALID_ARG;
     }
@@ -922,5 +1158,188 @@ unsafe extern "C" fn host_free(ptr: *mut c_void) {
     if !ptr.is_null() {
         // SAFETY: `ptr` must come from `host_alloc`; that is the ABI contract.
         unsafe { free(ptr) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axion_api::abi::{
+        AxionEventContext, AXION_ABI_VERSION, AXION_CAP_MULTI_THREAD_DISPATCH,
+        AXION_CAP_PACKET_INTERCEPT, AXION_CAP_SCHEDULER, AXION_INVALID_ARG, AXION_UNSUPPORTED,
+        AXION_VERSION_MISMATCH,
+    };
+    use axion_api::util::axion_str;
+    use axion_api::{EventPayload, EVENT_PLAYER_JOIN};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn test_host() -> (Arc<HostState>, Arc<SharedState>) {
+        let shared = SharedState::new(crate::ServerConfig::default());
+        (Arc::new(HostState::new(shared.clone())), shared)
+    }
+
+    #[test]
+    fn descriptor_rejects_min_host_abi_mismatch_before_load() {
+        let descriptor = AxionPluginV1 {
+            struct_size: size_of::<AxionPluginV1>() as u32,
+            version: 1,
+            min_host_abi: AXION_ABI_VERSION + 1,
+            flags: 0,
+            name: axion_str("bad-abi"),
+            api_version: axion_str("0.1.0"),
+            on_load: None,
+            on_enable: None,
+            on_disable: None,
+            on_unload: None,
+        };
+        let err = validate_descriptor(&descriptor, "bad-abi").unwrap_err();
+        assert_eq!(err.0, AXION_VERSION_MISMATCH);
+        assert!(err.1.contains("ABI version mismatch before on_load"));
+        assert!(err.1.contains("min_host_abi"));
+    }
+
+    #[test]
+    fn descriptor_rejects_unknown_required_flags_before_load() {
+        let descriptor = AxionPluginV1 {
+            struct_size: size_of::<AxionPluginV1>() as u32,
+            version: 1,
+            min_host_abi: AXION_ABI_VERSION,
+            flags: 1 << 31,
+            name: axion_str("bad-flags"),
+            api_version: axion_str("0.1.0"),
+            on_load: None,
+            on_enable: None,
+            on_disable: None,
+            on_unload: None,
+        };
+        let err = validate_descriptor(&descriptor, "bad-flags").unwrap_err();
+        assert_eq!(err.0, AXION_INVALID_ARG);
+        assert!(err.1.contains("unknown plugin flags"));
+        assert!(err.1.contains("before on_load"));
+    }
+
+    #[test]
+    fn host_capabilities_and_get_api_are_explicit() {
+        let caps = unsafe { host_capabilities() };
+        assert_eq!(
+            caps,
+            AXION_CAP_PACKET_INTERCEPT | AXION_CAP_SCHEDULER | AXION_CAP_MULTI_THREAD_DISPATCH
+        );
+        assert_eq!(caps & axion_api::abi::AXION_CAP_PLAYER_API, 0);
+
+        let mut out: *const c_void = std::ptr::null();
+        let mut out_size: u32 = 99;
+        let status =
+            unsafe { host_get_api(axion_str("axion.unknown.v1"), 1, &mut out, &mut out_size) };
+        assert_eq!(status, AXION_UNSUPPORTED);
+
+        let status = unsafe {
+            host_get_api(
+                AxionStr {
+                    ptr: std::ptr::null(),
+                    len: 2,
+                },
+                1,
+                &mut out,
+                &mut out_size,
+            )
+        };
+        assert_eq!(status, AXION_INVALID_ARG);
+    }
+
+    #[test]
+    fn host_replace_field_rejects_invalid_slices_and_context() {
+        let bad = AxionBytes {
+            ptr: std::ptr::null(),
+            len: 3,
+        };
+        let ctx = AxionEventContext {
+            size: size_of::<AxionEventContext>() as u32,
+            version: 1,
+            subscription: 1,
+            host: &HOST_API,
+            event_type: EVENT_PLAYER_JOIN,
+            reserved: EVENT_CONTEXT_MAGIC,
+        };
+        assert_eq!(
+            unsafe { host_replace_field(&ctx, FIELD_PLAYER_NAME, bad) },
+            AXION_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe {
+                host_replace_field(
+                    std::ptr::null(),
+                    FIELD_PLAYER_NAME,
+                    AxionBytes {
+                        ptr: std::ptr::null(),
+                        len: 0,
+                    },
+                )
+            },
+            AXION_INVALID_ARG
+        );
+    }
+
+    #[test]
+    fn host_log_rejects_invalid_utf8_without_panicking() {
+        let (host, _shared) = test_host();
+        let _guard = CurrentHostGuard::enter(host.clone());
+        let bad = AxionStr {
+            ptr: [0xffu8].as_ptr(),
+            len: 1,
+        };
+        // Should not panic; invalid UTF-8 is rejected with explicit status.
+        unsafe { host_log(2, bad) };
+    }
+
+    static AFTER_CALLED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn after_handler(_ctx: *const AxionEventContext, _payload: *const c_void) {
+        AFTER_CALLED.store(true, Ordering::SeqCst);
+    }
+
+    static OTHER_CALLED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn other_handler(_ctx: *const AxionEventContext, _payload: *const c_void) {
+        OTHER_CALLED.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn disabled_c_plugin_is_skipped_but_other_handlers_continue() {
+        AFTER_CALLED.store(false, Ordering::SeqCst);
+        OTHER_CALLED.store(false, Ordering::SeqCst);
+        let (host, shared) = test_host();
+        let plugin = 42;
+        register_owner(plugin, &host, OwnerKind::Plugin);
+
+        host.subscribe(
+            plugin,
+            EVENT_PLAYER_JOIN,
+            0,
+            after_handler,
+            std::ptr::null_mut(),
+        );
+        host.subscribe(
+            99,
+            EVENT_PLAYER_JOIN,
+            1,
+            other_handler,
+            std::ptr::null_mut(),
+        );
+        shared.events().disable_plugin(plugin);
+
+        let mut control = EventControl::default();
+        host.dispatch(
+            EVENT_PLAYER_JOIN,
+            &EventPayload::Player {
+                player: 1,
+                name: "Alex".to_owned(),
+                uuid: [1; 16],
+            },
+            &mut control,
+        );
+        assert!(!AFTER_CALLED.load(Ordering::SeqCst));
+        assert!(OTHER_CALLED.load(Ordering::SeqCst));
+        unregister_owner(plugin);
     }
 }
