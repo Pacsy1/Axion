@@ -72,6 +72,16 @@ def string(value: str) -> bytes:
     return struct.pack(">H", len(raw)) + raw
 
 
+def long_value(value) -> int:
+    """Decodes a 64-bit value, including minecraft-data's [high, low] form."""
+    if isinstance(value, list) and len(value) == 2:
+        combined = (int(value[0]) << 32) | (int(value[1]) & 0xFFFFFFFF)
+        if combined >= 1 << 63:
+            combined -= 1 << 64
+        return combined
+    return int(value)
+
+
 def payload(tag_type: int, value) -> bytes:
     if tag_type == TAG_END:
         return b""
@@ -82,10 +92,7 @@ def payload(tag_type: int, value) -> bytes:
     if tag_type == TAG_INT:
         return struct.pack(">i", int(value))
     if tag_type == TAG_LONG:
-        if isinstance(value, list) and len(value) == 2:
-            # minecraft-data writes 64-bit values as [high, low] 32-bit halves.
-            value = (int(value[0]) << 32) | (int(value[1]) & 0xFFFFFFFF)
-        return struct.pack(">q", int(value))
+        return struct.pack(">q", long_value(value))
     if tag_type == TAG_FLOAT:
         return struct.pack(">f", float(value))
     if tag_type == TAG_DOUBLE:
@@ -115,7 +122,7 @@ def payload(tag_type: int, value) -> bytes:
         values = [int(v) for v in value]
         return struct.pack(">i", len(values)) + b"".join(struct.pack(">i", v) for v in values)
     if tag_type == TAG_LONG_ARRAY:
-        values = [int(v) for v in value]
+        values = [long_value(v) for v in value]
         return struct.pack(">i", len(values)) + b"".join(struct.pack(">q", v) for v in values)
     raise ValueError(f"unsupported NBT tag type: {tag_type}")
 
@@ -151,6 +158,8 @@ def generate(source: Path, target: Path) -> None:
 
 
 if __name__ == "__main__":
+    assert long_value([0, 2345]) == 2345
+    assert long_value([-1, -1]) == -1
     root_dir = Path(__file__).resolve().parent.parent
     generate(
         root_dir / "data" / "26.3" / "loginPacket.json",
