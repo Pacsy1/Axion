@@ -3,16 +3,17 @@
 //! This module owns four small building blocks that the server can share
 //! without pulling in a logging or metrics crate:
 //!
-//! - [`LogLevel`], [`LogFormat`] and the two built-in [`LogFormatter`]s.
+//! - [`LogLevel`], [`LogFormat`], [`ColorMode`] and the built-in [`LogFormatter`]s.
 //! - [`LogSink`], a thread-safe structured sink with a bounded history ring.
+//! - [`LogWriter`] implementations for stdout, stderr and size-rotated files.
 //! - [`Counter`] and [`Gauge`], atomic monotonic counters and signed gauges.
 //! - [`HealthMonitor`] and [`HealthSnapshot`], an in-memory health view.
 //!
 //! Redaction happens **before** a record is formatted or stored, using
 //! [`SecretRedactor`] by default. That keeps tokens, session URLs and other
 //! secret-like values out of both console output and the crash-report ring.
-//! No primitive in this module performs file I/O; callers can render text and
-//! feed it to their own writer or rotating sink.
+//! Only [`RotatingFileWriter`] performs file I/O; all other primitives are
+//! in-memory and can be fed to a custom [`LogWriter`].
 //!
 //! ```
 //! use std::sync::Arc;
@@ -28,10 +29,15 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Debug, Display, Write as _};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 /// Text used in place of a value that may contain a credential.
 pub const REDACTED: &str = "<redacted>";
@@ -151,6 +157,145 @@ impl Display for LogFormat {
 }
 
 impl std::str::FromStr for LogFormat {
+    type Err = ();
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::parse(input).ok_or(())
+    }
+}
+
+/// When ANSI colors may be emitted by a terminal formatter.
+///
+/// Colors are never inserted into JSON lines or file destinations. Both
+/// [`Self::Auto`] and [`Self::Always`] require a real terminal, so redirected
+/// output stays escape-code free; `always` only overrides `NO_COLOR` when a
+/// terminal is present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorMode {
+    /// Use color on a terminal unless `NO_COLOR` is set.
+    #[default]
+    Auto,
+    /// Use color on a terminal even when `NO_COLOR` is set.
+    Always,
+    /// Never use color.
+    Never,
+}
+
+impl ColorMode {
+    /// Stable lowercase name of the mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    /// Parses a mode name, case-insensitively.
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "auto" | "tty" => Some(Self::Auto),
+            "always" | "force" => Some(Self::Always),
+            "never" | "off" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode allows color on file descriptor `fd`.
+    ///
+    /// This checks `isatty(3)` through libc and therefore returns `false` for
+    /// pipes and redirected files on Unix. The check is skipped on platforms
+    /// without the FFI symbol, which also disables color.
+    pub fn enabled_on(self, fd: i32) -> bool {
+        if self == Self::Never {
+            return false;
+        }
+        if !is_terminal(fd) {
+            return false;
+        }
+        self == Self::Always || std::env::var_os("NO_COLOR").is_none()
+    }
+}
+
+impl Display for ColorMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ColorMode {
+    type Err = ();
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::parse(input).ok_or(())
+    }
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn is_terminal(fd: i32) -> bool {
+    // SAFETY: `isatty` only inspects the descriptor and has no preconditions.
+    unsafe { isatty(fd) == 1 }
+}
+
+#[cfg(not(unix))]
+fn is_terminal(_fd: i32) -> bool {
+    false
+}
+
+/// Destination selected by the server configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogDestination {
+    /// Standard output.
+    #[default]
+    Stdout,
+    /// Standard error.
+    Stderr,
+    /// A rotating file under the data root.
+    File,
+}
+
+impl LogDestination {
+    /// Stable lowercase name of the destination.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+            Self::File => "file",
+        }
+    }
+
+    /// Parses a destination name, case-insensitively.
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "stdout" | "out" => Some(Self::Stdout),
+            "stderr" | "err" => Some(Self::Stderr),
+            "file" => Some(Self::File),
+            _ => None,
+        }
+    }
+
+    /// File descriptor used for the terminal color check, if any.
+    pub const fn terminal_fd(self) -> Option<i32> {
+        match self {
+            Self::Stdout => Some(1),
+            Self::Stderr => Some(2),
+            Self::File => None,
+        }
+    }
+}
+
+impl Display for LogDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for LogDestination {
     type Err = ();
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
@@ -400,6 +545,36 @@ impl LogFormatter for JsonFormatter {
     }
 }
 
+/// Text formatter that colors only the severity tag.
+///
+/// This is selected by the [`LogSinkBuilder::color`] flag. It is never used for
+/// JSON or file output, and every emitted line still contains exactly one
+/// newline, written by the sink's writer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColorTextFormatter;
+
+impl LogFormatter for ColorTextFormatter {
+    fn format(&self, record: &LogRecord) -> String {
+        let plain = TextFormatter.format(record);
+        let tag = format!("[{}]", record.level.as_str());
+        let Some(index) = plain.find(&tag) else {
+            return plain;
+        };
+        let mut out = String::with_capacity(plain.len() + 16);
+        out.push_str(&plain[..index]);
+        out.push_str(match record.level {
+            LogLevel::Error => "\x1b[31m",
+            LogLevel::Warn => "\x1b[33m",
+            LogLevel::Info => "\x1b[32m",
+            LogLevel::Debug | LogLevel::Trace => "\x1b[36m",
+        });
+        out.push_str(&tag);
+        out.push_str("\x1b[0m");
+        out.push_str(&plain[index + tag.len()..]);
+        out
+    }
+}
+
 /// Destination for formatted log lines.
 ///
 /// Implementations must be thread-safe and must not add a trailing newline;
@@ -510,6 +685,157 @@ impl LogWriter for StderrWriter {
     }
 }
 
+/// Default rotation threshold of [`RotatingFileWriter`] (10 MiB).
+pub const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Default number of rotated files retained by [`RotatingFileWriter`].
+pub const DEFAULT_LOG_KEEP: usize = 3;
+
+#[derive(Debug)]
+struct RotatingFileState {
+    file: File,
+    len: u64,
+}
+
+/// Append-only [`LogWriter`] with size-based rotation.
+///
+/// Writes and rotation share one mutex, so concurrent client threads never
+/// interleave or lose lines. Each line is flushed before returning. Rotated
+/// files use `path.N` with the newest at `path.1`; at most `keep` rotated files
+/// remain. Files are created with mode `0600` on Unix.
+#[derive(Debug)]
+pub struct RotatingFileWriter {
+    path: PathBuf,
+    max_bytes: u64,
+    keep: usize,
+    state: Mutex<RotatingFileState>,
+}
+
+impl RotatingFileWriter {
+    /// Opens `path` with the default 10 MiB threshold and three kept files.
+    pub fn new(path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::with_rotation(path, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_KEEP)
+    }
+
+    /// Opens `path` with explicit rotation settings.
+    ///
+    /// `max_bytes` is rounded up to at least one byte and `keep` to at least
+    /// one retained file.
+    pub fn with_rotation(
+        path: impl Into<PathBuf>,
+        max_bytes: u64,
+        keep: usize,
+    ) -> io::Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = open_log_file(&path)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            path,
+            max_bytes: max_bytes.max(1),
+            keep: keep.max(1),
+            state: Mutex::new(RotatingFileState { file, len }),
+        })
+    }
+
+    /// Log file currently being appended.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Rotation threshold in bytes.
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// Number of retained rotated files.
+    pub const fn keep(&self) -> usize {
+        self.keep
+    }
+
+    /// Closes and reopens the current log file.
+    ///
+    /// A config or external-log rotation that replaced the file on disk takes
+    /// effect on the next write after this call, without rebuilding the sink.
+    pub fn reopen(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.file.flush()?;
+        let file = open_log_file(&self.path)?;
+        state.len = file.metadata()?.len();
+        state.file = file;
+        Ok(())
+    }
+
+    /// Writes one line and flushes it, rotating first when the threshold is reached.
+    pub fn write(&self, line: &str) -> io::Result<()> {
+        let bytes = line.as_bytes();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let next_len = state.len.saturating_add(bytes.len() as u64 + 1);
+        if state.len > 0 && next_len > self.max_bytes {
+            rotate_log_file(&self.path, self.keep)?;
+            state.file = open_log_file(&self.path)?;
+            state.len = 0;
+        }
+        state.file.write_all(bytes)?;
+        state.file.write_all(b"\n")?;
+        state.file.flush()?;
+        state.len = state.len.saturating_add(bytes.len() as u64 + 1);
+        Ok(())
+    }
+
+    /// Flushes the current file.
+    pub fn flush(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.file.flush()
+    }
+}
+
+impl LogWriter for RotatingFileWriter {
+    fn write_line(&self, line: &str) {
+        if let Err(error) = self.write(line) {
+            eprintln!("log write failed: {error}");
+        }
+    }
+}
+
+fn open_log_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
+}
+
+fn rotate_log_file(path: &Path, keep: usize) -> io::Result<()> {
+    for index in (1..keep).rev() {
+        let from = numbered_log_path(path, index);
+        if from.exists() {
+            let to = numbered_log_path(path, index + 1);
+            if to.exists() {
+                fs::remove_file(&to)?;
+            }
+            fs::rename(from, to)?;
+        }
+    }
+    if path.exists() {
+        let first = numbered_log_path(path, 1);
+        if first.exists() {
+            fs::remove_file(&first)?;
+        }
+        fs::rename(path, first)?;
+    }
+    Ok(())
+}
+
+fn numbered_log_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
+}
+
 /// A bounded FIFO ring that keeps the newest `capacity` items.
 ///
 /// The buffer is protected by a mutex, so producers on client threads and
@@ -595,6 +921,9 @@ pub struct LogSinkBuilder {
     min_level: LogLevel,
     writer: Arc<dyn LogWriter>,
     formatter: Arc<dyn LogFormatter>,
+    format: LogFormat,
+    custom_formatter: bool,
+    color: bool,
     redactor: Arc<dyn Redactor>,
     clock: Arc<dyn Clock>,
     history_capacity: usize,
@@ -617,6 +946,9 @@ impl LogSinkBuilder {
             min_level: LogLevel::Info,
             writer: Arc::new(writer),
             formatter: Arc::new(TextFormatter),
+            format: LogFormat::Text,
+            custom_formatter: false,
+            color: false,
             redactor: Arc::new(SecretRedactor),
             clock: Arc::new(SystemClock),
             history_capacity: 100,
@@ -635,12 +967,24 @@ impl LogSinkBuilder {
             LogFormat::Text => Arc::new(TextFormatter) as Arc<dyn LogFormatter>,
             LogFormat::Json => Arc::new(JsonFormatter) as Arc<dyn LogFormatter>,
         };
+        self.format = format;
+        self.custom_formatter = false;
         self
     }
 
     /// Installs a custom formatter.
     pub fn formatter<F: LogFormatter + 'static>(mut self, formatter: F) -> Self {
         self.formatter = Arc::new(formatter);
+        self.custom_formatter = true;
+        self
+    }
+
+    /// Enables ANSI color for the built-in text formatter.
+    ///
+    /// Callers should derive this from [`ColorMode::enabled_on`] for stdout or
+    /// stderr. JSON output, custom formatters and file writers stay plain.
+    pub fn color(mut self, enabled: bool) -> Self {
+        self.color = enabled;
         self
     }
 
@@ -664,10 +1008,15 @@ impl LogSinkBuilder {
 
     /// Finishes construction.
     pub fn build(self) -> LogSink {
+        let formatter = if self.color && self.format == LogFormat::Text && !self.custom_formatter {
+            Arc::new(ColorTextFormatter) as Arc<dyn LogFormatter>
+        } else {
+            self.formatter
+        };
         LogSink {
             min_level: AtomicU8::new(self.min_level.as_u8()),
             writer: self.writer,
-            formatter: self.formatter,
+            formatter,
             redactor: self.redactor,
             clock: self.clock,
             history: LogRingBuffer::new(self.history_capacity),
@@ -1691,5 +2040,116 @@ mod tests {
         let started = Instant::now() - Duration::from_millis(5);
         health_wait(started, Duration::from_millis(1));
         assert!(started.elapsed() >= Duration::from_millis(1));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "axion-observability-{tag}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn color_modes_never_color_redirected_output_or_json() {
+        assert_eq!(ColorMode::parse("AUTO"), Some(ColorMode::Auto));
+        assert_eq!(ColorMode::parse("force"), Some(ColorMode::Always));
+        assert_eq!(ColorMode::parse("off"), Some(ColorMode::Never));
+        assert_eq!(LogDestination::parse("err"), Some(LogDestination::Stderr));
+        assert_eq!(LogDestination::Stdout.terminal_fd(), Some(1));
+        assert_eq!(LogDestination::File.terminal_fd(), None);
+        assert!(!ColorMode::Never.enabled_on(1));
+
+        let dir = temp_dir("color");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("redirected.txt");
+        let file = fs::File::create(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = file.as_raw_fd();
+            assert!(!ColorMode::Auto.enabled_on(fd));
+            assert!(!ColorMode::Always.enabled_on(fd));
+        }
+        drop(file);
+
+        let record = record(0, "test", "hello", &[]);
+        let colored = ColorTextFormatter.format(&record);
+        assert!(colored.contains("\x1b[32m[INFO]\x1b[0m"));
+        assert!(!colored.contains('\n'));
+
+        let writer = Arc::new(MemoryWriter::new());
+        let sink = LogSink::builder(writer.clone())
+            .format(LogFormat::Json)
+            .color(true)
+            .build();
+        sink.info("test", "hello");
+        assert!(!writer.lines()[0].contains('\x1b'));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotating_writer_caps_files_and_keeps_every_line() {
+        let dir = temp_dir("rotate");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("axion.log");
+        let writer = RotatingFileWriter::with_rotation(&path, 80, 2).unwrap();
+        for index in 0..12 {
+            writer
+                .write(&format!("line-{index:02}-abcdefghijk"))
+                .unwrap();
+        }
+        assert!(path.exists());
+        assert!(numbered_log_path(&path, 1).exists());
+        assert!(numbered_log_path(&path, 2).exists());
+        assert!(!numbered_log_path(&path, 3).exists());
+        let total: usize = [
+            &path,
+            &numbered_log_path(&path, 1),
+            &numbered_log_path(&path, 2),
+        ]
+        .iter()
+        .map(|file| fs::read_to_string(file).unwrap().lines().count())
+        .sum();
+        assert_eq!(total, 12);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotating_writer_is_thread_safe_and_can_reopen() {
+        let dir = temp_dir("threads");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("axion.log");
+        let writer = Arc::new(RotatingFileWriter::new(&path).unwrap());
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let writer = Arc::clone(&writer);
+            handles.push(thread::spawn(move || {
+                for index in 0..25 {
+                    writer
+                        .write(&format!("worker-{worker}-{index:02}"))
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 100);
+
+        fs::write(&path, "replaced\n").unwrap();
+        writer.reopen().unwrap();
+        writer.write("fresh").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "replaced\nfresh\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

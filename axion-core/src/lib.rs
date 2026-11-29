@@ -23,7 +23,9 @@ pub use console::{
     CommandSource,
 };
 pub use observability::{
-    HealthMonitor, HealthSnapshot, HealthStatus, LogFormat, LogLevel, LogSink, Metrics,
+    ColorMode, ColorTextFormatter, HealthMonitor, HealthSnapshot, HealthStatus, LogDestination,
+    LogFormat, LogLevel, LogSink, LogWriter, MemoryWriter, Metrics, RotatingFileWriter,
+    DEFAULT_LOG_KEEP, DEFAULT_LOG_MAX_BYTES,
 };
 pub use permissions::{
     AuditEntry, AuditLog, JsonValue, OperatorEntry, OperatorStore, PermissionDecision,

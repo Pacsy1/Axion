@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::auth::parse_player_uuid;
-use crate::observability::{LogFormat, LogLevel};
+use crate::observability::{
+    ColorMode, LogDestination, LogFormat, LogLevel, DEFAULT_LOG_KEEP, DEFAULT_LOG_MAX_BYTES,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -98,6 +100,16 @@ pub struct ServerConfig {
     pub log_format: LogFormat,
     /// Number of recent log records retained for crash reports.
     pub log_history: usize,
+    /// Where log lines are written.
+    pub log_destination: LogDestination,
+    /// Log file used when `log-destination = file`.
+    pub log_file: PathBuf,
+    /// Rotate the log file after this many bytes.
+    pub log_max_bytes: u64,
+    /// Number of rotated log files to retain.
+    pub log_keep: usize,
+    /// ANSI color policy for terminal output.
+    pub color: ColorMode,
     /// Prefix used for Prometheus-style metric names.
     pub metrics_prefix: String,
     /// Sliding window for login attempts, in seconds.
@@ -146,6 +158,11 @@ impl Default for ServerConfig {
             log_level: LogLevel::Info,
             log_format: LogFormat::Text,
             log_history: 100,
+            log_destination: LogDestination::Stdout,
+            log_file: PathBuf::from("logs/axion.log"),
+            log_max_bytes: DEFAULT_LOG_MAX_BYTES,
+            log_keep: DEFAULT_LOG_KEEP,
+            color: ColorMode::Auto,
             metrics_prefix: "axion".to_owned(),
             login_window_seconds: 60,
             login_max_attempts: 5,
@@ -269,6 +286,25 @@ impl ServerConfig {
                 "log-history {} is outside 0..=10000",
                 self.log_history
             ));
+        }
+        if self.log_file.as_os_str().is_empty()
+            || self.log_file.is_absolute()
+            || self
+                .log_file
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || self.log_file.to_string_lossy().len() > 512
+        {
+            errors.push("log-file must be a relative path inside the data root".to_owned());
+        }
+        if !(1..=1024 * 1024 * 1024).contains(&self.log_max_bytes) {
+            errors.push(format!(
+                "log-max-bytes {} is outside 1..=1073741824",
+                self.log_max_bytes
+            ));
+        }
+        if !(1..=32).contains(&self.log_keep) {
+            errors.push(format!("log-keep {} is outside 1..=32", self.log_keep));
         }
         if self.metrics_prefix.is_empty()
             || self.metrics_prefix.len() > 64
@@ -459,6 +495,27 @@ impl ServerConfig {
                         errors.push(format!("server.toml:{line_number}: invalid log-history"))
                     }
                 },
+                "log-destination" => match LogDestination::parse(&value) {
+                    Some(destination) => config.log_destination = destination,
+                    None => errors.push(format!(
+                        "server.toml:{line_number}: invalid log-destination"
+                    )),
+                },
+                "log-file" => config.log_file = PathBuf::from(value),
+                "log-max-bytes" => match value.parse::<u64>() {
+                    Ok(max_bytes) => config.log_max_bytes = max_bytes,
+                    Err(_) => {
+                        errors.push(format!("server.toml:{line_number}: invalid log-max-bytes"))
+                    }
+                },
+                "log-keep" => match value.parse::<usize>() {
+                    Ok(keep) => config.log_keep = keep,
+                    Err(_) => errors.push(format!("server.toml:{line_number}: invalid log-keep")),
+                },
+                "color" => match ColorMode::parse(&value) {
+                    Some(mode) => config.color = mode,
+                    None => errors.push(format!("server.toml:{line_number}: invalid color")),
+                },
                 "metrics-prefix" => config.metrics_prefix = value,
                 "login-window-seconds" => match value.parse::<u64>() {
                     Ok(seconds) => config.login_window_seconds = seconds,
@@ -621,6 +678,32 @@ mod tests {
         assert!(!config.audit_log);
         let errors = ServerConfig::parse_strict("audit-log = maybe\n").unwrap_err();
         assert!(errors.iter().any(|error| error.contains("audit-log")));
+    }
+
+    #[test]
+    fn parses_log_destination_and_color_options() {
+        let (config, warnings) = ServerConfig::parse_strict(
+            "log-destination = file\n\
+             log-file = \"logs/custom.log\"\n\
+             log-max-bytes = 4096\n\
+             log-keep = 2\n\
+             color = never\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(config.log_destination, LogDestination::File);
+        assert_eq!(config.log_file, PathBuf::from("logs/custom.log"));
+        assert_eq!(config.log_max_bytes, 4096);
+        assert_eq!(config.log_keep, 2);
+        assert_eq!(config.color, ColorMode::Never);
+
+        let errors = ServerConfig::parse_strict(
+            "log-destination = socket\nlog-file = \"../escape.log\"\ncolor = rainbow\n",
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|error| error.contains("log-destination")));
+        assert!(errors.iter().any(|error| error.contains("log-file")));
+        assert!(errors.iter().any(|error| error.contains("color")));
     }
 
     #[test]

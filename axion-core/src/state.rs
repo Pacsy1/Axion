@@ -21,7 +21,10 @@ use axion_protocol::{
 
 use crate::auth::parse_player_uuid;
 use crate::console::{CommandDispatcher, CommandOutcome, CommandSource};
-use crate::observability::{HealthMonitor, LogLevel, LogSink, StdoutWriter};
+use crate::observability::{
+    HealthMonitor, LogDestination, LogLevel, LogSink, LogWriter, RotatingFileWriter, StderrWriter,
+    StdoutWriter,
+};
 use crate::permissions::{AuditEntry, AuditLog, PermissionDecision, PermissionState};
 use crate::security::{ConnectionLimiter, IdentityGate, LoginThrottle, ThrottleDecision};
 use crate::ServerConfig;
@@ -609,6 +612,7 @@ pub struct SharedState {
     players: RwLock<Vec<Arc<Connection>>>,
     encryption_key: OnceLock<Result<Arc<RsaKeyPair>, String>>,
     log_sink: Arc<LogSink>,
+    log_file_writer: Option<Arc<RotatingFileWriter>>,
     health: Arc<HealthMonitor>,
     login_throttle: Mutex<LoginThrottle>,
     connection_limiter: ConnectionLimiter,
@@ -620,13 +624,48 @@ pub struct SharedState {
 impl SharedState {
     /// Builds a fresh shared state in [`LifecycleState::Loading`].
     pub fn new(config: ServerConfig) -> Arc<Self> {
+        let mut writer_warnings = Vec::new();
+        let mut log_file_writer = None;
+        let writer: Arc<dyn LogWriter> = match config.log_destination {
+            LogDestination::Stdout => Arc::new(StdoutWriter),
+            LogDestination::Stderr => Arc::new(StderrWriter),
+            LogDestination::File => match config.resolve_data_path(&config.log_file) {
+                Ok(path) => match RotatingFileWriter::with_rotation(
+                    path,
+                    config.log_max_bytes,
+                    config.log_keep,
+                ) {
+                    Ok(file_writer) => {
+                        let file_writer = Arc::new(file_writer);
+                        log_file_writer = Some(Arc::clone(&file_writer));
+                        file_writer
+                    }
+                    Err(error) => {
+                        writer_warnings.push(format!("could not open log file: {error}"));
+                        Arc::new(StdoutWriter)
+                    }
+                },
+                Err(error) => {
+                    writer_warnings.push(format!("could not resolve log file: {error}"));
+                    Arc::new(StdoutWriter)
+                }
+            },
+        };
+        let color = config
+            .log_destination
+            .terminal_fd()
+            .is_some_and(|fd| config.color.enabled_on(fd));
         let log_sink = Arc::new(
-            LogSink::builder(StdoutWriter)
+            LogSink::builder(writer)
                 .min_level(config.log_level)
                 .format(config.log_format)
+                .color(color)
                 .history_capacity(config.log_history)
                 .build(),
         );
+        for warning in writer_warnings {
+            log_sink.warn("logs", &warning);
+        }
         let health = Arc::new(HealthMonitor::new());
         let login_throttle = Mutex::new(LoginThrottle::new(
             Duration::from_secs(config.login_window_seconds),
@@ -672,6 +711,7 @@ impl SharedState {
             players: RwLock::new(Vec::new()),
             encryption_key: OnceLock::new(),
             log_sink,
+            log_file_writer,
             health,
             login_throttle,
             connection_limiter,
@@ -701,6 +741,16 @@ impl SharedState {
     /// Shared structured log sink.
     pub fn log_sink(&self) -> &Arc<LogSink> {
         &self.log_sink
+    }
+
+    /// Reopens the current log file after an external rotation or config reload.
+    ///
+    /// Returns `Ok(())` for terminal destinations, which have no file handle.
+    pub fn reopen_log(&self) -> io::Result<()> {
+        match &self.log_file_writer {
+            Some(writer) => writer.reopen(),
+            None => Ok(()),
+        }
     }
 
     /// Shared health monitor and metrics.
@@ -1106,7 +1156,10 @@ pub fn decode_reason(error: DecodeError) -> String {
 mod tests {
     use super::*;
     use axion_api::EventPayload;
+    use std::fs;
+    use std::path::PathBuf;
     use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn lifecycle_at(state: LifecycleState) -> Lifecycle {
         let lifecycle = Lifecycle::new();
@@ -1252,6 +1305,34 @@ mod tests {
             .unwrap();
         shared.stop();
         assert_eq!(*stopped.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn file_log_destination_writes_and_reopens() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("axion-state-log-{}-{nonce}", std::process::id()));
+        let mut config = ServerConfig::default();
+        config.data_root = root.clone();
+        config.audit_log = false;
+        config.log_destination = LogDestination::File;
+        config.log_file = PathBuf::from("logs/server.log");
+        let shared = SharedState::new(config);
+        shared.log_sink().info("test", "first line");
+        let path = root.join("logs/server.log");
+        assert!(fs::read_to_string(&path).unwrap().contains("first line"));
+
+        fs::write(&path, "external rotation\n").unwrap();
+        shared.reopen_log().unwrap();
+        shared.log_sink().info("test", "second line");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("external rotation"));
+        assert!(text.contains("second line"));
+        drop(shared);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
