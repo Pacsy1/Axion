@@ -547,7 +547,7 @@ Owner: primary agent
 Compatibility rule: protocol 777 / 26.3 is the only supported version until a versioned codec is added. Policy, data provenance and verification commands are in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 - [x] 26.3 protocol constant and vendored data. `PROTOCOL_VERSION = 777`, `VERSION_NAME = "26.3"`, `data/26.3/` snapshots and the 159,541-byte registry blob.
-- [ ] Version manifest checker using Rust/libcurl. Criteria: checks Mojang's manifest over HTTPS and reports available latest release/snapshot without adding crates. Still absent.
+- [x] Version manifest checker using Rust/libcurl. `axion-tools/src/version_manifest.rs` fetches the HTTPS manifest with certificate verification, redirects, a bounded 1 MiB response, timeout and TLS/user-agent settings; it parses `latest.release`, `latest.snapshot` and validates every version entry. `version_check [--url HTTPS_URL] [--timeout-ms N]` prints the summary. Tests cover parsing, malformed manifests, unsafe URL/timeout rejection without network and callback size bounds.
 - [x] Upgrade checklist for new Minecraft versions. Documented in [COMPATIBILITY.md](COMPATIBILITY.md): protocol JSON capture, generator run, packet-id diff, registry diff, NBT/wire diff and smoke test. Not exercised against a future version yet.
 - [x] Generator update workflow for new protocol JSON. `gen_registries --source PATH --output PATH` plus `--check` is deterministic; the committed blob verifies byte-for-byte (32 registries, 432 entries).
 - [~] Backward-compatible config migrations. `config-version = 0` migrates to 1 with a warning and `parse_strict`/`load_strict` reject out-of-range values; unknown keys only warn and the binary still uses the warning-only loader.

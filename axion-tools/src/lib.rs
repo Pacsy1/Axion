@@ -22,3 +22,5 @@ pub mod release;
 pub mod rsa;
 /// Dependency-free SHA-256 used for release checksums.
 pub mod sha256;
+/// Mojang version-manifest checker using direct libcurl FFI.
+pub mod version_manifest;
