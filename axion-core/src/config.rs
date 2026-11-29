@@ -57,6 +57,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub struct ServerConfig {
     /// Configuration schema version; version-less files are treated as `1`.
     pub config_version: u32,
+    /// Root for all mutable server data; relative paths stay inside this directory.
+    pub data_root: PathBuf,
     /// Address the listener binds to.
     pub bind: IpAddr,
     /// Listening port.
@@ -87,6 +89,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             config_version: 1,
+            data_root: PathBuf::from("."),
             bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 25565,
             motd: "Axion 26.3 — fast, lightweight, extensible".to_owned(),
@@ -106,6 +109,29 @@ impl ServerConfig {
     /// Socket address to bind.
     pub fn listen_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind, self.port)
+    }
+
+    /// Resolves a configured relative path under the data root.
+    ///
+    /// Absolute paths and `..` components are rejected so configuration cannot
+    /// escape the data directory.
+    pub fn resolve_data_path(&self, path: &Path) -> Result<PathBuf, String> {
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "path {} must be relative and stay inside the data root",
+                path.display()
+            ));
+        }
+        Ok(self.data_root.join(path))
+    }
+
+    /// Resolves the configured plugin directory under the data root.
+    pub fn plugins_path(&self) -> Result<PathBuf, String> {
+        self.resolve_data_path(&self.plugins_dir)
     }
 
     /// Parses a `key = value` file. Unknown keys and invalid values are warnings.
@@ -169,6 +195,14 @@ impl ServerConfig {
                 self.spawn_chunk_radius
             ));
         }
+        if self.data_root.is_absolute()
+            || self
+                .data_root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            errors.push("data-root must be relative and must not contain `..`".to_owned());
+        }
         if self.plugins_dir.is_absolute()
             || self
                 .plugins_dir
@@ -200,6 +234,7 @@ impl ServerConfig {
                 .trim_matches(|c| c == '"' || c == '\'')
                 .to_owned();
             match key {
+                "data-root" => config.data_root = PathBuf::from(value),
                 "config-version" => match value.parse::<u32>() {
                     Ok(0) => warnings.push(format!(
                         "server.toml:{line_number}: migrating version-less config to version 1"
@@ -348,6 +383,22 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("compression-threshold")));
         assert!(errors.iter().any(|e| e.contains("spawn-chunk-radius")));
         assert!(errors.iter().any(|e| e.contains("plugins-dir")));
+    }
+
+    #[test]
+    fn resolves_data_paths_under_the_data_root() {
+        let (config, warnings) = ServerConfig::parse("data-root = state\nplugins-dir = plugins\n");
+        assert!(warnings.is_empty());
+        assert_eq!(config.data_root, PathBuf::from("state"));
+        assert_eq!(
+            config.plugins_path().unwrap(),
+            PathBuf::from("state/plugins")
+        );
+
+        let (escaping, _) = ServerConfig::parse("data-root = ../outside\n");
+        assert!(!escaping.validate().is_empty());
+        assert!(config.resolve_data_path(Path::new("../escape")).is_err());
+        assert!(config.resolve_data_path(Path::new("/etc/passwd")).is_err());
     }
 
     #[test]

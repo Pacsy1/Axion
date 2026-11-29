@@ -157,7 +157,7 @@ Baseline in this copy: `axion-core/src/config.rs` is a warning-only `key = value
 
 **MVP / P0 — trusted local state (do these first):**
 
-- [ ] **P0.1 Structured data directory layout.** Add `data-root` (default `.`) and resolve `plugins-dir`, logs, backups and saves against it; create `world/`, `players/`, `plugins/`, `logs/`, `backups/` with 0700 on boot; keep `data/26.3/` read-only; reject absolute paths, `..` and symlink escapes in any configured path.
+- [~] **P0.1 Structured data directory layout.** `ServerConfig` now has `data-root` (default `.`), `resolve_data_path`, and `plugins_path`, with validation rejecting absolute paths and `..`. Still pending: boot-time directory creation with 0700, wiring logs/backups/saves through the resolver, and symlink-escape checks.
   - **AC:** cold boot in an empty directory creates the tree with expected modes; relative paths resolve under `data-root`; no mutable file is ever written into `data/26.3/`; unit tests cover path-escape and symlink rejection.
 - [~] **P0.2 Atomic writes for all mutable server data.** One `axion_core::config::atomic_write(path, bytes)` helper now creates a same-directory 0600 temp file, calls `sync_all`, renames, flushes the parent directory, and removes temp files on error. Still pending: route every config, save and backup write through it.
   - **AC:** injected failure at each step leaves either the old or the new complete file, never a partial one; no temp files survive a restart; test asserts fsync/rename ordering by injecting errors.
