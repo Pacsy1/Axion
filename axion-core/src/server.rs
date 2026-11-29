@@ -450,12 +450,34 @@ impl Server {
         }
     }
 
+    /// Creates a bounded pre-autosave snapshot when backups are enabled.
+    fn automatic_backup(&self, reason: &str) {
+        let keep = self.shared.backup_keep();
+        if keep == 0 {
+            return;
+        }
+        match self.shared.backup_store().create(keep) {
+            Ok(backup) => self.shared.log(
+                3,
+                &format!(
+                    "automatic backup before {reason}: {} ({} files)",
+                    backup.id, backup.files
+                ),
+            ),
+            Err(error) => self.shared.log(
+                1,
+                &format!("automatic backup before {reason} failed: {error}"),
+            ),
+        }
+    }
+
     /// Writes a snapshot of every connected player.
     fn autosave(&self, reason: &str) {
         let config = self.shared.config();
         if reason == "shutdown" && !config.save_on_stop {
             return;
         }
+        self.automatic_backup(reason);
         let tick = self.shared.tick();
         let mut saved = 0;
         let mut failed = 0;
@@ -1245,6 +1267,43 @@ mod tests {
         assert_eq!(shared.health().snapshot().health_line(), "ok");
         let _ = std::fs::remove_dir_all(&shared.config().data_root);
         shared.stop();
+    }
+
+    #[test]
+    fn autosave_creates_bounded_automatic_backups() {
+        let root = unique_temp_path("auto-backup");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("server.toml"), "config-version = 1\n").unwrap();
+        let mut config = ServerConfig::default();
+        config.data_root = root.clone();
+        config.audit_log = false;
+        config.autosave_ticks = 0;
+        config.backup_keep = 2;
+        let server = Server::new(config);
+        for _ in 0..4 {
+            server.autosave("interval");
+            assert!(server.shared().backup_store().list().unwrap().len() <= 2);
+        }
+        let backups = server.shared().backup_store().list().unwrap();
+        assert_eq!(backups.len(), 2);
+        drop(server);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn zero_backup_keep_disables_automatic_backups() {
+        let root = unique_temp_path("no-auto-backup");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = ServerConfig::default();
+        config.data_root = root.clone();
+        config.audit_log = false;
+        config.autosave_ticks = 0;
+        config.backup_keep = 0;
+        let server = Server::new(config);
+        server.autosave("interval");
+        assert!(server.shared().backup_store().list().unwrap().is_empty());
+        drop(server);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

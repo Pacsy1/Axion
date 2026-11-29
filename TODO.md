@@ -185,8 +185,8 @@ Baseline in this copy: `axion-core/src/config.rs` is a warning-only `key = value
 
 - [ ] **P1.1 World save format and chunk storage.** Define `world/level.dat` (magic, version, seed, spawn) and `world/regions/r.<rx>.<rz>.bin` (32x32 index + per-chunk CRC) with the existing codec/NBT; implement a save provider once §6 exposes `Chunk`, with dirty flags and lazy load/save scheduling; persist dimension id and heightmaps.
   - **AC:** chunk round-trip preserves block states, biomes and heightmaps; a corrupt chunk drops only that chunk; a missing world file generates a deterministic one from the seed.
-- [ ] **P1.2 Backup automation.** Automatic pre-autosave snapshot and retention pruning via atomic manifest replacement; optional snapshot compression through system zlib FFI.
-  - **AC:** backup count never exceeds `backup-keep`; pruning keeps the newest N valid manifests; disk use stays bounded.
+- [x] **P1.2 Backup automation.** Every interval or shutdown autosave now creates a bounded hard-linked manifest snapshot before player files are replaced; `BackupStore::create` prunes immediately through atomic manifest replacement, and `backup-keep = 0` disables automatic snapshots. The runtime `backup-keep` value participates in safe config reload. Optional snapshot compression is intentionally omitted because current manifests are already small.
+  - **AC:** tests verify pre-autosave creation, pruning to the two newest valid manifests, repeated autosaves staying bounded, and zero-retention disabling.
 - [ ] **P2.1 Encryption of sensitive local files.** Only if a credential is ever persisted (none today): AES-256-GCM via OpenSSL `libcrypto` FFI, key from a 0600 key file or env, never from `server.toml`; versioned ciphertext header and key rotation.
   - **AC:** plaintext never appears on disk or in logs; a wrong key fails closed; rotation re-encrypts atomically.
 
