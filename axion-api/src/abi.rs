@@ -134,11 +134,8 @@ pub type AxionSubscribeFn = unsafe extern "C" fn(
 pub type AxionUnsubscribeFn =
     unsafe extern "C" fn(plugin: AxionHandle, subscription: AxionHandle) -> u32;
 /// Replaces a mutable event field identified by an event-specific field id.
-pub type AxionReplaceFieldFn = unsafe extern "C" fn(
-    ctx: *const AxionEventContext,
-    field: u32,
-    value: AxionBytes,
-) -> u32;
+pub type AxionReplaceFieldFn =
+    unsafe extern "C" fn(ctx: *const AxionEventContext, field: u32, value: AxionBytes) -> u32;
 /// Schedules a task. On success writes the task handle.
 pub type AxionScheduleFn = unsafe extern "C" fn(
     plugin: AxionHandle,
@@ -337,7 +334,8 @@ impl AxionHostApiV1 {
 }
 
 /// Plugin lifecycle callback invoked when the host supplies its API table.
-pub type AxionPluginOnLoadFn = unsafe extern "C" fn(host: *const AxionHostApiV1, plugin: u64) -> u32;
+pub type AxionPluginOnLoadFn =
+    unsafe extern "C" fn(host: *const AxionHostApiV1, plugin: u64) -> u32;
 /// Plugin lifecycle callback invoked when the plugin is enabled.
 pub type AxionPluginOnEnableFn = unsafe extern "C" fn(plugin: u64) -> u32;
 /// Plugin lifecycle callback invoked when the plugin is disabled.

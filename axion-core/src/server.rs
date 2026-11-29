@@ -7,9 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axion_api::{
-    Plugin, EVENT_PACKET_INBOUND, EVENT_PLAYER_JOIN, EVENT_PLAYER_LEAVE,
-    EVENT_SERVER_STARTED, EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING,
-    EVENT_TICK_END, EVENT_TICK_START,
+    Plugin, EVENT_PACKET_INBOUND, EVENT_PLAYER_JOIN, EVENT_PLAYER_LEAVE, EVENT_SERVER_STARTED,
+    EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING, EVENT_TICK_END,
+    EVENT_TICK_START,
 };
 use axion_protocol::nbt::text;
 use axion_protocol::packets::{self, TabEntry};
@@ -52,7 +52,8 @@ impl Server {
     /// Runs until shutdown is requested.
     pub fn run(&mut self) -> io::Result<()> {
         let address = self.shared.config().listen_addr();
-        self.shared.log(2, &format!("starting Axion 26.3 on {address}"));
+        self.shared
+            .log(2, &format!("starting Axion 26.3 on {address}"));
         self.shared
             .events()
             .emit_server(EVENT_SERVER_STARTING, self.shared.tick());
@@ -76,7 +77,9 @@ impl Server {
         self.shared.log(2, &format!("listening on {address}"));
 
         spawn_stdin_watcher(self.shared.clone());
-        self.shared.events().emit_server(EVENT_SERVER_STARTED, self.shared.tick());
+        self.shared
+            .events()
+            .emit_server(EVENT_SERVER_STARTED, self.shared.tick());
 
         let mut last_tick = Instant::now();
         while self.shared.running() {
@@ -119,7 +122,10 @@ impl Server {
         self.plugins.tick(tick);
 
         if tick % 20 == 0 {
-            self.shared.broadcast(packets::play::UPDATE_TIME, packets::play_update_time(tick as i64));
+            self.shared.broadcast(
+                packets::play::UPDATE_TIME,
+                packets::play_update_time(tick as i64),
+            );
         }
         if tick % 100 == 0 {
             for connection in self.shared.players() {
@@ -127,14 +133,18 @@ impl Server {
                     continue;
                 }
                 if tick.saturating_sub(connection.last_pong()) > 600 {
-                    self.shared.log(1, &format!("{} timed out", connection.addr));
+                    self.shared
+                        .log(1, &format!("{} timed out", connection.addr));
                     disconnect(&connection, &self.shared, "Timed out");
                     continue;
                 }
                 let id = tick as i64;
                 connection.request_keepalive(id);
-                self.shared
-                    .send(&connection, packets::play::KEEP_ALIVE, packets::keep_alive(id));
+                self.shared.send(
+                    &connection,
+                    packets::play::KEEP_ALIVE,
+                    packets::keep_alive(id),
+                );
             }
         }
 
@@ -146,7 +156,9 @@ impl Server {
     /// Disconnects players, stops plugins and emits shutdown events.
     fn shutdown(&mut self) {
         let tick = self.shared.tick();
-        self.shared.events().emit_server(EVENT_SERVER_STOPPING, tick);
+        self.shared
+            .events()
+            .emit_server(EVENT_SERVER_STOPPING, tick);
         for connection in self.shared.players() {
             disconnect(&connection, &self.shared, "Server stopping");
         }
@@ -157,26 +169,28 @@ impl Server {
 }
 
 fn spawn_stdin_watcher(shared: Arc<SharedState>) {
-    let _ = thread::Builder::new().name("axion-console".to_owned()).spawn(move || {
-        let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(line) if line.trim().eq_ignore_ascii_case("stop") => {
-                    shared.stop();
-                    break;
-                }
-                Ok(line) if line.trim().eq_ignore_ascii_case("tps") => {
-                    shared.log(2, &format!("tick {}", shared.tick()));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    shared.log(1, &format!("console read failed: {error}"));
-                    break;
+    let _ = thread::Builder::new()
+        .name("axion-console".to_owned())
+        .spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(line) if line.trim().eq_ignore_ascii_case("stop") => {
+                        shared.stop();
+                        break;
+                    }
+                    Ok(line) if line.trim().eq_ignore_ascii_case("tps") => {
+                        shared.log(2, &format!("tick {}", shared.tick()));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        shared.log(1, &format!("console read failed: {error}"));
+                        break;
+                    }
                 }
             }
-        }
-        // EOF (for example a redirected stdin) is not a shutdown request.
-    });
+            // EOF (for example a redirected stdin) is not a shutdown request.
+        });
 }
 
 fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>) {
@@ -222,9 +236,12 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>) {
     }
     if joined {
         if let Some(profile) = connection.profile() {
-            shared
-                .events()
-                .emit_player(EVENT_PLAYER_LEAVE, connection.id, &profile.username, profile.uuid);
+            shared.events().emit_player(
+                EVENT_PLAYER_LEAVE,
+                connection.id,
+                &profile.username,
+                profile.uuid,
+            );
         }
     }
     shared.remove_player(connection.id);
@@ -240,8 +257,8 @@ fn handle_packet(
 ) -> Result<(), String> {
     match connection.state() {
         ClientState::Handshake => {
-            let (version, host, port, next) = packets::parse_handshake(body)
-                .ok_or_else(|| "invalid handshake".to_owned())?;
+            let (version, host, port, next) =
+                packets::parse_handshake(body).ok_or_else(|| "invalid handshake".to_owned())?;
             connection.set_protocol_version(version);
             let _ = (host, port);
             match next {
@@ -275,14 +292,19 @@ fn handle_packet(
                 let time = axion_protocol::Cursor::new(body)
                     .read_i64()
                     .map_err(|error| format!("invalid ping: {error}"))?;
-                send(shared, connection, packets::status::PONG, packets::status_pong(time));
+                send(
+                    shared,
+                    connection,
+                    packets::status::PONG,
+                    packets::status_pong(time),
+                );
             }
             other => return Err(format!("unexpected status packet 0x{other:02x}")),
         },
         ClientState::Login => match id {
             packets::login::START => {
-                let (username, uuid) =
-                    packets::parse_login_start(body).ok_or_else(|| "invalid login start".to_owned())?;
+                let (username, uuid) = packets::parse_login_start(body)
+                    .ok_or_else(|| "invalid login start".to_owned())?;
                 if !(1..=16).contains(&username.len())
                     || username.chars().any(|ch| ch.is_control() || ch == '§')
                 {
@@ -317,7 +339,12 @@ fn handle_packet(
                 }
                 let mut flags = axion_protocol::Writer::new();
                 flags.write_varint(1).write_string("minecraft:vanilla");
-                send(shared, connection, packets::config::FEATURE_FLAGS, flags.into_inner());
+                send(
+                    shared,
+                    connection,
+                    packets::config::FEATURE_FLAGS,
+                    flags.into_inner(),
+                );
                 send(
                     shared,
                     connection,
@@ -336,7 +363,12 @@ fn handle_packet(
                 let value = axion_protocol::Cursor::new(body)
                     .read_i64()
                     .map_err(|error| format!("invalid configuration keep-alive: {error}"))?;
-                send(shared, connection, packets::config::PING, packets::config_ping(value as i32));
+                send(
+                    shared,
+                    connection,
+                    packets::config::PING,
+                    packets::config_ping(value as i32),
+                );
             }
             other => return Err(format!("unexpected configuration packet 0x{other:02x}")),
         },
@@ -355,10 +387,12 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     };
     connection.set_state(ClientState::Play);
     shared.add_player(connection.clone());
-    if shared
-        .events()
-        .emit_player(EVENT_PLAYER_JOIN, connection.id, &profile.username, profile.uuid)
-    {
+    if shared.events().emit_player(
+        EVENT_PLAYER_JOIN,
+        connection.id,
+        &profile.username,
+        profile.uuid,
+    ) {
         shared.remove_player(connection.id);
         connection.set_state(ClientState::Config);
         return Err("connection rejected by a plugin".to_owned());
@@ -426,7 +460,12 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     let sections = 24;
     let chunk_data = packets::empty_chunk_data(sections, 0);
     let radius = config.spawn_chunk_radius.clamp(0, 8);
-    send(shared, connection, packets::play::CHUNK_BATCH_START, packets::play_chunk_batch_start());
+    send(
+        shared,
+        connection,
+        packets::play::CHUNK_BATCH_START,
+        packets::play_chunk_batch_start(),
+    );
     let mut chunks = 0i32;
     for cx in -radius..=radius {
         for cz in -radius..=radius {
@@ -470,15 +509,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
             shared,
             connection,
             packets::play::SYNC_ENTITY_POSITION,
-            packets::play_sync_entity_position(
-                other_profile.entity_id,
-                x,
-                y,
-                z,
-                yaw,
-                pitch,
-                true,
-            ),
+            packets::play_sync_entity_position(other_profile.entity_id, x, y, z, yaw, pitch, true),
         );
         let (x, y, z, yaw, pitch) = connection.position();
         send(
@@ -490,7 +521,10 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     }
     shared.log(
         2,
-        &format!("{} joined as {} (entity {})", connection.addr, profile.username, profile.entity_id),
+        &format!(
+            "{} joined as {} (entity {})",
+            connection.addr, profile.username, profile.entity_id
+        ),
     );
     Ok(())
 }
@@ -538,13 +572,14 @@ fn handle_play(
         packets::play::CHAT_MESSAGE => {
             let message = packets::parse_chat_message(body)
                 .ok_or_else(|| "invalid chat message".to_owned())?;
-            let profile = connection.profile().ok_or_else(|| "profile missing".to_owned())?;
-            let Some(message) = shared.events().emit_chat(
-                connection.id,
-                &profile.username,
-                profile.uuid,
-                &message,
-            ) else {
+            let profile = connection
+                .profile()
+                .ok_or_else(|| "profile missing".to_owned())?;
+            let Some(message) =
+                shared
+                    .events()
+                    .emit_chat(connection.id, &profile.username, profile.uuid, &message)
+            else {
                 return Ok(());
             };
             if !message.is_empty() {
@@ -563,7 +598,9 @@ fn handle_play(
             let (x, y, z, yaw, pitch) = packets::parse_position(body, look)
                 .ok_or_else(|| "invalid position packet".to_owned())?;
             connection.set_position(x, y, z, yaw, pitch);
-            let profile = connection.profile().ok_or_else(|| "profile missing".to_owned())?;
+            let profile = connection
+                .profile()
+                .ok_or_else(|| "profile missing".to_owned())?;
             for other in shared.players() {
                 if other.id == connection.id || other.state() != ClientState::Play {
                     continue;
@@ -596,7 +633,10 @@ fn handle_play(
 
 fn disconnect(connection: &Connection, shared: &SharedState, reason: &str) {
     let (id, body) = match connection.state() {
-        ClientState::Login => (packets::login::DISCONNECT, packets::login_disconnect(reason)),
+        ClientState::Login => (
+            packets::login::DISCONNECT,
+            packets::login_disconnect(reason),
+        ),
         ClientState::Config => (packets::config::DISCONNECT, text(reason).to_bytes()),
         ClientState::Play => (packets::play::DISCONNECT, packets::play_disconnect(reason)),
         ClientState::Status | ClientState::Handshake => return,

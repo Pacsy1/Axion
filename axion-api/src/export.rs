@@ -98,11 +98,7 @@ impl<T: Default + Plugin> PluginSlot<T> {
 
     /// Drops the stored instance, releasing its event registrations.
     pub fn unload(&self) {
-        let _ = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let _ = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -260,10 +256,19 @@ mod tests {
     fn export_plugin_macro_produces_a_valid_descriptor() {
         // SAFETY: the generated getter returns a pointer to a 'static descriptor.
         let descriptor = unsafe { &*axion_plugin_descriptor_v1() };
-        assert_eq!(descriptor.struct_size as usize, size_of::<crate::abi::AxionPluginV1>());
+        assert_eq!(
+            descriptor.struct_size as usize,
+            size_of::<crate::abi::AxionPluginV1>()
+        );
         assert_eq!(descriptor.min_host_abi, AXION_ABI_VERSION);
-        assert_eq!(unsafe { crate::util::str_from_axion(descriptor.name) }, "demo");
-        assert_eq!(unsafe { crate::util::str_from_axion(descriptor.api_version) }, "0.1.0");
+        assert_eq!(
+            unsafe { crate::util::str_from_axion(descriptor.name) },
+            "demo"
+        );
+        assert_eq!(
+            unsafe { crate::util::str_from_axion(descriptor.api_version) },
+            "0.1.0"
+        );
         assert!(descriptor.on_load.is_some());
         assert!(descriptor.on_enable.is_some());
         assert!(descriptor.on_disable.is_some());
@@ -273,7 +278,10 @@ mod tests {
     #[test]
     fn export_plugin_macro_forwards_lifecycle() {
         // SAFETY: a null host makes the generated loader use NoopServices.
-        assert_eq!(unsafe { axion_plugin_on_load(core::ptr::null(), 1) }, AXION_OK);
+        assert_eq!(
+            unsafe { axion_plugin_on_load(core::ptr::null(), 1) },
+            AXION_OK
+        );
         assert_eq!(axion_plugin_on_enable(1), AXION_OK);
         axion_plugin_on_disable(1);
         axion_plugin_on_unload();

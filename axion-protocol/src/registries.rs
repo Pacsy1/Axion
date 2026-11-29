@@ -102,7 +102,10 @@ mod tests {
     fn blob_is_well_formed() {
         let all = registries();
         assert_eq!(all.len(), 32);
-        assert_eq!(registry_index("minecraft:dimension_type", "minecraft:overworld"), Some(0));
+        assert_eq!(
+            registry_index("minecraft:dimension_type", "minecraft:overworld"),
+            Some(0)
+        );
         assert!(registry("minecraft:chat_type").unwrap().entries.len() >= 7);
     }
 

@@ -44,10 +44,7 @@ pub extern "C" fn axion_plugin_descriptor_v1() -> *const AxionPluginV1 {
 /// # Safety
 /// `host` must be a live v1 table; the contract is enforced by the loader.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn axion_plugin_on_load(
-    host: *const AxionHostApiV1,
-    plugin: u64,
-) -> u32 {
+pub unsafe extern "C" fn axion_plugin_on_load(host: *const AxionHostApiV1, plugin: u64) -> u32 {
     if host.is_null() {
         return AXION_INVALID_ARG;
     }

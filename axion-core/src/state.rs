@@ -7,13 +7,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axion_api::{
-    EventRegistry, PluginServices, EVENT_PACKET_OUTBOUND, PK_CHAT, PK_FINISH_CONFIG,
-    PK_KEEP_ALIVE, PK_LOGIN_ACK, PK_LOGIN_START, PK_MOVEMENT, PK_PING, PK_PLAYER_LOADED,
-    PK_STATUS_REQUEST, PK_UNKNOWN,
+    EventRegistry, PluginServices, EVENT_PACKET_OUTBOUND, PK_CHAT, PK_FINISH_CONFIG, PK_KEEP_ALIVE,
+    PK_LOGIN_ACK, PK_LOGIN_START, PK_MOVEMENT, PK_PING, PK_PLAYER_LOADED, PK_STATUS_REQUEST,
+    PK_UNKNOWN,
 };
-use axion_protocol::{
-    frame_packet, packets, Cursor, DecodeError, FrameDecoder, MAX_FRAME_LEN,
-};
+use axion_protocol::{frame_packet, packets, Cursor, DecodeError, FrameDecoder, MAX_FRAME_LEN};
 
 use crate::ServerConfig;
 
@@ -122,7 +120,10 @@ impl Connection {
 
     /// Profile assigned after login, if any.
     pub fn profile(&self) -> Option<PlayerProfile> {
-        self.profile.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Assigns the login profile.
@@ -157,7 +158,10 @@ impl Connection {
 
     /// Records the last chunk centre sent to this client.
     pub fn set_view_position(&self, x: i32, z: i32) {
-        *self.view_position.write().unwrap_or_else(|e| e.into_inner()) = (x, z);
+        *self
+            .view_position
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = (x, z);
     }
 
     /// Tick of the last keep-alive response.
@@ -321,15 +325,12 @@ fn outbound_kind(state: ClientState, id: u32) -> u32 {
         (ClientState::Config, packets::config::FINISH | packets::config::DISCONNECT) => {
             PK_FINISH_CONFIG
         }
-        (ClientState::Config, packets::config::KEEP_ALIVE | packets::config::PING) => {
-            PK_KEEP_ALIVE
-        }
+        (ClientState::Config, packets::config::KEEP_ALIVE | packets::config::PING) => PK_KEEP_ALIVE,
         (ClientState::Play, packets::play::KEEP_ALIVE) => PK_KEEP_ALIVE,
         (ClientState::Play, packets::play::PLAYER_CHAT | packets::play::SYSTEM_CHAT) => PK_CHAT,
-        (
-            ClientState::Play,
-            packets::play::POSITION | packets::play::SYNC_ENTITY_POSITION,
-        ) => PK_MOVEMENT,
+        (ClientState::Play, packets::play::POSITION | packets::play::SYNC_ENTITY_POSITION) => {
+            PK_MOVEMENT
+        }
         _ => PK_UNKNOWN,
     }
 }
@@ -436,7 +437,10 @@ impl SharedState {
 
     /// Snapshot of online player connections.
     pub fn players(&self) -> Vec<Arc<Connection>> {
-        self.players.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.players
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Number of online players.

@@ -4,7 +4,7 @@
 //! packet id. Keeping builders as plain functions makes the codec easy to unit-test and
 //! lets the server reuse them for broadcasts without allocating intermediate structs.
 
-use crate::codec::{Writer, packed_position_xzy};
+use crate::codec::{packed_position_xzy, Writer};
 use crate::nbt::Nbt;
 use crate::registries::Registry;
 
@@ -177,14 +177,18 @@ pub fn login_disconnect(reason: &str) -> Vec<u8> {
 /// Login success body. `session_id` is the new 26.2+ field.
 pub fn login_success(uuid: &[u8; 16], username: &str, session_id: &[u8; 16]) -> Vec<u8> {
     let mut out = Writer::with_capacity(64);
-    out.write_uuid(uuid).write_string(username).write_varint(0).write_uuid(session_id);
+    out.write_uuid(uuid)
+        .write_string(username)
+        .write_varint(0)
+        .write_uuid(session_id);
     out.into_inner()
 }
 
 /// Configuration registry data body. The NBT bytes are already complete unnamed roots.
 pub fn config_registry_data(registry: &Registry) -> Vec<u8> {
     let mut out = Writer::with_capacity(256);
-    out.write_string(&registry.id).write_varint(registry.entries.len() as i32);
+    out.write_string(&registry.id)
+        .write_varint(registry.entries.len() as i32);
     for entry in &registry.entries {
         out.write_string(entry.key);
         if entry.nbt.is_empty() {
@@ -237,7 +241,11 @@ pub fn play_login(
     let mut out = Writer::with_capacity(128);
     out.write_i32(entity_id).write_bool(hardcore);
     out.write_varint(3);
-    for name in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+    for name in [
+        "minecraft:overworld",
+        "minecraft:the_nether",
+        "minecraft:the_end",
+    ] {
         out.write_string(name);
     }
     out.write_varint(max_players)
@@ -262,7 +270,14 @@ pub fn play_login(
 }
 
 /// Spawn position body using the packed X/Z/Y `GlobalPos` layout.
-pub fn play_spawn_position(dimension: &str, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> Vec<u8> {
+pub fn play_spawn_position(
+    dimension: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    yaw: f32,
+    pitch: f32,
+) -> Vec<u8> {
     let mut out = Writer::with_capacity(32);
     out.write_string(dimension)
         .write_u64(packed_position_xzy(x, y, z))
@@ -368,7 +383,15 @@ pub fn play_position(
 }
 
 /// Sync entity position body (linear variant).
-pub fn play_sync_entity_position(entity_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, on_ground: bool) -> Vec<u8> {
+pub fn play_sync_entity_position(
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) -> Vec<u8> {
     let mut out = Writer::with_capacity(48);
     out.write_varint(entity_id)
         .write_varint(0)
@@ -433,7 +456,9 @@ pub fn play_playerlist_header(header: &str, footer: &str) -> Vec<u8> {
 /// Update health body.
 pub fn play_update_health(health: f32, food: i32, saturation: f32) -> Vec<u8> {
     let mut out = Writer::with_capacity(12);
-    out.write_f32(health).write_varint(food).write_f32(saturation);
+    out.write_f32(health)
+        .write_varint(food)
+        .write_f32(saturation);
     out.into_inner()
 }
 
@@ -599,7 +624,7 @@ pub fn parse_teleport_confirm(body: &[u8]) -> Option<(i32, f64, f64, f64, f32, f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{Cursor, frame_packet};
+    use crate::codec::{frame_packet, Cursor};
 
     #[test]
     fn status_json_has_version() {

@@ -165,9 +165,7 @@ impl Nbt {
         }
         let value = read_payload(&mut cursor, ty, 0)?;
         if !cursor.is_empty() {
-            return Err(DecodeError::TooLarge {
-                limit: bytes.len(),
-            });
+            return Err(DecodeError::TooLarge { limit: bytes.len() });
         }
         Ok(value)
     }
@@ -202,7 +200,10 @@ impl Nbt {
 }
 
 fn field<'a>(fields: &'a [(String, Nbt)], name: &str) -> Option<&'a Nbt> {
-    fields.iter().find(|(key, _)| key == name).map(|(_, value)| value)
+    fields
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
 }
 
 fn read_payload(cursor: &mut Cursor<'_>, ty: u8, depth: usize) -> Result<Nbt> {
@@ -317,6 +318,9 @@ mod tests {
     #[test]
     fn bare_string_is_a_component() {
         let value = text("Axion");
-        assert_eq!(Nbt::decode(&value.to_bytes()).unwrap().plain_text(), "Axion");
+        assert_eq!(
+            Nbt::decode(&value.to_bytes()).unwrap().plain_text(),
+            "Axion"
+        );
     }
 }

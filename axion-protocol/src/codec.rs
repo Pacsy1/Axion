@@ -118,7 +118,9 @@ impl<'a> Cursor<'a> {
     /// Reads a big-endian `i64`.
     pub fn read_i64(&mut self) -> Result<i64> {
         let b = self.take(8)?;
-        Ok(i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        Ok(i64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 
     /// Reads a big-endian `f32`.
@@ -192,7 +194,9 @@ impl<'a> Cursor<'a> {
     pub fn read_byte_array(&mut self) -> Result<Vec<u8>> {
         let len = self.read_varint()?;
         if len < 0 || len as usize > MAX_FRAME_LEN {
-            return Err(DecodeError::TooLarge { limit: MAX_FRAME_LEN });
+            return Err(DecodeError::TooLarge {
+                limit: MAX_FRAME_LEN,
+            });
         }
         Ok(self.take(len as usize)?.to_vec())
     }
@@ -210,7 +214,10 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads an `option<T>`: one presence byte followed by the value.
-    pub fn read_option<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+    pub fn read_option<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
         if self.read_bool()? {
             read(self).map(Some)
         } else {
@@ -235,7 +242,9 @@ pub struct Writer {
 impl Writer {
     /// Creates an empty writer.
     pub fn new() -> Self {
-        Self { buf: Vec::with_capacity(64) }
+        Self {
+            buf: Vec::with_capacity(64),
+        }
     }
 
     /// Creates a writer with an initial capacity.
@@ -450,7 +459,8 @@ pub fn frame_packet(id: u32, body: &[u8]) -> Vec<u8> {
     let mut payload = Writer::with_capacity(body.len() + 8);
     payload.write_varint(id as i32).write_bytes(body);
     let mut out = Writer::with_capacity(payload.len() + 5);
-    out.write_varint(payload.len() as i32).write_bytes(payload.as_slice());
+    out.write_varint(payload.len() as i32)
+        .write_bytes(payload.as_slice());
     out.into_inner()
 }
 
@@ -489,10 +499,9 @@ pub fn pseudo_uuid_v4(seed: u64) -> [u8; 16] {
 
 fn md5(input: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
@@ -533,10 +542,7 @@ fn md5(input: &[u8]) -> [u8; 16] {
                 32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | !d), (7 * i) % 16),
             };
-            let sum = a
-                .wrapping_add(f)
-                .wrapping_add(K[i])
-                .wrapping_add(m[g]);
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
             a = d;
             d = c;
             c = b;

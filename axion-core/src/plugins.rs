@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axion_api::abi::{
-    AxionBytes, AxionEventContext, AxionEventHeader, AxionEventHandler, AxionHandle,
+    AxionBytes, AxionEventContext, AxionEventHandler, AxionEventHeader, AxionHandle,
     AxionHostApiV1, AxionPacketEvent, AxionPlayerChatEvent, AxionPlayerEvent,
     AxionPluginOnDisableFn, AxionPluginOnUnloadFn, AxionPluginV1, AxionServerEvent, AxionStr,
     AxionTaskCallback, AxionTickEvent, AXION_ABI_VERSION, AXION_CAP_MULTI_THREAD_DISPATCH,
@@ -19,11 +19,10 @@ use axion_api::abi::{
 };
 use axion_api::util::{axion_str, str_from_axion};
 use axion_api::{
-    EventControl, EventPayload, Plugin, PluginContext, EVENT_PACKET_INBOUND,
-    EVENT_PACKET_OUTBOUND, EVENT_PLAYER_CHAT, EVENT_PLAYER_JOIN, EVENT_PLAYER_LEAVE,
-    EVENT_SERVER_STARTED, EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING,
-    EVENT_TICK_END, EVENT_TICK_START, FIELD_CHAT_MESSAGE, FIELD_PACKET_PAYLOAD,
-    FIELD_PLAYER_NAME,
+    EventControl, EventPayload, Plugin, PluginContext, EVENT_PACKET_INBOUND, EVENT_PACKET_OUTBOUND,
+    EVENT_PLAYER_CHAT, EVENT_PLAYER_JOIN, EVENT_PLAYER_LEAVE, EVENT_SERVER_STARTED,
+    EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING, EVENT_TICK_END,
+    EVENT_TICK_START, FIELD_CHAT_MESSAGE, FIELD_PACKET_PAYLOAD, FIELD_PLAYER_NAME,
 };
 
 use crate::SharedState;
@@ -125,9 +124,11 @@ struct HostRegistry {
 static HOST_REGISTRY: OnceLock<Mutex<HostRegistry>> = OnceLock::new();
 
 fn registry() -> &'static Mutex<HostRegistry> {
-    HOST_REGISTRY.get_or_init(|| Mutex::new(HostRegistry {
-        owners: HashMap::new(),
-    }))
+    HOST_REGISTRY.get_or_init(|| {
+        Mutex::new(HostRegistry {
+            owners: HashMap::new(),
+        })
+    })
 }
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(0);
@@ -142,9 +143,7 @@ fn next_handle() -> u64 {
 }
 
 fn register_owner(handle: u64, state: &Arc<HostState>, kind: OwnerKind) {
-    let mut registry = registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
     state
         .owned_handles
         .lock()
@@ -160,9 +159,7 @@ fn register_owner(handle: u64, state: &Arc<HostState>, kind: OwnerKind) {
 }
 
 fn owner(handle: u64) -> Option<(Arc<HostState>, OwnerKind)> {
-    let registry = registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let registry = registry().lock().unwrap_or_else(|error| error.into_inner());
     let owner = registry.owners.get(&handle)?;
     Some((owner.state.upgrade()?, owner.kind))
 }
@@ -280,10 +277,9 @@ impl HostState {
             return AXION_HANDLE_NONE;
         }
         let id = next_handle();
-        let due = self
-            .shared
-            .upgrade()
-            .map_or(delay_ticks as u64, |shared| shared.tick() + delay_ticks as u64);
+        let due = self.shared.upgrade().map_or(delay_ticks as u64, |shared| {
+            shared.tick() + delay_ticks as u64
+        });
         self.tasks
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -317,10 +313,7 @@ impl HostState {
     /// Invokes all tasks due at or before `tick` on the calling thread.
     fn run_due_tasks(self: &Arc<Self>, tick: u64) {
         let due: Vec<ScheduledTask> = {
-            let mut table = self
-                .tasks
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut table = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
             let ids: Vec<u64> = table
                 .entries
                 .iter()
@@ -345,7 +338,12 @@ impl HostState {
     }
 
     /// Dispatches a Rust event to subscribed C handlers in priority order.
-    fn dispatch(self: &Arc<Self>, event_type: u32, payload: &EventPayload, control: &mut EventControl) {
+    fn dispatch(
+        self: &Arc<Self>,
+        event_type: u32,
+        payload: &EventPayload,
+        control: &mut EventControl,
+    ) {
         let _host = CurrentHostGuard::enter(self.clone());
         let mut subscriptions: Vec<Arc<CSubscription>> = self
             .subscriptions
@@ -378,11 +376,7 @@ impl HostState {
                     };
                     call_handler(subscription.handler, &ctx, &mut event)
                 }
-                EventPayload::Player {
-                    player,
-                    name,
-                    uuid,
-                } => {
+                EventPayload::Player { player, name, uuid } => {
                     let mut event = AxionPlayerEvent {
                         header: header(event_type, size_of::<AxionPlayerEvent>(), control),
                         player: *player,
@@ -471,9 +465,7 @@ impl HostState {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()),
         );
-        let mut registry = registry()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
         for handle in handles {
             registry.owners.remove(&handle);
         }
@@ -587,8 +579,10 @@ impl PluginManager {
         plugin
             .on_enable(&ctx)
             .map_err(|error| format!("{} on_enable failed: {error}", meta.name))?;
-        self.shared
-            .log(2, &format!("loaded native plugin {} v{}", meta.name, meta.version));
+        self.shared.log(
+            2,
+            &format!("loaded native plugin {} v{}", meta.name, meta.version),
+        );
         self.native.push((plugin, ctx));
         Ok(())
     }
@@ -705,8 +699,10 @@ impl PluginManager {
                 return Err(format!("{plugin_name}: on_enable returned {status}"));
             }
         }
-        self.shared
-            .log(2, &format!("loaded plugin {plugin_name} v{api_version} from {name}"));
+        self.shared.log(
+            2,
+            &format!("loaded plugin {plugin_name} v{api_version} from {name}"),
+        );
         self.dynamic.push(LoadedPlugin {
             name: plugin_name,
             api_version,

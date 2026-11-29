@@ -17,7 +17,10 @@ fn main() -> ExitCode {
     let (mut config, warnings) = ServerConfig::load(&options.config);
     if !options.config.exists() {
         if let Err(error) = write_default_config(&options.config) {
-            eprintln!("warning: could not write {}: {error}", options.config.display());
+            eprintln!(
+                "warning: could not write {}: {error}",
+                options.config.display()
+            );
         }
     }
     if config.online_mode {

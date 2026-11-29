@@ -70,7 +70,9 @@ impl ServerConfig {
             match key {
                 "bind" | "address" => match value.parse() {
                     Ok(bind) => config.bind = bind,
-                    Err(_) => warnings.push(format!("server.toml:{}: invalid bind address", index + 1)),
+                    Err(_) => {
+                        warnings.push(format!("server.toml:{}: invalid bind address", index + 1))
+                    }
                 },
                 "port" => match value.parse() {
                     Ok(port) => config.port = port,
@@ -79,24 +81,36 @@ impl ServerConfig {
                 "motd" => config.motd = value,
                 "max-players" => match value.parse() {
                     Ok(max) => config.max_players = max,
-                    Err(_) => warnings.push(format!("server.toml:{}: invalid max-players", index + 1)),
+                    Err(_) => {
+                        warnings.push(format!("server.toml:{}: invalid max-players", index + 1))
+                    }
                 },
                 "view-distance" => match value.parse() {
                     Ok(distance) => config.view_distance = distance,
-                    Err(_) => warnings.push(format!("server.toml:{}: invalid view-distance", index + 1)),
+                    Err(_) => {
+                        warnings.push(format!("server.toml:{}: invalid view-distance", index + 1))
+                    }
                 },
                 "simulation-distance" => match value.parse() {
                     Ok(distance) => config.simulation_distance = distance,
-                    Err(_) => warnings.push(format!("server.toml:{}: invalid simulation-distance", index + 1)),
+                    Err(_) => warnings.push(format!(
+                        "server.toml:{}: invalid simulation-distance",
+                        index + 1
+                    )),
                 },
                 "plugins-dir" => config.plugins_dir = PathBuf::from(value),
                 "online-mode" => match value.parse() {
                     Ok(online) => config.online_mode = online,
-                    Err(_) => warnings.push(format!("server.toml:{}: invalid online-mode", index + 1)),
+                    Err(_) => {
+                        warnings.push(format!("server.toml:{}: invalid online-mode", index + 1))
+                    }
                 },
                 "spawn-chunk-radius" => match value.parse::<i32>() {
                     Ok(radius) => config.spawn_chunk_radius = radius.clamp(0, 8),
-                    Err(_) => warnings.push(format!("server.toml:{}: invalid spawn-chunk-radius", index + 1)),
+                    Err(_) => warnings.push(format!(
+                        "server.toml:{}: invalid spawn-chunk-radius",
+                        index + 1
+                    )),
                 },
                 other => warnings.push(format!("server.toml:{}: unknown key `{other}`", index + 1)),
             }
@@ -108,9 +122,10 @@ impl ServerConfig {
     pub fn load(path: &Path) -> (Self, Vec<String>) {
         match fs::read_to_string(path) {
             Ok(text) => Self::parse(&text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                (Self::default(), vec![format!("{} not found, using defaults", path.display())])
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                Self::default(),
+                vec![format!("{} not found, using defaults", path.display())],
+            ),
             Err(error) => (
                 Self::default(),
                 vec![format!("could not read {}: {error}", path.display())],

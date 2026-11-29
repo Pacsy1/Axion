@@ -225,7 +225,10 @@ impl EventRegistry {
     /// Returns the number of handlers currently registered for `event_type`.
     pub fn handler_count(&self, event_type: u32) -> usize {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.iter().filter(|e| e.event_type == event_type).count()
+        entries
+            .iter()
+            .filter(|e| e.event_type == event_type)
+            .count()
     }
 
     /// Returns the total number of registered handlers.
@@ -258,21 +261,11 @@ impl EventRegistry {
     /// Emits a server lifecycle event.
     pub fn emit_server(&self, event_type: u32, tick: u64) {
         let mut control = EventControl::default();
-        self.dispatch(
-            event_type,
-            &EventPayload::Server { tick },
-            &mut control,
-        );
+        self.dispatch(event_type, &EventPayload::Server { tick }, &mut control);
     }
 
     /// Emits a player event and returns whether a handler cancelled it.
-    pub fn emit_player(
-        &self,
-        event_type: u32,
-        player: u64,
-        name: &str,
-        uuid: [u8; 16],
-    ) -> bool {
+    pub fn emit_player(&self, event_type: u32, player: u64, name: &str, uuid: [u8; 16]) -> bool {
         let mut control = EventControl::default();
         self.dispatch(
             event_type,
@@ -407,12 +400,14 @@ mod tests {
 
         for priority in [20i32, -10, 0] {
             let order = Arc::clone(&order);
-            subscriptions.push(events.subscribe(EVENT_PLAYER_CHAT, priority, move |_, control| {
-                order.lock().unwrap().push(priority);
-                if priority == 0 {
-                    control.replace_field_str(FIELD_CHAT_MESSAGE, "changed");
-                }
-            }));
+            subscriptions.push(
+                events.subscribe(EVENT_PLAYER_CHAT, priority, move |_, control| {
+                    order.lock().unwrap().push(priority);
+                    if priority == 0 {
+                        control.replace_field_str(FIELD_CHAT_MESSAGE, "changed");
+                    }
+                }),
+            );
         }
 
         let message = events.emit_chat(1, "Alex", uuid(), "original");
@@ -498,7 +493,15 @@ mod tests {
             control.replace_field(FIELD_PACKET_PAYLOAD, vec![9, 8, 7]);
         });
         assert_eq!(
-            events.emit_packet(crate::EVENT_PACKET_INBOUND, 1, 2, crate::PK_CHAT, 0, 0, vec![1]),
+            events.emit_packet(
+                crate::EVENT_PACKET_INBOUND,
+                1,
+                2,
+                crate::PK_CHAT,
+                0,
+                0,
+                vec![1]
+            ),
             Some(vec![9, 8, 7])
         );
     }

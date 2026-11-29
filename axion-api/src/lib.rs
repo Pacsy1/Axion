@@ -48,9 +48,7 @@ pub use event::{
     EventControl, EventHandler, EventPayload, EventRegistry, Subscription, FIELD_CHAT_MESSAGE,
     FIELD_PACKET_PAYLOAD, FIELD_PLAYER_NAME,
 };
-pub use plugin::{
-    NoopServices, Plugin, PluginContext, PluginError, PluginMeta, PluginServices,
-};
+pub use plugin::{NoopServices, Plugin, PluginContext, PluginError, PluginMeta, PluginServices};
 
 pub mod plugin;
 
