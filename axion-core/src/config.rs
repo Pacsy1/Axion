@@ -583,9 +583,28 @@ impl ServerConfig {
     }
 
     /// Loads and strictly validates a configuration file.
+    ///
+    /// Version-less files, and files that still declare `config-version = 0`,
+    /// are parsed as schema version 1 and then atomically rewritten once so
+    /// the migration is not repeated on the next start.
     pub fn load_strict(path: &Path) -> Result<(Self, Vec<String>), Vec<String>> {
         match fs::read_to_string(path) {
-            Ok(text) => Self::parse_strict(&text),
+            Ok(text) => {
+                let (config, mut warnings) = Self::parse_strict(&text)?;
+                if let Some(migrated) = migrated_config_text(&text) {
+                    match atomic_write(path, migrated.as_bytes()) {
+                        Ok(()) => warnings.push(format!(
+                            "atomically rewrote {} with config-version = 1",
+                            path.display()
+                        )),
+                        Err(error) => warnings.push(format!(
+                            "could not rewrite {} with config-version = 1: {error}",
+                            path.display()
+                        )),
+                    }
+                }
+                Ok((config, warnings))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((
                 Self::default(),
                 vec![format!("{} not found, using defaults", path.display())],
@@ -593,6 +612,62 @@ impl ServerConfig {
             Err(error) => Err(vec![format!("could not read {}: {error}", path.display())]),
         }
     }
+}
+
+/// Returns normalized text when a valid config still needs a schema rewrite.
+fn migrated_config_text(text: &str) -> Option<String> {
+    let mut saw_version = false;
+    let mut has_zero = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "config-version" {
+            saw_version = true;
+            let value = value.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+            if value.parse::<u32>() == Ok(0) {
+                has_zero = true;
+            }
+        }
+    }
+    if !saw_version {
+        return Some(format!("config-version = 1\n{text}"));
+    }
+    if !has_zero {
+        return None;
+    }
+    let mut migrated = String::with_capacity(text.len());
+    for raw_line in text.split_inclusive('\n') {
+        let without_newline = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = without_newline.trim();
+        let is_active = !line.is_empty() && !line.starts_with('#') && !line.starts_with(';');
+        let is_zero = is_active
+            && line
+                .split_once('=')
+                .filter(|(key, _)| key.trim() == "config-version")
+                .is_some_and(|(_, value)| {
+                    value
+                        .trim()
+                        .trim_matches(|ch| ch == '"' || ch == '\'')
+                        .parse::<u32>()
+                        == Ok(0)
+                });
+        if is_zero {
+            let indent_len = without_newline.len() - without_newline.trim_start().len();
+            migrated.push_str(&" ".repeat(indent_len));
+            migrated.push_str("config-version = 1");
+        } else {
+            migrated.push_str(without_newline);
+        }
+        if raw_line.ends_with('\n') {
+            migrated.push('\n');
+        }
+    }
+    Some(migrated)
 }
 
 fn validate_identity_list(errors: &mut Vec<String>, key: &str, value: &str, uuids: bool) {
@@ -981,6 +1056,66 @@ mod tests {
         assert_eq!(report.applied.backup_keep, 9);
         assert!(report.restart_required.is_empty());
         assert_eq!(candidate.port, current.port);
+    }
+
+    #[test]
+    fn load_strict_atomically_rewrites_versionless_config_once() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "axion-config-migration-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.toml");
+        fs::write(&path, "# keep this comment\nport = 25570\n").unwrap();
+
+        let (config, warnings) = ServerConfig::load_strict(&path).unwrap();
+        assert_eq!(config.config_version, 1);
+        assert_eq!(config.port, 25570);
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(migrated.starts_with("config-version = 1\n# keep this comment\n"));
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("atomically rewrote")));
+
+        let (second, second_warnings) = ServerConfig::load_strict(&path).unwrap();
+        assert_eq!(second.config_version, 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), migrated);
+        assert!(!second_warnings
+            .iter()
+            .any(|warning| warning.contains("atomically rewrote")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_strict_rewrites_explicit_zero_schema() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("axion-config-zero-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.toml");
+        fs::write(&path, "config-version = 0\nport = 25571\n").unwrap();
+
+        let (config, warnings) = ServerConfig::load_strict(&path).unwrap();
+        assert_eq!(config.config_version, 1);
+        assert_eq!(config.port, 25571);
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(migrated.contains("config-version = 1"));
+        assert!(!migrated.contains("config-version = 0"));
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("atomically rewrote")));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
