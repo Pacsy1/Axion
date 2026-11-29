@@ -1016,7 +1016,10 @@ impl LogSinkBuilder {
         LogSink {
             min_level: AtomicU8::new(self.min_level.as_u8()),
             writer: self.writer,
-            formatter,
+            formatter: Mutex::new(formatter),
+            format: Mutex::new(self.format),
+            color: self.color,
+            custom_formatter: self.custom_formatter,
             redactor: self.redactor,
             clock: self.clock,
             history: LogRingBuffer::new(self.history_capacity),
@@ -1034,7 +1037,10 @@ impl LogSinkBuilder {
 pub struct LogSink {
     min_level: AtomicU8,
     writer: Arc<dyn LogWriter>,
-    formatter: Arc<dyn LogFormatter>,
+    formatter: Mutex<Arc<dyn LogFormatter>>,
+    format: Mutex<LogFormat>,
+    color: bool,
+    custom_formatter: bool,
     redactor: Arc<dyn Redactor>,
     clock: Arc<dyn Clock>,
     history: LogRingBuffer,
@@ -1059,6 +1065,37 @@ impl LogSink {
     /// Changes the minimum emitted level at runtime.
     pub fn set_min_level(&self, level: LogLevel) {
         self.min_level.store(level.as_u8(), Ordering::SeqCst);
+    }
+
+    /// Current built-in log format.
+    pub fn format(&self) -> LogFormat {
+        *self
+            .format
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Changes the built-in log format at runtime.
+    ///
+    /// A custom formatter installed through [`LogSinkBuilder::formatter`] is
+    /// intentionally left unchanged, so reloads cannot silently discard it.
+    pub fn set_format(&self, format: LogFormat) {
+        if self.custom_formatter {
+            return;
+        }
+        let formatter: Arc<dyn LogFormatter> = match format {
+            LogFormat::Text if self.color => Arc::new(ColorTextFormatter),
+            LogFormat::Text => Arc::new(TextFormatter),
+            LogFormat::Json => Arc::new(JsonFormatter),
+        };
+        *self
+            .formatter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = formatter;
+        *self
+            .format
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = format;
     }
 
     /// Whether `level` would currently be emitted.
@@ -1090,7 +1127,11 @@ impl LogSink {
                 })
                 .collect(),
         };
-        let line = self.formatter.format(&record);
+        let formatter = self
+            .formatter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let line = formatter.format(&record);
         self.history.push(record);
         self.writer.write_line(&line);
     }

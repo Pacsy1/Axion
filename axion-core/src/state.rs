@@ -1,12 +1,13 @@
 //! Shared server state and per-connection wire I/O.
 
 use std::fmt;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axion_api::{
     EventRegistry, PluginServices, EVENT_PACKET_OUTBOUND, EVENT_SERVER_STARTED,
@@ -20,6 +21,7 @@ use axion_protocol::{
 };
 
 use crate::auth::parse_player_uuid;
+use crate::config::{plan_reload, ReloadReport, ReloadableConfig};
 use crate::console::{CommandDispatcher, CommandOutcome, CommandSource};
 use crate::observability::{
     HealthMonitor, LogDestination, LogLevel, LogSink, LogWriter, RotatingFileWriter, StderrWriter,
@@ -604,6 +606,9 @@ pub fn inbound_kind(state: ClientState, id: u32) -> u32 {
 /// State shared by the accept loop, client threads and plugins.
 pub struct SharedState {
     config: ServerConfig,
+    config_path: Mutex<Option<PathBuf>>,
+    config_mtime: Mutex<Option<SystemTime>>,
+    runtime: RwLock<ReloadableConfig>,
     events: Arc<EventRegistry>,
     commands: Arc<CommandDispatcher>,
     lifecycle: Lifecycle,
@@ -705,8 +710,12 @@ impl SharedState {
             .ok()
             .filter(|_| config.audit_log);
         let audit = Arc::new(AuditLog::new(audit_path));
+        let runtime = config.reloadable();
         Arc::new(Self {
             config,
+            config_path: Mutex::new(None),
+            config_mtime: Mutex::new(None),
+            runtime: RwLock::new(runtime),
             events: Arc::new(EventRegistry::new()),
             commands: Arc::new(CommandDispatcher::new()),
             lifecycle: Lifecycle::new(),
@@ -738,9 +747,117 @@ impl SharedState {
             .clone()
     }
 
-    /// Runtime configuration.
+    /// Last-good startup configuration; safe reloads never mutate it.
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// Path of the configuration file used for reloads, when known.
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.config_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Records the configuration file path and its current modification time.
+    pub fn set_config_path(&self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        let modified = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        *self
+            .config_mtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = modified;
+        *self
+            .config_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(path);
+    }
+
+    /// Safe values currently applied to the running server.
+    pub fn reloadable_config(&self) -> ReloadableConfig {
+        self.runtime
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Current server list message, including safe reloads.
+    pub fn motd(&self) -> String {
+        self.reloadable_config().motd
+    }
+
+    /// Current backup retention, including safe reloads.
+    pub fn backup_keep(&self) -> usize {
+        self.reloadable_config().backup_keep
+    }
+
+    /// Applies a validated safe reload from configuration text.
+    ///
+    /// Invalid input leaves the current runtime values untouched. Unsafe
+    /// changes are reported for logging but never copied into runtime state.
+    pub fn reload_config_text(&self, text: &str) -> Result<ReloadReport, String> {
+        let (_candidate, report) = plan_reload(&self.config, text)?;
+        {
+            let mut runtime = self
+                .runtime
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            *runtime = report.applied.clone();
+        }
+        self.log_sink.set_min_level(report.applied.log_level);
+        self.log_sink.set_format(report.applied.log_format);
+        for warning in &report.warnings {
+            self.log_sink.warn("config", warning);
+        }
+        for key in &report.restart_required {
+            self.log_sink
+                .warn("config", &format!("{key} changed; restart required"));
+        }
+        Ok(report)
+    }
+
+    /// Reloads the active configuration file, if one was registered.
+    pub fn reload_config(&self) -> Result<ReloadReport, String> {
+        let path = self
+            .config_path()
+            .ok_or_else(|| "no configuration file registered for reload".to_owned())?;
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let report = self.reload_config_text(&text)?;
+        let modified = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        *self
+            .config_mtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = modified;
+        Ok(report)
+    }
+
+    /// Polls the configuration file's modification time and reloads if needed.
+    ///
+    /// Returns `None` when nothing changed. A failed reload is returned as
+    /// `Some(Err(..))` so the caller can log it without aborting the tick loop.
+    pub fn poll_config_reload(&self) -> Option<Result<ReloadReport, String>> {
+        let path = self.config_path()?;
+        let modified = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())?;
+        let previous = *self
+            .config_mtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if previous == Some(modified) {
+            return None;
+        }
+        *self
+            .config_mtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(modified);
+        Some(self.reload_config())
     }
 
     /// Shared structured log sink.
@@ -1368,5 +1485,75 @@ mod tests {
         }
         assert_eq!(*successes.lock().unwrap(), 1);
         assert_eq!(lifecycle.state(), LifecycleState::Running);
+    }
+
+    #[test]
+    fn safe_reload_updates_runtime_without_mutating_last_good_config() {
+        let root = std::env::temp_dir().join(format!(
+            "axion-reload-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut config = ServerConfig::default();
+        fs::create_dir_all(&root).unwrap();
+        config.data_root = root.clone();
+        config.audit_log = false;
+        let baseline_motd = config.motd.clone();
+        let shared = SharedState::new(config);
+        let text = "motd = \"Reloaded\"\nport = 25566\nbackup-keep = 9\nlog-level = \"debug\"\nlog-format = \"json\"\n";
+        let report = shared.reload_config_text(text).unwrap();
+        assert_eq!(shared.motd(), "Reloaded");
+        assert_eq!(shared.backup_keep(), 9);
+        assert_eq!(shared.config().motd, baseline_motd);
+        assert_eq!(shared.config().port, 25565);
+        assert!(report.restart_required.contains(&"port"));
+
+        let applied = shared.motd();
+        assert!(shared.reload_config_text("port = 70000\n").is_err());
+        assert_eq!(shared.motd(), applied);
+        for _ in 0..3 {
+            assert_eq!(
+                shared.reload_config_text(text).unwrap().applied,
+                report.applied
+            );
+        }
+        drop(shared);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn config_mtime_poll_applies_changes_once() {
+        let root = std::env::temp_dir().join(format!(
+            "axion-reload-poll-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("server.toml");
+        fs::write(&path, "motd = \"First\"\n").unwrap();
+        let mut config = ServerConfig::default();
+        config.data_root = root.clone();
+        config.audit_log = false;
+        let shared = SharedState::new(config);
+        shared.set_config_path(&path);
+        assert!(shared.poll_config_reload().is_none());
+
+        thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "motd = \"Second\"\n").unwrap();
+        let report = shared
+            .poll_config_reload()
+            .expect("changed mtime should be detected")
+            .unwrap();
+        assert_eq!(report.applied.motd, "Second");
+        assert_eq!(shared.motd(), "Second");
+        assert!(shared.poll_config_reload().is_none());
+        drop(shared);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

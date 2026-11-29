@@ -301,6 +301,7 @@ impl Server {
                 }
             }
 
+            self.poll_config_reload();
             let elapsed = last_tick.elapsed();
             if elapsed >= TICK_DURATION {
                 last_tick = Instant::now();
@@ -317,6 +318,20 @@ impl Server {
     fn check_force_exit(&self) {
         if !cfg!(test) {
             force_exit_if_requested();
+        }
+    }
+
+    /// Applies safe configuration changes detected through mtime polling.
+    fn poll_config_reload(&self) {
+        if let Some(result) = self.shared.poll_config_reload() {
+            match result {
+                Ok(report) => self
+                    .shared
+                    .log(2, &format!("[config] {}", report.summary())),
+                Err(error) => self
+                    .shared
+                    .log(0, &format!("[config] reload failed: {error}")),
+            }
         }
     }
 
@@ -611,7 +626,7 @@ fn handle_packet(
                     connection,
                     packets::status::SERVER_INFO,
                     status_server_info(
-                        &shared.config().motd,
+                        &shared.motd(),
                         shared.config().max_players,
                         shared.player_count(),
                     ),

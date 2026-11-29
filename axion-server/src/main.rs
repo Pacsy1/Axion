@@ -53,6 +53,7 @@ fn run() -> ExitCode {
 
     let hook_config = config.clone();
     let mut server = Server::new(config);
+    server.shared().set_config_path(&options.config);
     install_crash_hook(
         &hook_config,
         server.shared().log_sink(),

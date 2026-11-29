@@ -58,7 +58,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Runtime configuration for an Axion server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// Configuration schema version; version-less files are treated as `1`.
     pub config_version: u32,
@@ -615,6 +615,170 @@ fn validate_identity_list(errors: &mut Vec<String>, key: &str, value: &str, uuid
     }
 }
 
+/// The four configuration values that may change without a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadableConfig {
+    /// Server list message shown on the next status ping.
+    pub motd: String,
+    /// Minimum log level emitted by the shared sink.
+    pub log_level: LogLevel,
+    /// Wire format used by the shared log sink.
+    pub log_format: LogFormat,
+    /// Number of backup snapshots to retain.
+    pub backup_keep: usize,
+}
+
+/// Result of a successful safe configuration reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadReport {
+    /// Values applied to the running server.
+    pub applied: ReloadableConfig,
+    /// Configuration keys that changed but require a restart.
+    pub restart_required: Vec<&'static str>,
+    /// Warnings emitted by strict parsing.
+    pub warnings: Vec<String>,
+}
+
+impl ReloadReport {
+    /// Renders a compact one-line summary for logs and console output.
+    pub fn summary(&self) -> String {
+        if self.restart_required.is_empty() {
+            "configuration reloaded".to_owned()
+        } else {
+            format!(
+                "configuration reloaded; restart required for {}",
+                self.restart_required.join(", ")
+            )
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Extracts the runtime-mutable subset of this configuration.
+    pub fn reloadable(&self) -> ReloadableConfig {
+        ReloadableConfig {
+            motd: self.motd.clone(),
+            log_level: self.log_level,
+            log_format: self.log_format,
+            backup_keep: self.backup_keep,
+        }
+    }
+}
+
+/// Validates a replacement config and plans a safe reload.
+///
+/// The returned [`ServerConfig`] is the parsed candidate, not the active
+/// runtime state. Unsafe changes are only reported in
+/// [`ReloadReport::restart_required`]; callers must not replace their baseline
+/// configuration with the candidate.
+pub fn plan_reload(
+    current: &ServerConfig,
+    text: &str,
+) -> Result<(ServerConfig, ReloadReport), String> {
+    let (candidate, warnings) =
+        ServerConfig::parse_strict(text).map_err(|errors| errors.join("; ").replace('\n', " "))?;
+    let report = ReloadReport {
+        applied: candidate.reloadable(),
+        restart_required: restart_required_changes(current, &candidate),
+        warnings,
+    };
+    Ok((candidate, report))
+}
+
+fn restart_required_changes(current: &ServerConfig, next: &ServerConfig) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    for (key, differs) in [
+        (
+            "config-version",
+            current.config_version != next.config_version,
+        ),
+        ("data-root", current.data_root != next.data_root),
+        ("bind", current.bind != next.bind),
+        ("port", current.port != next.port),
+        ("max-players", current.max_players != next.max_players),
+        ("view-distance", current.view_distance != next.view_distance),
+        (
+            "simulation-distance",
+            current.simulation_distance != next.simulation_distance,
+        ),
+        ("plugins-dir", current.plugins_dir != next.plugins_dir),
+        ("online-mode", current.online_mode != next.online_mode),
+        ("encryption", current.encryption != next.encryption),
+        (
+            "compression-threshold",
+            current.compression_threshold != next.compression_threshold,
+        ),
+        (
+            "spawn-chunk-radius",
+            current.spawn_chunk_radius != next.spawn_chunk_radius,
+        ),
+        (
+            "autosave-ticks",
+            current.autosave_ticks != next.autosave_ticks,
+        ),
+        ("save-on-stop", current.save_on_stop != next.save_on_stop),
+        ("log-history", current.log_history != next.log_history),
+        (
+            "log-destination",
+            current.log_destination != next.log_destination,
+        ),
+        ("log-file", current.log_file != next.log_file),
+        ("log-max-bytes", current.log_max_bytes != next.log_max_bytes),
+        ("log-keep", current.log_keep != next.log_keep),
+        ("color", current.color != next.color),
+        (
+            "metrics-prefix",
+            current.metrics_prefix != next.metrics_prefix,
+        ),
+        (
+            "login-window-seconds",
+            current.login_window_seconds != next.login_window_seconds,
+        ),
+        (
+            "login-max-attempts",
+            current.login_max_attempts != next.login_max_attempts,
+        ),
+        (
+            "login-max-failures",
+            current.login_max_failures != next.login_max_failures,
+        ),
+        (
+            "login-backoff-seconds",
+            current.login_backoff_seconds != next.login_backoff_seconds,
+        ),
+        (
+            "security-max-tracked-ips",
+            current.security_max_tracked_ips != next.security_max_tracked_ips,
+        ),
+        (
+            "max-connections-per-ip",
+            current.max_connections_per_ip != next.max_connections_per_ip,
+        ),
+        (
+            "allowlist-uuids",
+            current.allowlist_uuids != next.allowlist_uuids,
+        ),
+        (
+            "allowlist-usernames",
+            current.allowlist_usernames != next.allowlist_usernames,
+        ),
+        (
+            "denylist-uuids",
+            current.denylist_uuids != next.denylist_uuids,
+        ),
+        (
+            "denylist-usernames",
+            current.denylist_usernames != next.denylist_usernames,
+        ),
+        ("audit-log", current.audit_log != next.audit_log),
+    ] {
+        if differs {
+            changed.push(key);
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,5 +965,36 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reload_plan_exposes_safe_values_only() {
+        let current = ServerConfig::default();
+        let (candidate, report) = plan_reload(
+            &current,
+            "motd = \"Reloaded\"\nlog-level = \"debug\"\nlog-format = \"json\"\nbackup-keep = 9\n",
+        )
+        .unwrap();
+        assert_eq!(report.applied.motd, "Reloaded");
+        assert_eq!(report.applied.log_level, LogLevel::Debug);
+        assert_eq!(report.applied.log_format, LogFormat::Json);
+        assert_eq!(report.applied.backup_keep, 9);
+        assert!(report.restart_required.is_empty());
+        assert_eq!(candidate.port, current.port);
+    }
+
+    #[test]
+    fn reload_plan_reports_unsafe_changes_without_applying_them() {
+        let current = ServerConfig::default();
+        let (_candidate, report) = plan_reload(
+            &current,
+            "motd = \"Reloaded\"\nport = 25566\nplugins-dir = \"other\"\nonline-mode = true\n",
+        )
+        .unwrap();
+        assert_eq!(report.applied.motd, "Reloaded");
+        for key in ["port", "plugins-dir", "online-mode"] {
+            assert!(report.restart_required.contains(&key), "missing {key}");
+        }
+        assert!(plan_reload(&current, "port = 70000\n").is_err());
     }
 }

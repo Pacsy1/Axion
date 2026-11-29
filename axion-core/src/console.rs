@@ -20,6 +20,9 @@ use crate::observability::LogLevel;
 use crate::permissions::{format_uuid, AuditEntry, PermissionDecision};
 use crate::state::{LifecycleState, SharedState};
 
+const RELOAD_SIGNAL: i32 = 1;
+#[cfg(unix)]
+const SIGHUP: c_int = RELOAD_SIGNAL as c_int;
 #[cfg(unix)]
 const SIGINT: c_int = 2;
 #[cfg(unix)]
@@ -27,6 +30,7 @@ const SIGTERM: c_int = 15;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static FORCE_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 /// Where a command line came from.
@@ -489,7 +493,7 @@ impl CommandDispatcher {
                     } else if !ctx.args().is_empty() {
                         ctx.reply("Usage: backup [list]");
                     } else {
-                        match store.create(ctx.shared().config().backup_keep) {
+                        match store.create(ctx.shared().backup_keep()) {
                             Ok(backup) => ctx.reply(&format!(
                                 "Backup {} created with {} files",
                                 backup.id, backup.files
@@ -526,6 +530,20 @@ impl CommandDispatcher {
                 },
             )
             .expect("restore is a built-in command");
+        dispatcher
+            .register_permission(
+                "reload",
+                "reload - apply safe config changes without a restart",
+                "axion.command.reload",
+                |ctx| {
+                    match ctx.shared().reload_config() {
+                        Ok(report) => ctx.reply(&report.summary()),
+                        Err(error) => ctx.reply(&format!("Could not reload config: {error}")),
+                    }
+                    CommandOutcome::handled()
+                },
+            )
+            .expect("reload is a built-in command");
         dispatcher
     }
 
@@ -758,13 +776,15 @@ pub(crate) fn spawn_console(shared: Arc<SharedState>) {
         });
 }
 
-/// Installs `SIGINT` and `SIGTERM` handlers.
+/// Installs `SIGHUP`, `SIGINT` and `SIGTERM` handlers.
 ///
-/// Handlers only set atomics; a normal `axion-signals` thread performs the
-/// graceful stop and any forced exit. On non-Unix targets this is a no-op.
+/// Handlers only set atomics; a normal `axion-signals` thread performs safe
+/// reloads, graceful stops and any forced exit. On non-Unix targets this is a
+/// no-op.
 pub fn install_signal_handlers() -> io::Result<()> {
     #[cfg(unix)]
     {
+        install_one(SIGHUP)?;
         install_one(SIGINT)?;
         install_one(SIGTERM)?;
     }
@@ -794,8 +814,12 @@ extern "C" fn signal_handler(signal_number: c_int) {
 }
 
 fn record_signal(signal_number: i32) {
-    let first = !SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst);
+    if signal_number == RELOAD_SIGNAL {
+        RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+        return;
+    }
     LAST_SIGNAL.store(signal_number, Ordering::SeqCst);
+    let first = !SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst);
     if !first {
         FORCE_EXIT_REQUESTED.store(true, Ordering::SeqCst);
     }
@@ -804,6 +828,16 @@ fn record_signal(signal_number: i32) {
 /// Whether a termination signal requested graceful shutdown.
 pub fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Whether `SIGHUP` requested a safe configuration reload.
+pub fn reload_requested() -> bool {
+    RELOAD_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Clears a pending reload request and returns whether one was pending.
+fn consume_reload_request() -> bool {
+    RELOAD_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
 /// Whether a second signal requested an immediate exit.
@@ -839,6 +873,12 @@ pub(crate) fn spawn_signal_watcher(shared: Arc<SharedState>) {
         .name("axion-signals".to_owned())
         .spawn(move || loop {
             force_exit_if_requested();
+            if consume_reload_request() {
+                match shared.reload_config() {
+                    Ok(report) => shared.log(2, &format!("[signal] {}", report.summary())),
+                    Err(error) => shared.log(0, &format!("[signal] config reload failed: {error}")),
+                }
+            }
             if shutdown_requested() {
                 shared.stop();
             }
@@ -853,6 +893,7 @@ pub(crate) fn spawn_signal_watcher(shared: Arc<SharedState>) {
 fn reset_signal_flags() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     FORCE_EXIT_REQUESTED.store(false, Ordering::SeqCst);
+    RELOAD_REQUESTED.store(false, Ordering::SeqCst);
     LAST_SIGNAL.store(0, Ordering::SeqCst);
 }
 
@@ -924,8 +965,8 @@ mod tests {
         assert_eq!(
             dispatcher.names(),
             vec![
-                "backup", "deop", "health", "help", "kick", "list", "log", "op", "restore", "say",
-                "stop", "tps",
+                "backup", "deop", "health", "help", "kick", "list", "log", "op", "reload",
+                "restore", "say", "stop", "tps",
             ]
         );
         let shared = shared();
@@ -933,8 +974,9 @@ mod tests {
         let source = CommandSource::Console;
         let outcome = dispatcher.execute_with_sink(&shared, "help", &source, &sink);
         assert_eq!(outcome, CommandOutcome::handled());
-        assert!(sink.replies()[0]
-            .contains("backup, deop, health, help, kick, list, log, op, restore, say, stop, tps"));
+        assert!(sink.replies()[0].contains(
+            "backup, deop, health, help, kick, list, log, op, reload, restore, say, stop, tps",
+        ));
         assert!(sink.replies()[1].contains("help <command>"));
     }
 
@@ -1158,6 +1200,24 @@ mod tests {
     }
 
     #[test]
+    fn reload_command_applies_safe_config() {
+        let dispatcher = CommandDispatcher::new();
+        let shared = shared();
+        let root = shared.config().data_root.clone();
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("server.toml");
+        std::fs::write(&path, "motd = \"Reloaded\"\n").unwrap();
+        shared.set_config_path(&path);
+        let sink = RecordingSink::new();
+        let source = CommandSource::Console;
+        let outcome = dispatcher.execute_with_sink(&shared, "reload", &source, &sink);
+        assert_eq!(outcome, CommandOutcome::handled());
+        assert!(sink.replies()[0].starts_with("configuration reloaded"));
+        assert_eq!(shared.motd(), "Reloaded");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn unknown_commands_are_reported_without_being_handled() {
         let dispatcher = CommandDispatcher::new();
         let shared = shared();
@@ -1229,6 +1289,11 @@ mod tests {
     #[test]
     fn signal_handler_only_records_atomics() {
         reset_signal_flags();
+        record_signal(RELOAD_SIGNAL);
+        assert!(reload_requested());
+        assert!(!shutdown_requested());
+        assert_eq!(last_signal(), None);
+        reset_signal_flags();
         record_signal(2);
         assert!(shutdown_requested());
         assert!(!force_exit_requested());
@@ -1239,6 +1304,7 @@ mod tests {
         reset_signal_flags();
         assert!(!shutdown_requested());
         assert!(!force_exit_requested());
+        assert!(!reload_requested());
         assert_eq!(last_signal(), None);
     }
 
