@@ -29,8 +29,12 @@ pub mod status {
 pub mod login {
     /// Clientbound login disconnect.
     pub const DISCONNECT: u32 = 0x00;
+    /// Clientbound encryption request; also the serverbound encryption response.
+    pub const ENCRYPTION_BEGIN: u32 = 0x01;
     /// Clientbound login success.
     pub const SUCCESS: u32 = 0x02;
+    /// Clientbound set compression.
+    pub const COMPRESS: u32 = 0x03;
     /// Serverbound login start.
     pub const START: u32 = 0x00;
     /// Serverbound login acknowledged.
@@ -174,14 +178,70 @@ pub fn login_disconnect(reason: &str) -> Vec<u8> {
     out.into_inner()
 }
 
-/// Login success body. `session_id` is the new 26.2+ field.
-pub fn login_success(uuid: &[u8; 16], username: &str, session_id: &[u8; 16]) -> Vec<u8> {
-    let mut out = Writer::with_capacity(64);
+/// A profile property attached to a successful online-mode login.
+#[derive(Clone, Copy, Debug)]
+pub struct LoginProperty<'a> {
+    pub name: &'a str,
+    pub value: &'a str,
+    pub signature: Option<&'a str>,
+}
+
+/// Login success body with optional Mojang profile properties.
+pub fn login_success_with_properties(
+    uuid: &[u8; 16],
+    username: &str,
+    properties: &[LoginProperty<'_>],
+    session_id: &[u8; 16],
+) -> Vec<u8> {
+    let mut out = Writer::with_capacity(128);
     out.write_uuid(uuid)
         .write_string(username)
-        .write_varint(0)
-        .write_uuid(session_id);
+        .write_varint(properties.len() as i32);
+    for property in properties {
+        out.write_string(property.name)
+            .write_string(property.value)
+            .write_option(property.signature, Writer::write_string);
+    }
+    out.write_uuid(session_id);
     out.into_inner()
+}
+
+/// Login success body with no profile properties.
+pub fn login_success(uuid: &[u8; 16], username: &str, session_id: &[u8; 16]) -> Vec<u8> {
+    login_success_with_properties(uuid, username, &[], session_id)
+}
+
+/// Encryption Begin body. `public_key` is a DER-encoded X.509 public key.
+pub fn login_encryption_begin(
+    server_id: &str,
+    public_key: &[u8],
+    verify_token: &[u8],
+    should_authenticate: bool,
+) -> Vec<u8> {
+    let mut out = Writer::with_capacity(public_key.len() + verify_token.len() + 16);
+    out.write_string(server_id)
+        .write_byte_array(public_key)
+        .write_byte_array(verify_token)
+        .write_bool(should_authenticate);
+    out.into_inner()
+}
+
+/// Set Compression body. Negative thresholds disable compression.
+pub fn login_compress(threshold: i32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(5);
+    out.write_varint(threshold);
+    out.into_inner()
+}
+
+/// Parses an Encryption Begin response into `(shared_secret, verify_token)`.
+pub fn parse_encryption_response(body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut cursor = crate::codec::Cursor::new(body);
+    let secret = cursor.read_byte_array().ok()?;
+    let token = cursor.read_byte_array().ok()?;
+    if !cursor.is_empty() {
+        return None;
+    }
+    Some((secret, token))
 }
 
 /// Configuration registry data body. The NBT bytes are already complete unnamed roots.

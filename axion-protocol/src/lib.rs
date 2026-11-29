@@ -7,6 +7,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 pub mod codec;
+pub mod compression;
+pub mod crypto;
 pub mod nbt;
 pub mod packets;
 pub mod registries;
@@ -15,6 +17,7 @@ pub use codec::{
     frame_packet, offline_uuid, packed_position_xzy, pseudo_uuid_v4, Cursor, DecodeError,
     FrameDecoder, Result, Writer, MAX_FRAME_LEN,
 };
+pub use compression::frame_packet_compressed;
 pub use packets::{PROTOCOL_VERSION, VERSION_NAME};
 
 /// Stable packet-kind constants used by the plugin API.

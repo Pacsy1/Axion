@@ -8,6 +8,7 @@ Minecraft 26.3 wire format. No third-party Python modules are required.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import socket
 import struct
@@ -15,10 +16,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PORT = 25599
+COMPRESSION_THRESHOLD = -1
 
 
 def varint(value: int) -> bytes:
@@ -39,7 +42,20 @@ def mc_string(value: str) -> bytes:
 
 def packet(packet_id: int, body: bytes = b"") -> bytes:
     payload = varint(packet_id) + body
-    return varint(len(payload)) + payload
+    if COMPRESSION_THRESHOLD < 0:
+        return varint(len(payload)) + payload
+    if len(payload) >= COMPRESSION_THRESHOLD:
+        data = varint(len(payload)) + zlib.compress(payload)
+    else:
+        data = varint(0) + payload
+    return varint(len(data)) + data
+
+
+def offline_uuid(name: str) -> bytes:
+    digest = bytearray(hashlib.md5(b"OfflinePlayer:" + name.encode("utf-8")).digest())
+    digest[6] = (digest[6] & 0x0F) | 0x30
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return bytes(digest)
 
 
 def recv_exact(sock: socket.socket, count: int) -> bytes:
@@ -89,6 +105,7 @@ class Reader:
 
 
 def read_packet(sock: socket.socket) -> tuple[int, bytes]:
+    global COMPRESSION_THRESHOLD
     reader = Reader(recv_exact(sock, 1))
     first = reader.data[0]
     length = first & 0x7F
@@ -98,8 +115,21 @@ def read_packet(sock: socket.socket) -> tuple[int, bytes]:
         length |= (first & 0x7F) << shift
         shift += 7
     body = recv_exact(sock, length)
-    packet_reader = Reader(body)
-    return packet_reader.varint(), packet_reader.remaining()
+    if COMPRESSION_THRESHOLD >= 0:
+        wrapper = Reader(body)
+        uncompressed_len = wrapper.varint()
+        if uncompressed_len == 0:
+            payload = wrapper.remaining()
+        else:
+            payload = zlib.decompress(wrapper.remaining())
+            assert len(payload) == uncompressed_len, (len(payload), uncompressed_len)
+    else:
+        payload = body
+    packet_reader = Reader(payload)
+    packet_id = packet_reader.varint()
+    if COMPRESSION_THRESHOLD < 0 and packet_id == 0x03:
+        COMPRESSION_THRESHOLD = Reader(payload).varint()
+    return packet_id, packet_reader.remaining()
 
 
 def read_until(sock: socket.socket, wanted: int) -> tuple[int, bytes]:
@@ -141,7 +171,7 @@ def test_login_and_play() -> None:
         _, body = read_until(sock, 0x02)
         reader = Reader(body)
         uuid = reader.take(16)
-        assert uuid == bytes(range(16)), uuid.hex()
+        assert uuid == offline_uuid("SmokeTest"), uuid.hex()
         assert reader.string() == "SmokeTest"
         assert reader.varint() == 0
         assert len(reader.take(16)) == 16

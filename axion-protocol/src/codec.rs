@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use crate::compression::decode_compressed;
+
 /// Maximum legal length of a protocol string (32767 UTF-8 bytes).
 pub const MAX_STRING_LEN: usize = 32767;
 /// Maximum accepted size of one framed packet (2 MiB).
@@ -406,6 +408,7 @@ impl Writer {
 pub struct FrameDecoder {
     buf: Vec<u8>,
     max_frame: usize,
+    compression_threshold: Option<i32>,
 }
 
 impl FrameDecoder {
@@ -414,7 +417,16 @@ impl FrameDecoder {
         Self {
             buf: Vec::with_capacity(4096),
             max_frame,
+            compression_threshold: None,
         }
+    }
+
+    /// Enables or disables packet decompression.
+    ///
+    /// Negative thresholds disable compression, matching the protocol's
+    /// `Set Compression` packet.
+    pub fn set_compression_threshold(&mut self, threshold: i32) {
+        self.compression_threshold = if threshold < 0 { None } else { Some(threshold) };
     }
 
     /// Appends bytes read from the socket.
@@ -448,9 +460,16 @@ impl FrameDecoder {
         }
         let frame = self.buf[header..header + len].to_vec();
         self.buf.drain(..header + len);
-        let mut body = Cursor::new(&frame);
-        let id = body.read_varint()?;
-        Ok(Some((id as u32, frame[body.position()..].to_vec())))
+        if self.compression_threshold.is_some() {
+            let payload = decode_compressed(&frame, self.max_frame)?;
+            let mut packet = Cursor::new(&payload);
+            let id = packet.read_varint()?;
+            Ok(Some((id as u32, packet.read_rest().to_vec())))
+        } else {
+            let mut body = Cursor::new(&frame);
+            let id = body.read_varint()?;
+            Ok(Some((id as u32, frame[body.position()..].to_vec())))
+        }
     }
 }
 

@@ -21,8 +21,14 @@ pub struct ServerConfig {
     pub simulation_distance: i32,
     /// Directory scanned for dynamic plugins.
     pub plugins_dir: PathBuf,
-    /// Whether Mojang session verification is enabled. Only offline mode is implemented.
+    /// Whether Mojang session verification is enabled.
     pub online_mode: bool,
+    /// Whether the login session is encrypted with AES-128-CFB8.
+    ///
+    /// Online mode always enables encryption, even when this is `false`.
+    pub encryption: bool,
+    /// Packet compression threshold in bytes; negative disables compression.
+    pub compression_threshold: i32,
     /// Number of chunk columns sent around the spawn on join (radius).
     pub spawn_chunk_radius: i32,
 }
@@ -38,6 +44,8 @@ impl Default for ServerConfig {
             simulation_distance: 8,
             plugins_dir: PathBuf::from("plugins"),
             online_mode: false,
+            encryption: false,
+            compression_threshold: 256,
             spawn_chunk_radius: 2,
         }
     }
@@ -104,6 +112,19 @@ impl ServerConfig {
                     Err(_) => {
                         warnings.push(format!("server.toml:{}: invalid online-mode", index + 1))
                     }
+                },
+                "encryption" => match value.parse() {
+                    Ok(enabled) => config.encryption = enabled,
+                    Err(_) => {
+                        warnings.push(format!("server.toml:{}: invalid encryption", index + 1))
+                    }
+                },
+                "compression-threshold" => match value.parse() {
+                    Ok(threshold) => config.compression_threshold = threshold,
+                    Err(_) => warnings.push(format!(
+                        "server.toml:{}: invalid compression-threshold",
+                        index + 1
+                    )),
                 },
                 "spawn-chunk-radius" => match value.parse::<i32>() {
                     Ok(radius) => config.spawn_chunk_radius = radius.clamp(0, 8),

@@ -4,6 +4,7 @@
 //! player state and plugin managers. Wire-level encoding lives in `axion-protocol`;
 //! the stable plugin surface lives in `axion-api`.
 
+pub mod auth;
 pub mod config;
 pub mod plugins;
 pub mod server;

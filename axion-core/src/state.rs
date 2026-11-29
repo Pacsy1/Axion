@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axion_api::{
@@ -11,7 +11,10 @@ use axion_api::{
     PK_LOGIN_ACK, PK_LOGIN_START, PK_MOVEMENT, PK_PING, PK_PLAYER_LOADED, PK_STATUS_REQUEST,
     PK_UNKNOWN,
 };
-use axion_protocol::{frame_packet, packets, Cursor, DecodeError, FrameDecoder, MAX_FRAME_LEN};
+use axion_protocol::crypto::{CipherStream, RsaKeyPair};
+use axion_protocol::{
+    frame_packet_compressed, packets, Cursor, DecodeError, FrameDecoder, MAX_FRAME_LEN,
+};
 
 use crate::ServerConfig;
 
@@ -72,6 +75,10 @@ pub struct Connection {
     last_pong: AtomicU64,
     pending_keepalive: AtomicI64,
     protocol_version: AtomicI32,
+    pending_server_id: RwLock<Option<String>>,
+    pending_verify_token: RwLock<Option<[u8; 4]>>,
+    compression_threshold: AtomicI32,
+    cipher: Mutex<Option<CipherStream>>,
     closed: AtomicBool,
     view_position: RwLock<(i32, i32)>,
     position: RwLock<(f64, f64, f64, f32, f32)>,
@@ -93,6 +100,10 @@ impl Connection {
             last_pong: AtomicU64::new(0),
             pending_keepalive: AtomicI64::new(0),
             protocol_version: AtomicI32::new(0),
+            pending_server_id: RwLock::new(None),
+            pending_verify_token: RwLock::new(None),
+            compression_threshold: AtomicI32::new(-1),
+            cipher: Mutex::new(None),
             closed: AtomicBool::new(false),
             view_position: RwLock::new((i32::MAX, i32::MAX)),
             position: RwLock::new((0.5, 64.0, 0.5, 0.0, 0.0)),
@@ -131,6 +142,33 @@ impl Connection {
         *self.profile.write().unwrap_or_else(|e| e.into_inner()) = Some(profile);
     }
 
+    /// Records the server id and verify token for a pending encryption handshake.
+    pub fn begin_login_verification(&self, server_id: String, token: [u8; 4]) {
+        *self
+            .pending_server_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(server_id);
+        *self
+            .pending_verify_token
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
+
+    /// Takes and clears the pending encryption verification challenge.
+    pub fn take_login_verification(&self) -> Option<(String, [u8; 4])> {
+        let token = self
+            .pending_verify_token
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let server_id = self
+            .pending_server_id
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        Some((server_id?, token?))
+    }
+
     /// Protocol version sent in the handshake.
     pub fn protocol_version(&self) -> i32 {
         self.protocol_version.load(Ordering::Relaxed)
@@ -139,6 +177,23 @@ impl Connection {
     /// Records the handshake protocol version.
     pub fn set_protocol_version(&self, version: i32) {
         self.protocol_version.store(version, Ordering::Relaxed);
+    }
+
+    /// Enables AES-128-CFB8 for all subsequent traffic on this connection.
+    pub fn enable_encryption(&self, secret: &[u8]) -> Result<(), String> {
+        let cipher = CipherStream::new(secret)?;
+        *self.cipher.lock().unwrap_or_else(|e| e.into_inner()) = Some(cipher);
+        Ok(())
+    }
+
+    /// Enables packet compression from this point onwards.
+    pub fn enable_compression(&self, threshold: i32) {
+        self.compression_threshold
+            .store(threshold, Ordering::Relaxed);
+        self.decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_compression_threshold(threshold);
     }
 
     /// Latest known player position and rotation.
@@ -222,11 +277,20 @@ impl Connection {
                     self.mark_closed();
                     return Ok(ReadOutcome::Closed);
                 }
-                Ok(count) => self
-                    .decoder
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(&buffer[..count]),
+                Ok(count) => {
+                    let bytes = &mut buffer[..count];
+                    let mut cipher = self.cipher.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cipher) = cipher.as_mut() {
+                        if let Err(error) = cipher.decrypt(bytes) {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                        }
+                    }
+                    drop(cipher);
+                    self.decoder
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(bytes);
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -265,7 +329,16 @@ impl Connection {
     }
 
     fn write_frame(&self, id: u32, body: &[u8]) -> io::Result<()> {
-        let frame = frame_packet(id, body);
+        let threshold = self.compression_threshold.load(Ordering::Relaxed);
+        let mut frame = frame_packet_compressed(id, body, threshold);
+        {
+            let mut cipher = self.cipher.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cipher) = cipher.as_mut() {
+                cipher
+                    .encrypt(&mut frame)
+                    .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+            }
+        }
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         stream.write_all(&frame)?;
         stream.flush()
@@ -319,9 +392,13 @@ fn outbound_kind(state: ClientState, id: u32) -> u32 {
     match (state, id) {
         (ClientState::Status, packets::status::SERVER_INFO) => PK_STATUS_REQUEST,
         (ClientState::Status, packets::status::PONG) => PK_PING,
-        (ClientState::Login, packets::login::SUCCESS | packets::login::DISCONNECT) => {
-            PK_LOGIN_START
-        }
+        (
+            ClientState::Login,
+            packets::login::SUCCESS
+            | packets::login::DISCONNECT
+            | packets::login::ENCRYPTION_BEGIN
+            | packets::login::COMPRESS,
+        ) => PK_LOGIN_START,
         (ClientState::Config, packets::config::FINISH | packets::config::DISCONNECT) => {
             PK_FINISH_CONFIG
         }
@@ -341,7 +418,9 @@ pub fn inbound_kind(state: ClientState, id: u32) -> u32 {
         (ClientState::Handshake, _) => axion_api::PK_HANDSHAKE,
         (ClientState::Status, packets::status::REQUEST) => PK_STATUS_REQUEST,
         (ClientState::Status, packets::status::PING) => PK_PING,
-        (ClientState::Login, packets::login::START) => PK_LOGIN_START,
+        (ClientState::Login, packets::login::START | packets::login::ENCRYPTION_BEGIN) => {
+            PK_LOGIN_START
+        }
         (ClientState::Login, packets::login::ACKNOWLEDGED) => PK_LOGIN_ACK,
         (ClientState::Config, packets::config::FINISH) => PK_FINISH_CONFIG,
         (ClientState::Config, packets::config::KEEP_ALIVE) => PK_KEEP_ALIVE,
@@ -364,6 +443,7 @@ pub struct SharedState {
     started: Instant,
     next_id: AtomicU64,
     players: RwLock<Vec<Arc<Connection>>>,
+    encryption_key: OnceLock<Result<Arc<RsaKeyPair>, String>>,
 }
 
 impl SharedState {
@@ -377,7 +457,20 @@ impl SharedState {
             started: Instant::now(),
             next_id: AtomicU64::new(0),
             players: RwLock::new(Vec::new()),
+            encryption_key: OnceLock::new(),
         })
+    }
+
+    /// Whether this server performs an encrypted login handshake.
+    pub fn encryption_enabled(&self) -> bool {
+        self.config.online_mode || self.config.encryption
+    }
+
+    /// Shared RSA key used by encryption handshakes, generated on first use.
+    pub fn rsa_key(&self) -> Result<Arc<RsaKeyPair>, String> {
+        self.encryption_key
+            .get_or_init(|| RsaKeyPair::generate().map(Arc::new))
+            .clone()
     }
 
     /// Runtime configuration.

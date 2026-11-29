@@ -23,9 +23,9 @@ fn main() -> ExitCode {
             );
         }
     }
-    if config.online_mode {
-        eprintln!("warning: online mode is not implemented in 0.1; running offline");
-        config.online_mode = false;
+    if config.online_mode && !config.encryption {
+        eprintln!("note: online mode requires encryption; enabling encrypted login");
+        config.encryption = true;
     }
     for warning in warnings {
         eprintln!("warning: {warning}");
@@ -110,6 +110,8 @@ fn write_default_config(path: &PathBuf) -> std::io::Result<()> {
             "spawn-chunk-radius = 2\n",
             "plugins-dir = plugins\n",
             "online-mode = false\n",
+            "encryption = false\n",
+            "compression-threshold = 256\n",
         ),
     )
 }

@@ -1,6 +1,7 @@
 //! TCP accept loop, protocol state machine and tick loop.
 
-use std::io::{self, BufRead};
+use std::fs::File;
+use std::io::{self, BufRead, Read};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
@@ -12,9 +13,11 @@ use axion_api::{
     EVENT_TICK_START,
 };
 use axion_protocol::nbt::text;
-use axion_protocol::packets::{self, TabEntry};
+use axion_protocol::packets::{self, LoginProperty, TabEntry};
 use axion_protocol::registries::registries;
+use axion_protocol::{offline_uuid, pseudo_uuid_v4};
 
+use crate::auth::verify_session;
 use crate::plugins::PluginManager;
 use crate::state::{inbound_kind, ClientState, Connection, ReadOutcome, SharedState};
 use crate::ServerConfig;
@@ -303,7 +306,7 @@ fn handle_packet(
         },
         ClientState::Login => match id {
             packets::login::START => {
-                let (username, uuid) = packets::parse_login_start(body)
+                let (username, client_uuid) = packets::parse_login_start(body)
                     .ok_or_else(|| "invalid login start".to_owned())?;
                 if !(1..=16).contains(&username.len())
                     || username.chars().any(|ch| ch.is_control() || ch == '§')
@@ -311,21 +314,24 @@ fn handle_packet(
                     return Err("invalid player name".to_owned());
                 }
                 let (_, entity_id) = shared.next_connection_ids();
+                let uuid = if shared.config().online_mode {
+                    client_uuid
+                } else {
+                    offline_uuid(&username)
+                };
                 connection.set_profile(crate::state::PlayerProfile {
                     username: username.clone(),
                     uuid,
                     entity_id,
                 });
-                let seed = (shared.uptime_ms() as u64)
-                    .wrapping_mul(connection.id)
-                    .wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let session_id = axion_protocol::pseudo_uuid_v4(seed);
-                send(
-                    shared,
-                    connection,
-                    packets::login::SUCCESS,
-                    packets::login_success(&uuid, &username, &session_id),
-                );
+                if shared.encryption_enabled() {
+                    begin_encryption(shared, connection)?;
+                } else {
+                    finish_login(shared, connection, &[])?;
+                }
+            }
+            packets::login::ENCRYPTION_BEGIN => {
+                finish_encryption(shared, connection, body)?;
             }
             packets::login::ACKNOWLEDGED => {
                 connection.set_state(ClientState::Config);
@@ -374,6 +380,130 @@ fn handle_packet(
         },
         ClientState::Play => handle_play(shared, connection, id, body)?,
     }
+    Ok(())
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    let from_urandom = File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !from_urandom {
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ 0x9e37_79b9_7f4a_7c15;
+        for chunk in bytes.chunks_mut(8) {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            let value = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            chunk.copy_from_slice(&value.to_be_bytes()[..chunk.len()]);
+        }
+    }
+    bytes
+}
+
+fn begin_encryption(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), String> {
+    let key = shared.rsa_key()?;
+    let server_id: String = random_bytes::<4>()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let token = random_bytes::<4>();
+    connection.begin_login_verification(server_id.clone(), token);
+    send(
+        shared,
+        connection,
+        packets::login::ENCRYPTION_BEGIN,
+        packets::login_encryption_begin(
+            &server_id,
+            &key.public_der,
+            &token,
+            shared.config().online_mode,
+        ),
+    );
+    Ok(())
+}
+
+fn finish_encryption(
+    shared: &SharedState,
+    connection: &Arc<Connection>,
+    body: &[u8],
+) -> Result<(), String> {
+    let (encrypted_secret, encrypted_token) = packets::parse_encryption_response(body)
+        .ok_or_else(|| "invalid encryption response".to_owned())?;
+    let (server_id, expected_token) = connection
+        .take_login_verification()
+        .ok_or_else(|| "unexpected encryption response".to_owned())?;
+    let key = shared.rsa_key()?;
+    let token = key.decrypt(&encrypted_token)?;
+    if token != expected_token {
+        return Err("invalid verify token".to_owned());
+    }
+    let secret = key.decrypt(&encrypted_secret)?;
+    if secret.len() != 16 {
+        return Err("invalid shared secret length".to_owned());
+    }
+    connection
+        .enable_encryption(&secret)
+        .map_err(|error| format!("could not enable encryption: {error}"))?;
+
+    let mut profile = connection
+        .profile()
+        .ok_or_else(|| "login profile missing".to_owned())?;
+    let mut verified_properties = Vec::new();
+    if shared.config().online_mode {
+        let verified = verify_session(&profile.username, &server_id, &secret, &key.public_der)
+            .map_err(|error| format!("authentication failed: {error}"))?;
+        profile.username = verified.username;
+        profile.uuid = verified.uuid;
+        verified_properties = verified.properties;
+        connection.set_profile(profile);
+    }
+    let properties: Vec<LoginProperty<'_>> = verified_properties
+        .iter()
+        .map(|property| LoginProperty {
+            name: &property.name,
+            value: &property.value,
+            signature: property.signature.as_deref(),
+        })
+        .collect();
+    finish_login(shared, connection, &properties)
+}
+
+fn finish_login(
+    shared: &SharedState,
+    connection: &Arc<Connection>,
+    properties: &[LoginProperty<'_>],
+) -> Result<(), String> {
+    let threshold = shared.config().compression_threshold;
+    if threshold >= 0 {
+        send(
+            shared,
+            connection,
+            packets::login::COMPRESS,
+            packets::login_compress(threshold),
+        );
+    }
+    connection.enable_compression(threshold);
+    let profile = connection
+        .profile()
+        .ok_or_else(|| "login profile missing".to_owned())?;
+    let seed = u64::from_be_bytes(random_bytes::<8>());
+    let session_id = pseudo_uuid_v4(seed);
+    send(
+        shared,
+        connection,
+        packets::login::SUCCESS,
+        packets::login_success_with_properties(
+            &profile.uuid,
+            &profile.username,
+            properties,
+            &session_id,
+        ),
+    );
     Ok(())
 }
 
