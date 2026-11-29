@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod config;
 pub mod console;
+pub mod persistence;
 pub mod player;
 pub mod plugins;
 pub mod server;
@@ -18,6 +19,7 @@ pub use console::{
     install_signal_handlers, CommandContext, CommandDispatcher, CommandOutcome, CommandSink,
     CommandSource,
 };
+pub use persistence::{PlayerRecord, PlayerStore};
 pub use plugins::{LoadedPlugin, PluginManager};
 pub use server::{
     Server, StartupError, StartupFailure, EXIT_BIND, EXIT_CONFIG, EXIT_DATA, EXIT_IO, EXIT_OK,

@@ -544,17 +544,16 @@ fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Resu
     fs::write(
         &config,
         format!(
-            "port = {}\n\
+            "config-version = 1\n\
+             port = {}\n\
              motd = \"Axion Rust smoke test\"\n\
-             plugins-dir = \"{}\"\n\
+             plugins-dir = \"plugins\"\n\
              online-mode = false\n\
              encryption = {}\n\
              compression-threshold = {}\n\
-             spawn-chunk-radius = 0\n",
-            scenario.port,
-            plugin_dir.display(),
-            scenario.encryption,
-            scenario.threshold
+             spawn-chunk-radius = 0\n\
+             autosave-ticks = 0\n",
+            scenario.port, scenario.encryption, scenario.threshold
         ),
     )
     .map_err(|e| e.to_string())?;
@@ -671,16 +670,16 @@ fn run_disconnect_case(binary: &Path, scenario: DisconnectScenario) -> Result<()
     fs::write(
         &config,
         format!(
-            "port = {}\n\
+            "config-version = 1\n\
+             port = {}\n\
              motd = \"Axion disconnect smoke test\"\n\
-             plugins-dir = \"{}\"\n\
+             plugins-dir = \"plugins\"\n\
              online-mode = false\n\
              encryption = {}\n\
              compression-threshold = -1\n\
-             spawn-chunk-radius = 0\n",
-            scenario.port,
-            directory.join("plugins").display(),
-            scenario.encryption
+             spawn-chunk-radius = 0\n\
+             autosave-ticks = 0\n",
+            scenario.port, scenario.encryption
         ),
     )
     .map_err(|e| e.to_string())?;

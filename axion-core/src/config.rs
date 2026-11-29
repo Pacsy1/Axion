@@ -83,6 +83,12 @@ pub struct ServerConfig {
     pub compression_threshold: i32,
     /// Number of chunk columns sent around the spawn on join (radius).
     pub spawn_chunk_radius: i32,
+    /// Ticks between automatic player-data saves; zero disables periodic saves.
+    pub autosave_ticks: u64,
+    /// Whether connected player data is saved during graceful shutdown.
+    pub save_on_stop: bool,
+    /// Number of backup manifests/snapshots to retain.
+    pub backup_keep: usize,
 }
 
 impl Default for ServerConfig {
@@ -101,6 +107,9 @@ impl Default for ServerConfig {
             encryption: false,
             compression_threshold: 256,
             spawn_chunk_radius: 2,
+            autosave_ticks: 6000,
+            save_on_stop: true,
+            backup_keep: 3,
         }
     }
 }
@@ -193,6 +202,18 @@ impl ServerConfig {
             errors.push(format!(
                 "spawn-chunk-radius {} is outside 0..=8",
                 self.spawn_chunk_radius
+            ));
+        }
+        if self.autosave_ticks != 0 && !(20..=1_000_000).contains(&self.autosave_ticks) {
+            errors.push(format!(
+                "autosave-ticks {} must be 0 or within 20..=1000000",
+                self.autosave_ticks
+            ));
+        }
+        if self.backup_keep > 100 {
+            errors.push(format!(
+                "backup-keep {} is outside 0..=100",
+                self.backup_keep
             ));
         }
         if self.data_root.is_absolute()
@@ -296,6 +317,24 @@ impl ServerConfig {
                         "server.toml:{line_number}: invalid spawn-chunk-radius"
                     )),
                 },
+                "autosave-ticks" => match value.parse::<u64>() {
+                    Ok(ticks) => config.autosave_ticks = ticks,
+                    Err(_) => {
+                        errors.push(format!("server.toml:{line_number}: invalid autosave-ticks"))
+                    }
+                },
+                "save-on-stop" => match value.parse() {
+                    Ok(enabled) => config.save_on_stop = enabled,
+                    Err(_) => {
+                        errors.push(format!("server.toml:{line_number}: invalid save-on-stop"))
+                    }
+                },
+                "backup-keep" => match value.parse::<usize>() {
+                    Ok(keep) => config.backup_keep = keep,
+                    Err(_) => {
+                        errors.push(format!("server.toml:{line_number}: invalid backup-keep"))
+                    }
+                },
                 other => warnings.push(format!("server.toml:{line_number}: unknown key `{other}`")),
             }
         }
@@ -347,6 +386,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_persistence_options() {
+        let (config, warnings) =
+            ServerConfig::parse("autosave-ticks = 1200\nsave-on-stop = false\nbackup-keep = 5\n");
+        assert!(warnings.is_empty());
+        assert_eq!(config.autosave_ticks, 1200);
+        assert!(!config.save_on_stop);
+        assert_eq!(config.backup_keep, 5);
+    }
+
+    #[test]
     fn reports_unknown_keys() {
         let (_, warnings) = ServerConfig::parse("nonsense = 1\n");
         assert_eq!(warnings.len(), 1);
@@ -373,7 +422,8 @@ mod tests {
 
         let errors = ServerConfig::parse_strict(
             "config-version = 2\nport = 0\nview-distance = 33\nmax-players = 0\n\
-             compression-threshold = -2\nspawn-chunk-radius = 9\nplugins-dir = ../escape\n",
+             compression-threshold = -2\nspawn-chunk-radius = 9\nplugins-dir = ../escape\n\
+             autosave-ticks = 19\nbackup-keep = 101\n",
         )
         .expect_err("invalid values must fail strict parsing");
         assert!(errors.iter().any(|e| e.contains("config-version")));
@@ -383,6 +433,8 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("compression-threshold")));
         assert!(errors.iter().any(|e| e.contains("spawn-chunk-radius")));
         assert!(errors.iter().any(|e| e.contains("plugins-dir")));
+        assert!(errors.iter().any(|e| e.contains("autosave-ticks")));
+        assert!(errors.iter().any(|e| e.contains("backup-keep")));
     }
 
     #[test]

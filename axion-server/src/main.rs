@@ -151,6 +151,9 @@ fn default_config_text() -> &'static str {
         "online-mode = false\n",
         "encryption = false\n",
         "compression-threshold = 256\n",
+        "autosave-ticks = 6000\n",
+        "save-on-stop = true\n",
+        "backup-keep = 3\n",
     )
 }
 

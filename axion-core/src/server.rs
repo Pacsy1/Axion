@@ -24,6 +24,9 @@ use crate::console::{
     force_exit_if_requested, install_signal_handlers, spawn_console, spawn_signal_watcher,
     CommandSource,
 };
+use crate::persistence::{
+    prepare_data_paths as prepare_persistent_paths, record_from_connection, save_player,
+};
 use crate::plugins::PluginManager;
 use crate::state::{
     inbound_kind, ClientState, Connection, LifecycleError, LifecycleState, ReadOutcome, SharedState,
@@ -207,8 +210,9 @@ impl Server {
         self.shared
             .log(2, &format!("starting Axion 26.3 on {address}"));
 
-        if let Err(error) = prepare_data_paths(&self.shared.config().plugins_dir) {
-            return self.fail_startup(error);
+        if let Err(error) = prepare_persistent_paths(&self.shared.config()) {
+            let root = self.shared.config().data_root.clone();
+            return self.fail_startup(StartupError::data(&root, "prepare", &error));
         }
         let plugin_errors = self.plugins.load_dir(&self.shared.config().plugins_dir);
         if !plugin_errors.is_empty() {
@@ -324,15 +328,56 @@ impl Server {
             }
         }
 
+        let autosave_ticks = self.shared.config().autosave_ticks;
+        if autosave_ticks != 0 && tick % autosave_ticks == 0 {
+            self.autosave("interval");
+        }
+
         self.shared
             .events()
             .emit_tick(EVENT_TICK_END, tick, delta_ns);
+    }
+
+    /// Writes a snapshot of every connected player.
+    fn autosave(&self, reason: &str) {
+        let config = self.shared.config();
+        if reason == "shutdown" && !config.save_on_stop {
+            return;
+        }
+        let tick = self.shared.tick();
+        let mut saved = 0;
+        let mut failed = 0;
+        for connection in self.shared.players() {
+            if connection.state() != ClientState::Play {
+                continue;
+            }
+            let Some(record) = record_from_connection(&connection, tick) else {
+                continue;
+            };
+            match save_player(&config.data_root, &record) {
+                Ok(()) => saved += 1,
+                Err(error) => {
+                    failed += 1;
+                    self.shared.log(
+                        1,
+                        &format!("autosave {reason} failed for {}: {error}", record.username),
+                    );
+                }
+            }
+        }
+        self.shared.log(
+            3,
+            &format!("autosave {reason}: saved {saved}, failed {failed}"),
+        );
     }
 
     /// Disconnects players, stops plugins and emits shutdown events.
     fn shutdown(&mut self) {
         self.check_force_exit();
         self.shared.stop();
+        if self.shared.config().save_on_stop {
+            self.autosave("shutdown");
+        }
         for connection in self.shared.players() {
             disconnect(&connection, &self.shared, "Server stopping");
             self.check_force_exit();
@@ -343,27 +388,6 @@ impl Server {
         self.plugins.shutdown();
         self.check_force_exit();
         self.shared.log(2, "Axion stopped");
-    }
-}
-
-/// Ensures mutable data directories exist before plugins and the listener start.
-fn prepare_data_paths(plugins_dir: &Path) -> Result<(), StartupError> {
-    match std::fs::metadata(plugins_dir) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(StartupError::data(
-            plugins_dir,
-            "resolve",
-            "path exists but is not a directory",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(plugins_dir)
-                .map_err(|error| StartupError::data(plugins_dir, "create", &error.to_string()))
-        }
-        Err(error) => Err(StartupError::data(
-            plugins_dir,
-            "inspect",
-            &error.to_string(),
-        )),
     }
 }
 
@@ -420,6 +444,16 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>) {
                 &profile.username,
                 profile.uuid,
             );
+            let tick = shared.tick();
+            if let Some(record) = record_from_connection(&connection, tick) {
+                let root = &shared.config().data_root;
+                if let Err(error) = save_player(root, &record) {
+                    shared.log(
+                        1,
+                        &format!("could not save player {}: {error}", profile.username),
+                    );
+                }
+            }
         }
     }
     shared.remove_player(connection.id);
@@ -1047,17 +1081,28 @@ mod tests {
 
     #[test]
     fn prepare_data_paths_rejects_a_file_and_creates_missing_directories() {
-        let file = unique_temp_path("data-file");
+        use crate::persistence::prepare_data_paths;
+
+        let file = PathBuf::from(format!("axion-data-file-{}-{}", std::process::id(), 1));
         std::fs::write(&file, b"not a directory").unwrap();
-        let error = prepare_data_paths(&file).unwrap_err();
+        let mut config = ServerConfig::default();
+        config.data_root = file.clone();
+        let error = StartupError::data(&file, "prepare", &prepare_data_paths(&config).unwrap_err());
         assert_eq!(error.code, EXIT_DATA);
-        assert!(error.message.contains("not a directory"));
+        assert!(error
+            .message
+            .to_ascii_lowercase()
+            .contains("not a directory"));
         std::fs::remove_file(&file).unwrap();
 
-        let directory = unique_temp_path("data-dir");
-        assert!(prepare_data_paths(&directory).is_ok());
-        assert!(directory.is_dir());
-        std::fs::remove_dir(&directory).unwrap();
+        let directory = PathBuf::from(format!("axion-data-dir-{}-{}", std::process::id(), 2));
+        let mut config = ServerConfig::default();
+        config.data_root = directory.clone();
+        assert!(prepare_data_paths(&config).is_ok());
+        for name in ["world", "players", "plugins", "logs", "backups"] {
+            assert!(directory.join(name).is_dir());
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
