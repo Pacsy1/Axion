@@ -1161,6 +1161,44 @@ mod tests {
     }
 
     #[test]
+    fn tick_stall_degrades_health_and_recovers_on_next_tick() {
+        let mut config = ServerConfig::default();
+        config.data_root = unique_temp_path("health-stall");
+        config.port = 0;
+        let mut server = Server::new(config);
+        let shared = server.shared.clone();
+        shared
+            .transition_lifecycle(LifecycleState::Starting)
+            .unwrap();
+        shared
+            .transition_lifecycle(LifecycleState::Running)
+            .unwrap();
+        server.shared.health().begin_running();
+        assert_eq!(shared.health().snapshot().health_line(), "ok");
+
+        let stall_ns = (TICK_DURATION * 6).as_nanos() as u64;
+        server.tick(stall_ns);
+        let degraded = shared.health().snapshot();
+        assert!(!degraded.is_healthy());
+        assert_eq!(
+            degraded.reason.as_deref(),
+            Some(format!("tick stalled {} ms", stall_ns / 1_000_000).as_str())
+        );
+        server.write_health_files();
+        let logs = shared
+            .config()
+            .resolve_data_path(std::path::Path::new("logs"))
+            .unwrap();
+        let health_text = std::fs::read_to_string(logs.join("health.txt")).unwrap();
+        assert!(health_text.starts_with("degraded: tick stalled"));
+
+        server.tick(TICK_DURATION.as_nanos() as u64);
+        assert_eq!(shared.health().snapshot().health_line(), "ok");
+        let _ = std::fs::remove_dir_all(&shared.config().data_root);
+        shared.stop();
+    }
+
+    #[test]
     fn startup_exit_codes_are_stable() {
         assert_eq!(EXIT_OK, 0);
         assert_eq!(EXIT_IO, 1);
