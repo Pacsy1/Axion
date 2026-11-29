@@ -3,7 +3,9 @@
 //! Each scenario starts the release server with a temporary config, drives the
 //! real Minecraft 26.3 wire format as a client, then stops the server and
 //! checks its log. Scenarios cover uncompressed login, compressed login and
-//! encrypted + compressed login. No third-party crates or Python are needed.
+//! encrypted + compressed login, plus disconnect paths for a rejected protocol
+//! version, a packet sent in the wrong login state and malformed Encryption
+//! Response bodies. No third-party crates or Python are needed.
 
 use std::env;
 use std::fs;
@@ -23,6 +25,7 @@ use axion_protocol::{
 use axion_tools::rsa::encrypt_public_der;
 
 const BASE_PORT: u16 = 25599;
+const DISCONNECT_BASE_PORT: u16 = BASE_PORT - 3;
 const COMPRESSION_THRESHOLD: i32 = 256;
 const REGISTRY_COUNT: usize = 32;
 const PLUGIN_NAMES: [&str; 2] = [
@@ -49,6 +52,21 @@ impl Scenario {
     fn expect_compression(&self) -> bool {
         self.threshold >= 0
     }
+}
+
+#[derive(Clone, Copy)]
+enum DisconnectKind {
+    HandshakeProtocol,
+    BadLoginState,
+    MalformedEncryptionResponse,
+}
+
+struct DisconnectScenario {
+    name: &'static str,
+    port: u16,
+    encryption: bool,
+    kind: DisconnectKind,
+    expected_logs: &'static [&'static str],
 }
 
 struct TestClient {
@@ -210,6 +228,29 @@ impl TestClient {
     fn set_compression(&mut self, threshold: i32) {
         self.threshold = threshold;
     }
+
+    fn expect_eof(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stream.read(&mut byte) {
+                Ok(0) => return Ok(()),
+                Ok(_) => return Err("server sent extra bytes after disconnect".to_owned()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err("connection was not closed after disconnect".to_owned());
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
 }
 
 fn peek_varint(bytes: &[u8]) -> Option<(usize, usize)> {
@@ -291,8 +332,12 @@ fn test_status(client: &mut TestClient, port: u16) -> Result<(), String> {
 }
 
 fn handshake(port: u16, next_state: i32) -> Vec<u8> {
+    handshake_version(port, next_state, PROTOCOL_VERSION)
+}
+
+fn handshake_version(port: u16, next_state: i32, version: i32) -> Vec<u8> {
     let mut out = Writer::new();
-    out.write_varint(PROTOCOL_VERSION)
+    out.write_varint(version)
         .write_string("127.0.0.1")
         .write_u16(port)
         .write_varint(next_state);
@@ -337,7 +382,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn encrypted_login(client: &mut TestClient) -> Result<(), String> {
+fn encryption_begin(client: &mut TestClient) -> Result<(Vec<u8>, Vec<u8>), String> {
     let body = client.expect(login::ENCRYPTION_BEGIN)?;
     let mut cursor = Cursor::new(&body);
     let _server_id = wire(cursor.read_string())?;
@@ -346,7 +391,11 @@ fn encrypted_login(client: &mut TestClient) -> Result<(), String> {
     let authenticate = wire(cursor.read_bool())?;
     ensure(!authenticate, "offline mode must not request Mojang auth")?;
     ensure(!token.is_empty(), "empty verify token")?;
+    Ok((public_der, token))
+}
 
+fn encrypted_login(client: &mut TestClient) -> Result<(), String> {
+    let (public_der, token) = encryption_begin(client)?;
     let secret = [0x5au8; 16];
     let mut response = Writer::new();
     response
@@ -555,6 +604,130 @@ fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Resu
     Ok(())
 }
 
+fn expect_login_disconnect(client: &mut TestClient, reason: &str) -> Result<(), String> {
+    let body = client.expect(login::DISCONNECT)?;
+    let json = wire(Cursor::new(&body).read_string())?;
+    ensure(
+        json.contains(reason),
+        format!("unexpected disconnect reason: {json} (wanted `{reason}`)"),
+    )
+}
+
+fn test_handshake_protocol_rejection(client: &mut TestClient, port: u16) -> Result<(), String> {
+    client.send(0x00, &handshake_version(port, 2, PROTOCOL_VERSION + 1))?;
+    expect_login_disconnect(client, "unsupported protocol 778")?;
+    client.expect_eof()
+}
+
+fn test_bad_login_state(client: &mut TestClient, port: u16) -> Result<(), String> {
+    client.send(0x00, &handshake(port, 2))?;
+    // 0x7f is not a serverbound login packet in 26.3.
+    client.send(0x7f, &[])?;
+    expect_login_disconnect(client, "unexpected login packet 0x7f")?;
+    client.expect_eof()
+}
+
+fn test_malformed_encryption_response(port: u16, server: &mut Child) -> Result<(), String> {
+    let username = "MalformedCrypto";
+    let secret = [0x5au8; 16];
+    for attempt in 0..2 {
+        let mut client = TestClient::connect(port, server)?;
+        client.send(0x00, &handshake(port, 2))?;
+        client.send(login::START, &login_start(username))?;
+        let (public_der, _token) = encryption_begin(&mut client)?;
+
+        let mut response = Writer::new();
+        response.write_byte_array(&encrypt_public_der(&public_der, &secret)?);
+        if attempt == 1 {
+            // A well-formed body with a token that does not match the one the
+            // server sent in Encryption Begin.
+            response.write_byte_array(&encrypt_public_der(&public_der, &[0x11u8; 4])?);
+        }
+        client.send(login::ENCRYPTION_BEGIN, response.as_slice())?;
+        expect_login_disconnect(
+            &mut client,
+            if attempt == 0 {
+                "invalid encryption response"
+            } else {
+                "invalid verify token"
+            },
+        )?;
+        client.expect_eof()?;
+    }
+    Ok(())
+}
+
+fn run_disconnect_case(binary: &Path, scenario: DisconnectScenario) -> Result<(), String> {
+    let directory = env::temp_dir().join(format!(
+        "axion-smoke-disconnect-{}-{}",
+        std::process::id(),
+        scenario.name
+    ));
+    if directory.exists() {
+        fs::remove_dir_all(&directory).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let config = directory.join("server.toml");
+    fs::write(
+        &config,
+        format!(
+            "port = {}\n\
+             motd = \"Axion disconnect smoke test\"\n\
+             plugins-dir = \"{}\"\n\
+             online-mode = false\n\
+             encryption = {}\n\
+             compression-threshold = -1\n\
+             spawn-chunk-radius = 0\n",
+            scenario.port,
+            directory.join("plugins").display(),
+            scenario.encryption
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    wait_for_free_port(scenario.port)?;
+    let mut server = Command::new(binary)
+        .arg("--config")
+        .arg(&config)
+        .current_dir(&directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not start {}: {error}", binary.display()))?;
+
+    let tests = (|| match scenario.kind {
+        DisconnectKind::HandshakeProtocol => {
+            let mut client = TestClient::connect(scenario.port, &mut server)?;
+            test_handshake_protocol_rejection(&mut client, scenario.port)
+        }
+        DisconnectKind::BadLoginState => {
+            let mut client = TestClient::connect(scenario.port, &mut server)?;
+            test_bad_login_state(&mut client, scenario.port)
+        }
+        DisconnectKind::MalformedEncryptionResponse => {
+            test_malformed_encryption_response(scenario.port, &mut server)
+        }
+    })();
+
+    let log = stop_server(server)?;
+    let _ = fs::remove_dir_all(&directory);
+    if let Err(error) = tests {
+        return Err(format!(
+            "{} disconnect scenario failed: {error}\n--- server log ---\n{log}",
+            scenario.name
+        ));
+    }
+    for needle in scenario.expected_logs {
+        ensure(
+            log.contains(needle),
+            format!("server log is missing `{needle}`:\n{log}"),
+        )?;
+    }
+    println!("{} disconnect scenario OK", scenario.name);
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let root = workspace_root();
     let binary = root.join("target/release/axion");
@@ -597,6 +770,33 @@ fn run() -> Result<(), String> {
     ];
     for scenario in &scenarios {
         run_scenario(&binary, &plugins, scenario)?;
+    }
+
+    let disconnects = [
+        DisconnectScenario {
+            name: "protocol-rejected",
+            port: DISCONNECT_BASE_PORT,
+            encryption: false,
+            kind: DisconnectKind::HandshakeProtocol,
+            expected_logs: &["unsupported protocol 778 (expected 777)"],
+        },
+        DisconnectScenario {
+            name: "bad-login-state",
+            port: DISCONNECT_BASE_PORT + 1,
+            encryption: false,
+            kind: DisconnectKind::BadLoginState,
+            expected_logs: &["unexpected login packet 0x7f"],
+        },
+        DisconnectScenario {
+            name: "malformed-encryption-response",
+            port: DISCONNECT_BASE_PORT + 2,
+            encryption: true,
+            kind: DisconnectKind::MalformedEncryptionResponse,
+            expected_logs: &["invalid encryption response", "invalid verify token"],
+        },
+    ];
+    for scenario in disconnects {
+        run_disconnect_case(&binary, scenario)?;
     }
     println!("all Rust smoke tests passed");
     Ok(())

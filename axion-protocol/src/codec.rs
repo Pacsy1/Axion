@@ -657,6 +657,266 @@ mod tests {
         assert_eq!(dec.next_frame(), Err(DecodeError::TooLarge { limit: 4 }));
     }
 
+    /// Deterministic, dependency-free malformed-frame corpus for `FrameDecoder`.
+    ///
+    /// The generator is an xorshift64* stream, so a failure is always
+    /// reproducible from the seed and case index. No external fuzz crate or
+    /// random entropy is involved.
+    mod frame_corpus {
+        use super::*;
+        use crate::compression::compress;
+
+        struct Rng(u64);
+
+        impl Rng {
+            fn new(seed: u64) -> Self {
+                Self(seed | 1)
+            }
+
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.0 = x;
+                x.wrapping_mul(0x2545_4914_f6cd_d1d)
+            }
+
+            fn byte(&mut self) -> u8 {
+                (self.next_u64() >> 56) as u8
+            }
+        }
+
+        /// Wraps one data section in a valid outer frame length.
+        fn wrapped(data: &[u8]) -> Vec<u8> {
+            let mut writer = Writer::new();
+            writer.write_varint(data.len() as i32).write_bytes(data);
+            writer.into_inner()
+        }
+
+        /// Drains at most four frames/errors from a decoder. Each iteration must
+        /// either make progress or report that more socket bytes are needed.
+        fn drain(decoder: &mut FrameDecoder) -> Vec<String> {
+            let mut log = Vec::new();
+            for _ in 0..4 {
+                assert!(
+                    decoder.needed_bytes() >= 1,
+                    "needed_bytes must never return zero"
+                );
+                match decoder.next_frame() {
+                    Ok(None) => break,
+                    Ok(Some((id, body))) => log.push(format!("frame {id:#x} ({})", body.len())),
+                    Err(error) => {
+                        log.push(format!("error {error}"));
+                        break;
+                    }
+                }
+            }
+            log
+        }
+
+        fn feed(decoder: &mut FrameDecoder, bytes: &[u8], chunk: usize) -> Vec<String> {
+            let mut log = Vec::new();
+            for part in bytes.chunks(chunk.max(1)) {
+                decoder.push(part);
+                log.extend(drain(decoder));
+            }
+            log
+        }
+
+        #[test]
+        fn truncated_varint_headers_wait_then_fail() {
+            for prefix in 1..5 {
+                let mut decoder = FrameDecoder::new(64);
+                decoder.push(&vec![0x80; prefix]);
+                assert_eq!(decoder.next_frame(), Ok(None));
+                assert_eq!(decoder.needed_bytes(), 1);
+                // Five continuation bytes can never terminate the VarInt.
+                decoder.push(&vec![0x80; 5 - prefix]);
+                assert_eq!(decoder.next_frame(), Err(DecodeError::VarIntTooLong));
+            }
+            // A legal header that is still missing body bytes must wait.
+            let mut decoder = FrameDecoder::new(64);
+            decoder.push(&[0x02, 0x2a]);
+            assert_eq!(decoder.next_frame(), Ok(None));
+            assert_eq!(decoder.needed_bytes(), 1);
+            decoder.push(&[0x7f]);
+            assert_eq!(decoder.next_frame(), Ok(Some((0x2a, vec![0x7f]))));
+        }
+
+        #[test]
+        fn zero_and_negative_lengths_fail_immediately() {
+            for bytes in [
+                vec![0x00],
+                vec![0x00, 0x01, 0x02],
+                {
+                    let mut writer = Writer::new();
+                    writer.write_varint(-1);
+                    writer.into_inner()
+                },
+                {
+                    let mut writer = Writer::new();
+                    writer.write_varint(i32::MIN);
+                    writer.into_inner()
+                },
+            ] {
+                let mut decoder = FrameDecoder::new(1024);
+                decoder.push(&bytes);
+                assert_eq!(
+                    decoder.next_frame(),
+                    Err(DecodeError::InvalidValue("frame length"))
+                );
+            }
+        }
+
+        #[test]
+        fn oversized_lengths_fail_before_body_arrives() {
+            for length in [65i32, 1024, i32::MAX] {
+                let mut writer = Writer::new();
+                writer.write_varint(length);
+                let mut decoder = FrameDecoder::new(64);
+                decoder.push(writer.as_slice());
+                assert_eq!(
+                    decoder.next_frame(),
+                    Err(DecodeError::TooLarge { limit: 64 })
+                );
+                assert!(decoder.buffered() < 16, "oversized body must not be read");
+            }
+        }
+
+        #[test]
+        fn malformed_compression_headers_fail() {
+            // Negative uncompressed length.
+            let mut data = Writer::new();
+            data.write_varint(-1).write_bytes(&[0xff; 4]);
+            let mut decoder = FrameDecoder::new(1024);
+            decoder.set_compression_threshold(4);
+            decoder.push(&wrapped(data.as_slice()));
+            assert_eq!(
+                decoder.next_frame(),
+                Err(DecodeError::InvalidValue("uncompressed length"))
+            );
+
+            // Zero marker means "uncompressed"; the payload must be shorter than
+            // the negotiated threshold.
+            let mut data = Writer::new();
+            data.write_varint(0).write_bytes(&[0x5a; 8]);
+            let mut decoder = FrameDecoder::new(1024);
+            decoder.set_compression_threshold(4);
+            decoder.push(&wrapped(data.as_slice()));
+            assert_eq!(
+                decoder.next_frame(),
+                Err(DecodeError::InvalidValue("compression header"))
+            );
+
+            // A positive marker must agree with the threshold, even if the zlib
+            // stream itself is valid.
+            let payload = [1u8, 2, 3];
+            let deflated = compress(&payload).unwrap();
+            let mut data = Writer::new();
+            data.write_varint(payload.len() as i32)
+                .write_bytes(&deflated);
+            let mut decoder = FrameDecoder::new(1024);
+            decoder.set_compression_threshold(256);
+            decoder.push(&wrapped(data.as_slice()));
+            assert_eq!(
+                decoder.next_frame(),
+                Err(DecodeError::InvalidValue("compression header"))
+            );
+
+            // Declared size above the frame cap is rejected before zlib runs.
+            let mut data = Writer::new();
+            data.write_varint(65);
+            let mut decoder = FrameDecoder::new(64);
+            decoder.set_compression_threshold(4);
+            decoder.push(&wrapped(data.as_slice()));
+            assert_eq!(
+                decoder.next_frame(),
+                Err(DecodeError::TooLarge { limit: 64 })
+            );
+
+            // A positive marker with garbage zlib data is rejected.
+            let mut data = Writer::new();
+            data.write_varint(8).write_bytes(&[0xff; 4]);
+            let mut decoder = FrameDecoder::new(1024);
+            decoder.set_compression_threshold(4);
+            decoder.push(&wrapped(data.as_slice()));
+            assert_eq!(
+                decoder.next_frame(),
+                Err(DecodeError::InvalidValue("zlib decompression failed"))
+            );
+
+            // A truncated compression header cannot be decoded.
+            let mut decoder = FrameDecoder::new(1024);
+            decoder.set_compression_threshold(4);
+            decoder.push(&wrapped(&[0x80]));
+            assert_eq!(decoder.next_frame(), Err(DecodeError::UnexpectedEof));
+
+            // A valid zero marker with no packet id is still malformed.
+            let mut decoder = FrameDecoder::new(1024);
+            decoder.set_compression_threshold(4);
+            decoder.push(&wrapped(&[0x00]));
+            assert_eq!(decoder.next_frame(), Err(DecodeError::UnexpectedEof));
+        }
+
+        #[test]
+        fn fixed_corpus_is_safe() {
+            const CORPUS: &[&[u8]] = &[
+                &[],
+                &[0x00],
+                &[0x80],
+                &[0x80, 0x80],
+                &[0x80, 0x80, 0x80, 0x80, 0x80],
+                &[0xff, 0xff, 0xff, 0xff, 0x0f],
+                &[0x01],
+                &[0x02, 0x80],
+                &[0x03, 0x2a, 0x7f],
+                &[0x05, 0xff, 0xff, 0xff, 0xff, 0x0f],
+                &[0x7f, 0x01, 0x00, 0x80, 0xff],
+            ];
+            for (index, bytes) in CORPUS.iter().enumerate() {
+                for threshold in [None, Some(0), Some(4)] {
+                    let mut decoder = FrameDecoder::new(32);
+                    if let Some(threshold) = threshold {
+                        decoder.set_compression_threshold(threshold);
+                    }
+                    let log = feed(&mut decoder, bytes, 1 + (index % 3));
+                    assert!(log.len() <= bytes.len() + 4);
+                    assert!(decoder.buffered() <= bytes.len());
+                }
+            }
+        }
+
+        #[test]
+        fn deterministic_random_corpus_is_safe() {
+            let mut rng = Rng::new(0x5eed_1234_5678_9abc);
+            for case in 0..256usize {
+                let length = (rng.next_u64() % 96) as usize;
+                let bytes: Vec<u8> = (0..length).map(|_| rng.byte()).collect();
+                let max_frame = 16 + (case % 6) * 16;
+                let threshold = match case % 4 {
+                    0 => None,
+                    1 => Some(0),
+                    2 => Some(4),
+                    _ => Some(256),
+                };
+                let mut decoder = FrameDecoder::new(max_frame);
+                if let Some(threshold) = threshold {
+                    decoder.set_compression_threshold(threshold);
+                }
+                let mut log = feed(&mut decoder, &bytes, 1 + (case % 7));
+                log.extend(drain(&mut decoder));
+                assert!(
+                    log.len() <= bytes.len() + 4,
+                    "case {case} produced {} outcomes for {} bytes",
+                    log.len(),
+                    bytes.len()
+                );
+                assert!(decoder.buffered() <= bytes.len());
+            }
+        }
+    }
+
     #[test]
     fn offline_uuid_matches_known_vector() {
         // Notch's offline UUID is a widely used reference vector.

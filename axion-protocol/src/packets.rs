@@ -126,6 +126,368 @@ pub mod play {
     pub const PONG_IN: u32 = 0x2d;
 }
 
+/// One packet id constant paired with its name in `data/26.3/protocol.json`.
+///
+/// The [`PACKET_ID_MAPPINGS`] table is consumed by the `packet_ids` verification
+/// tool in `axion-tools`, which catches drift between this crate and the
+/// vendored protocol document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketIdMapping {
+    /// Protocol state (`handshaking`, `status`, `login`, `configuration` or `play`).
+    pub state: &'static str,
+    /// Wire direction (`toClient` or `toServer`).
+    pub direction: &'static str,
+    /// Packet name in the protocol JSON mapper.
+    pub name: &'static str,
+    /// Id implemented by this crate.
+    pub id: u32,
+    /// Source constant name, used in verification diagnostics.
+    pub constant: &'static str,
+}
+
+/// Every packet id constant declared above, with its upstream JSON name.
+///
+/// Keep this table in sync when adding or renaming a constant: the
+/// `packet_ids` tool checks each entry against the vendored protocol JSON.
+pub const PACKET_ID_MAPPINGS: &[PacketIdMapping] = &[
+    PacketIdMapping {
+        state: "status",
+        direction: "toClient",
+        name: "server_info",
+        id: status::SERVER_INFO,
+        constant: "status::SERVER_INFO",
+    },
+    PacketIdMapping {
+        state: "status",
+        direction: "toClient",
+        name: "ping",
+        id: status::PONG,
+        constant: "status::PONG",
+    },
+    PacketIdMapping {
+        state: "status",
+        direction: "toServer",
+        name: "ping_start",
+        id: status::REQUEST,
+        constant: "status::REQUEST",
+    },
+    PacketIdMapping {
+        state: "status",
+        direction: "toServer",
+        name: "ping",
+        id: status::PING,
+        constant: "status::PING",
+    },
+    PacketIdMapping {
+        state: "login",
+        direction: "toClient",
+        name: "disconnect",
+        id: login::DISCONNECT,
+        constant: "login::DISCONNECT",
+    },
+    PacketIdMapping {
+        state: "login",
+        direction: "toClient",
+        name: "encryption_begin",
+        id: login::ENCRYPTION_BEGIN,
+        constant: "login::ENCRYPTION_BEGIN",
+    },
+    PacketIdMapping {
+        state: "login",
+        direction: "toClient",
+        name: "success",
+        id: login::SUCCESS,
+        constant: "login::SUCCESS",
+    },
+    PacketIdMapping {
+        state: "login",
+        direction: "toClient",
+        name: "compress",
+        id: login::COMPRESS,
+        constant: "login::COMPRESS",
+    },
+    PacketIdMapping {
+        state: "login",
+        direction: "toServer",
+        name: "login_start",
+        id: login::START,
+        constant: "login::START",
+    },
+    PacketIdMapping {
+        state: "login",
+        direction: "toServer",
+        name: "login_acknowledged",
+        id: login::ACKNOWLEDGED,
+        constant: "login::ACKNOWLEDGED",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toClient",
+        name: "disconnect",
+        id: config::DISCONNECT,
+        constant: "config::DISCONNECT",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toClient",
+        name: "finish_configuration",
+        id: config::FINISH,
+        constant: "config::FINISH",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toClient",
+        name: "keep_alive",
+        id: config::KEEP_ALIVE,
+        constant: "config::KEEP_ALIVE",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toClient",
+        name: "ping",
+        id: config::PING,
+        constant: "config::PING",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toClient",
+        name: "registry_data",
+        id: config::REGISTRY_DATA,
+        constant: "config::REGISTRY_DATA",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toClient",
+        name: "feature_flags",
+        id: config::FEATURE_FLAGS,
+        constant: "config::FEATURE_FLAGS",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toClient",
+        name: "select_known_packs",
+        id: config::KNOWN_PACKS,
+        constant: "config::KNOWN_PACKS",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toServer",
+        name: "settings",
+        id: config::SETTINGS,
+        constant: "config::SETTINGS",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toServer",
+        name: "select_known_packs",
+        id: config::SELECT_KNOWN_PACKS,
+        constant: "config::SELECT_KNOWN_PACKS",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "spawn_entity",
+        id: play::SPAWN_ENTITY,
+        constant: "play::SPAWN_ENTITY",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "chunk_batch_finished",
+        id: play::CHUNK_BATCH_FINISHED,
+        constant: "play::CHUNK_BATCH_FINISHED",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "chunk_batch_start",
+        id: play::CHUNK_BATCH_START,
+        constant: "play::CHUNK_BATCH_START",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "kick_disconnect",
+        id: play::DISCONNECT,
+        constant: "play::DISCONNECT",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "sync_entity_position",
+        id: play::SYNC_ENTITY_POSITION,
+        constant: "play::SYNC_ENTITY_POSITION",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "game_state_change",
+        id: play::GAME_STATE_CHANGE,
+        constant: "play::GAME_STATE_CHANGE",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "keep_alive",
+        id: play::KEEP_ALIVE,
+        constant: "play::KEEP_ALIVE",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "map_chunk",
+        id: play::MAP_CHUNK,
+        constant: "play::MAP_CHUNK",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "update_light",
+        id: play::UPDATE_LIGHT,
+        constant: "play::UPDATE_LIGHT",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "login",
+        id: play::LOGIN,
+        constant: "play::LOGIN",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "player_chat",
+        id: play::PLAYER_CHAT,
+        constant: "play::PLAYER_CHAT",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "player_remove",
+        id: play::PLAYER_REMOVE,
+        constant: "play::PLAYER_REMOVE",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "player_info",
+        id: play::PLAYER_INFO,
+        constant: "play::PLAYER_INFO",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "position",
+        id: play::POSITION,
+        constant: "play::POSITION",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "update_view_position",
+        id: play::UPDATE_VIEW_POSITION,
+        constant: "play::UPDATE_VIEW_POSITION",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "spawn_position",
+        id: play::SPAWN_POSITION,
+        constant: "play::SPAWN_POSITION",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "update_health",
+        id: play::UPDATE_HEALTH,
+        constant: "play::UPDATE_HEALTH",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "update_time",
+        id: play::UPDATE_TIME,
+        constant: "play::UPDATE_TIME",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "system_chat",
+        id: play::SYSTEM_CHAT,
+        constant: "play::SYSTEM_CHAT",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "playerlist_header",
+        id: play::PLAYERLIST_HEADER,
+        constant: "play::PLAYERLIST_HEADER",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
+        name: "set_ticking_state",
+        id: play::SET_TICKING_STATE,
+        constant: "play::SET_TICKING_STATE",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "teleport_confirm",
+        id: play::TELEPORT_CONFIRM,
+        constant: "play::TELEPORT_CONFIRM",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "chat_message",
+        id: play::CHAT_MESSAGE,
+        constant: "play::CHAT_MESSAGE",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "tick_end",
+        id: play::TICK_END,
+        constant: "play::TICK_END",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "keep_alive",
+        id: play::KEEP_ALIVE_IN,
+        constant: "play::KEEP_ALIVE_IN",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "position",
+        id: play::POSITION_IN,
+        constant: "play::POSITION_IN",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "position_look",
+        id: play::POSITION_LOOK_IN,
+        constant: "play::POSITION_LOOK_IN",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "player_loaded",
+        id: play::PLAYER_LOADED,
+        constant: "play::PLAYER_LOADED",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "pong",
+        id: play::PONG_IN,
+        constant: "play::PONG_IN",
+    },
+];
+
 /// Escapes a string for embedding in the server list JSON.
 pub fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 8);
@@ -685,6 +1047,19 @@ pub fn parse_teleport_confirm(body: &[u8]) -> Option<(i32, f64, f64, f64, f32, f
 mod tests {
     use super::*;
     use crate::codec::{frame_packet, Cursor};
+
+    #[test]
+    fn packet_id_table_has_unique_entries() {
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in PACKET_ID_MAPPINGS {
+            assert!(
+                seen.insert((entry.state, entry.direction, entry.id)),
+                "duplicate packet id table entry: {:?}",
+                entry
+            );
+        }
+        assert!(!seen.is_empty());
+    }
 
     #[test]
     fn status_json_has_version() {
