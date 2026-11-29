@@ -1084,6 +1084,7 @@ mod tests {
         use crate::persistence::prepare_data_paths;
 
         let file = PathBuf::from(format!("axion-data-file-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_file(&file);
         std::fs::write(&file, b"not a directory").unwrap();
         let mut config = ServerConfig::default();
         config.data_root = file.clone();
@@ -1110,9 +1111,12 @@ mod tests {
         let holder = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
         let plugins_dir = unique_temp_path("bind-plugins");
+        let data_root = PathBuf::from(format!("axion-bind-data-{}", port));
+        let _ = std::fs::remove_dir_all(&data_root);
         let config = ServerConfig {
             bind: "127.0.0.1".parse().unwrap(),
             port,
+            data_root: data_root.clone(),
             plugins_dir: plugins_dir.clone(),
             ..ServerConfig::default()
         };
@@ -1147,6 +1151,7 @@ mod tests {
         drop(subscriptions);
         drop(holder);
         std::fs::remove_dir(&plugins_dir).unwrap();
+        std::fs::remove_dir_all(&data_root).unwrap();
     }
 
     #[test]
@@ -1310,9 +1315,12 @@ mod tests {
 
         let plugins_dir = std::env::temp_dir().join(format!("axion-audit-login-{port}"));
         std::fs::create_dir_all(&plugins_dir).unwrap();
+        let data_root = PathBuf::from(format!("axion-audit-login-data-{port}"));
+        let _ = std::fs::remove_dir_all(&data_root);
         let config = ServerConfig {
             bind: "127.0.0.1".parse().unwrap(),
             port,
+            data_root: data_root.clone(),
             plugins_dir: plugins_dir.clone(),
             encryption: true,
             compression_threshold: 256,
@@ -1393,5 +1401,6 @@ mod tests {
         shared.stop();
         handle.join().unwrap();
         std::fs::remove_dir_all(&plugins_dir).unwrap();
+        std::fs::remove_dir_all(&data_root).unwrap();
     }
 }

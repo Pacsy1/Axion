@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -110,9 +111,12 @@ fn encrypted_offline_login_reaches_play_state() {
         .as_nanos();
     let plugins = std::env::temp_dir().join(format!("axion-encrypted-login-{nonce}"));
     fs::create_dir_all(&plugins).unwrap();
+    let data_root = PathBuf::from(format!("axion-encrypted-login-data-{nonce}"));
+    let _ = fs::remove_dir_all(&data_root);
     let config = ServerConfig {
         bind: "127.0.0.1".parse().unwrap(),
         port,
+        data_root: data_root.clone(),
         plugins_dir: plugins.clone(),
         online_mode: false,
         encryption: true,
@@ -202,4 +206,5 @@ fn encrypted_offline_login_reaches_play_state() {
     shared.stop();
     handle.join().unwrap();
     fs::remove_dir_all(&plugins).unwrap();
+    fs::remove_dir_all(&data_root).unwrap();
 }
