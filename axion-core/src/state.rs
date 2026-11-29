@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axion_api::{
     EventRegistry, PluginServices, EVENT_PACKET_OUTBOUND, EVENT_SERVER_STARTED,
@@ -19,6 +19,8 @@ use axion_protocol::{
 };
 
 use crate::console::{CommandDispatcher, CommandOutcome, CommandSource};
+use crate::observability::{HealthMonitor, LogLevel, LogSink, StdoutWriter};
+use crate::security::{ConnectionLimiter, IdentityGate, LoginThrottle, ThrottleDecision};
 use crate::ServerConfig;
 
 /// Protocol state of one connection.
@@ -603,11 +605,45 @@ pub struct SharedState {
     next_id: AtomicU64,
     players: RwLock<Vec<Arc<Connection>>>,
     encryption_key: OnceLock<Result<Arc<RsaKeyPair>, String>>,
+    log_sink: Arc<LogSink>,
+    health: Arc<HealthMonitor>,
+    login_throttle: Mutex<LoginThrottle>,
+    connection_limiter: ConnectionLimiter,
+    identity_gate: IdentityGate,
 }
 
 impl SharedState {
     /// Builds a fresh shared state in [`LifecycleState::Loading`].
     pub fn new(config: ServerConfig) -> Arc<Self> {
+        let log_sink = Arc::new(
+            LogSink::builder(StdoutWriter)
+                .min_level(config.log_level)
+                .format(config.log_format)
+                .history_capacity(config.log_history)
+                .build(),
+        );
+        let health = Arc::new(HealthMonitor::new());
+        let login_throttle = Mutex::new(LoginThrottle::new(
+            Duration::from_secs(config.login_window_seconds),
+            config.login_max_attempts,
+            config.login_max_failures,
+            Duration::from_secs(config.login_backoff_seconds),
+            config.security_max_tracked_ips,
+        ));
+        let connection_limiter = ConnectionLimiter::new(config.max_connections_per_ip);
+        let mut identity_gate = IdentityGate::new();
+        for value in config.allowlist_uuids.split(',') {
+            let _ = identity_gate.allow_uuid_text(value.trim());
+        }
+        for value in config.allowlist_usernames.split(',') {
+            identity_gate.allow_username(value.trim());
+        }
+        for value in config.denylist_uuids.split(',') {
+            let _ = identity_gate.deny_uuid_text(value.trim());
+        }
+        for value in config.denylist_usernames.split(',') {
+            identity_gate.deny_username(value.trim());
+        }
         Arc::new(Self {
             config,
             events: Arc::new(EventRegistry::new()),
@@ -618,6 +654,11 @@ impl SharedState {
             next_id: AtomicU64::new(0),
             players: RwLock::new(Vec::new()),
             encryption_key: OnceLock::new(),
+            log_sink,
+            health,
+            login_throttle,
+            connection_limiter,
+            identity_gate,
         })
     }
 
@@ -636,6 +677,59 @@ impl SharedState {
     /// Runtime configuration.
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// Shared structured log sink.
+    pub fn log_sink(&self) -> &Arc<LogSink> {
+        &self.log_sink
+    }
+
+    /// Shared health monitor and metrics.
+    pub fn health(&self) -> &Arc<HealthMonitor> {
+        &self.health
+    }
+
+    /// Per-IP login throttle.
+    pub fn login_throttle(&self) -> &Mutex<LoginThrottle> {
+        &self.login_throttle
+    }
+
+    /// Simultaneous connection limiter.
+    pub fn connection_limiter(&self) -> &ConnectionLimiter {
+        &self.connection_limiter
+    }
+
+    /// Identity allowlist/denylist gate.
+    pub fn identity_gate(&self) -> &IdentityGate {
+        &self.identity_gate
+    }
+
+    /// Admits one login attempt from `ip`, returning a kick reason on rejection.
+    pub fn admit_login(&self, ip: std::net::IpAddr) -> Result<(), String> {
+        let mut throttle = self
+            .login_throttle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        throttle.admit(ip).map_err(ThrottleDecision::message)
+    }
+
+    /// Records a failed authentication from `ip`.
+    pub fn record_auth_failure(&self, ip: std::net::IpAddr) {
+        self.health.metrics().auth_failures.increment();
+        let mut throttle = self
+            .login_throttle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        throttle.record_failure(ip);
+    }
+
+    /// Clears throttling state after a successful authentication.
+    pub fn record_auth_success(&self, ip: std::net::IpAddr) {
+        let mut throttle = self
+            .login_throttle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        throttle.record_success(ip);
     }
 
     /// Shared event registry.
@@ -685,6 +779,13 @@ impl SharedState {
         if let Some(event) = event {
             self.events().emit_server(event, tick);
         }
+        match target {
+            LifecycleState::Running => self.health.begin_running(),
+            LifecycleState::Stopping | LifecycleState::Stopped => self
+                .health
+                .set_status(crate::observability::HealthStatus::Stopping),
+            LifecycleState::Loading | LifecycleState::Starting => {}
+        }
         Ok(from)
     }
 
@@ -714,7 +815,9 @@ impl SharedState {
 
     /// Advances the tick counter.
     pub fn advance_tick(&self) -> u64 {
-        self.tick.fetch_add(1, Ordering::Relaxed) + 1
+        let tick = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+        self.health.record_tick();
+        tick
     }
 
     /// Uptime in milliseconds.
@@ -734,12 +837,20 @@ impl SharedState {
         if !players.iter().any(|player| player.id == connection.id) {
             players.push(connection);
         }
+        self.health
+            .metrics()
+            .connected_players
+            .set(players.len() as i64);
     }
 
     /// Removes a player by connection id.
     pub fn remove_player(&self, id: u64) {
         let mut players = self.players.write().unwrap_or_else(|e| e.into_inner());
         players.retain(|player| player.id != id);
+        self.health
+            .metrics()
+            .connected_players
+            .set(players.len() as i64);
     }
 
     /// Snapshot of online player connections.
@@ -755,27 +866,36 @@ impl SharedState {
         self.players.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Log through the shared sink (prefixed with a wall-clock timestamp).
+    /// Log through the shared structured sink.
+    ///
+    /// Legacy levels `0/1/2/3+` map to error/warn/info/debug/trace. Plugin
+    /// callers use `3+` and are tagged as such so their lines remain attributable
+    /// without changing the frozen plugin ABI.
     pub fn log(&self, level: u32, message: &str) {
-        let label = match level {
-            0 => "ERROR",
-            1 => "WARN",
-            2 => "INFO",
-            _ => "PLUGIN",
-        };
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        println!("[{seconds}] [{label}] {message}");
+        let mapped = LogLevel::from_legacy(level);
+        if level >= 3 {
+            self.log_sink
+                .emit(mapped, "plugin", message, &[("source", "plugin")]);
+        } else {
+            self.log_sink.log(mapped, "axion", message);
+        }
     }
 
     /// Sends a packet to one connection.
     pub fn send(&self, connection: &Connection, id: u32, body: Vec<u8>) -> bool {
+        let bytes = 1 + body.len();
         match connection.send(self, id, body) {
-            Ok(()) => true,
+            Ok(()) => {
+                let metrics = self.health.metrics();
+                metrics.packets_out.increment();
+                metrics.bytes_out.add(bytes as u64);
+                true
+            }
             Err(error) => {
-                self.log(0, &format!("write to {} failed: {error}", connection.addr));
+                self.log(
+                    LogLevel::Error.as_u8() as u32,
+                    &format!("write to {} failed: {error}", connection.addr),
+                );
                 connection.close();
                 false
             }
@@ -784,8 +904,14 @@ impl SharedState {
 
     /// Sends a handshake-critical packet without plugin interception.
     pub fn send_protocol(&self, connection: &Connection, id: u32, body: Vec<u8>) -> bool {
+        let bytes = 1 + body.len();
         match connection.send_protocol(id, body) {
-            Ok(()) => true,
+            Ok(()) => {
+                let metrics = self.health.metrics();
+                metrics.packets_out.increment();
+                metrics.bytes_out.add(bytes as u64);
+                true
+            }
             Err(error) => {
                 self.log(0, &format!("write to {} failed: {error}", connection.addr));
                 connection.close();

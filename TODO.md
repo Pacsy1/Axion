@@ -115,14 +115,20 @@ Acceptance criteria for this section:
 - [x] Constant-time verify-token comparison where relevant.
 - [x] TLS/certificate verification hardening for libcurl (explicit peer/host verification).
 - [x] Security regression tests for malformed encryption responses and wrong-length RSA blocks.
-- [~] Session server timeouts and clear failure messages (retries still planned).
+- [x] Session server timeouts and bounded failure/retry messages (`session_failure_message`, `retry_after_message`; explicit size caps; TLS and redaction unchanged; transport retries remain a follow-up).
 - [x] Profile property validation (textures signature checks where applicable).
-- [ ] Per-IP login throttling and failed-auth backoff.
-- [ ] Maximum simultaneous connections per IP.
-- [ ] Optional allowlist / denylist with UUID support.
+- [x] Per-IP login throttle and failed-auth backoff, wired at Login Start with bounded kick messages and success reset (`LoginThrottle`; sliding-window expiry, fixed backoff, bounded deterministic cleanup).
+- [x] Maximum simultaneous connections per IP, enforced at accept with an RAII `ConnectionPermit` held for the client thread lifetime (`ConnectionLimiter`).
+- [x] Allowlist/denylist by UUID and username, enforced before Login Success using the verified UUID in online mode and `OfflinePlayer:<name>` in offline mode (`IdentityGate`).
 - [ ] Operator permission storage with secure file permissions.
 - [x] Disconnect reason sanitization.
 - [x] Log redaction for tokens, secrets, and auth URLs.
+
+Wiring acceptance:
+- Strict config now accepts `login-window-seconds = 60`, `login-max-attempts = 5`, `login-max-failures = 3`, `login-backoff-seconds = 30`, `security-max-tracked-ips = 4096`, `max-connections-per-ip = 8`, plus empty-by-default comma-separated `allowlist-uuids`, `allowlist-usernames`, `denylist-uuids`, `denylist-usernames`; invalid UUID and username entries are rejected at startup.
+- `security.rs` is declared from `lib.rs` and its types are re-exported at the crate root; accept, Login Start, authentication failure/success and pre-Login-Success identity checks are wired.
+- Focused tests cover window expiry and retry time, backoff and success reset, failures outside the window, idle/bounded deterministic cleanup, per-IP connection cap and permit release, deny-over-allow precedence, unknown identity with and without an allowlist, ASCII-case username matching, offline UUID checks, UUID text parsing, and bounded single-line failure/retry messages.
+- Full validation passes, including the Rust smoke test; the smoke harness now writes a relative `plugins-dir` under the temporary data root.
 
 ---
 
@@ -419,19 +425,19 @@ Owner: plugins agent
 
 Scope: this section owns the host-side dispatcher, permission model, and admin commands. Plugin-side registration is §8. No §9 item changes frozen v1 ABI structs: keep command state in Rust and expose it to C plugins through `get_api("axion.commands.v1")`. If C plugins ever need command/suggestion events, add new event ids and new `#[repr(C)]` structs (additive); only changing `AxionEventContext` or `AxionHostApiV1` would force **ABI v2**.
 
-Current state: console recognizes only `stop` and `tps`; chat is plain broadcast and serverbound chat-command packet `0x07` is ignored. There is no dispatcher, permission check, or audit path yet.
+Current state: console and chat share `CommandDispatcher` with `health`, `help`, `list`, `log`, `say`, `stop` and `tps`; chat slash-commands are routed through the same dispatcher. There is still no permission model, operator store, `/kick`, or audit path.
 
 ### MVP / P0
 
-- [ ] **P0 · Built-in command dispatcher.** Single `CommandRegistry` shared by console and players.
+- [~] **P0 · Built-in command dispatcher.** Single `CommandDispatcher` shared by console and players; trimming, leading `/`, duplicate-name rejection, stable help and mixed-source tests are implemented. Still pending: permission-filtered command visibility and plugin command registration through the §8 command API.
   - Acceptance: input is trimmed, optional leading `/` removed, and resolved against built-ins plus §8 plugin commands; unknown commands return a consistent "Unknown command" message to the sender; every execution goes through one permission check before any side effect; `CommandSource` is `Console | Player(handle)`; unit tests cover empty input, leading slash, duplicate names, and permission denial.
 - [ ] **P0 · Permission groups and inheritance.** Host-enforced node model used by every command and plugin scope check.
   - Acceptance: nodes `axion.command.<name>` and `axion.plugin.<id>.<cap>`; `permissions.json` defines `default`, `groups`, `users` with cycle detection and explicit-deny-overrides-allow; console is root by default; missing node denies; plugin handlers cannot grant nodes to themselves; test inherited allow, explicit deny, cycle rejection, and console vs player.
 - [ ] **P0 · Operator JSON storage.** `ops.json` is loaded at startup and consumed by the permission model.
   - Acceptance: versioned JSON keyed by player UUID with cached name and level→preset mapping; atomic writes, `0600` on Unix, corrupt/missing file recovers from `.bak` with a warning; file permissions/ownership requirements coordinated with §3 (security owner); `/op`/`/deop` are follow-up writers, never client-supplied identity; test offline-mode UUID derivation and rename handling.
-- [ ] **P0 · `/help`, `/stop`, `/say`, `/list`, `/kick`.** First commands that need no gameplay systems beyond current chat/connection APIs.
+- [~] **P0 · `/help`, `/stop`, `/say`, `/list`, `/kick`.** `/help`, `/stop`, `/say` and `/list` work from console and chat; `/kick` and permission filtering remain unimplemented.
   - Acceptance: `/help [command]` lists only commands visible to sender; `/stop` requires `axion.command.stop` and calls the existing graceful shutdown path; `/say` broadcasts as server via system chat and is audit logged; `/list` shows online players; `/kick <target> [reason]` uses `SharedState::disconnect_player` with sanitized reason; all five work from console and chat with permission-filtered output.
-- [ ] **P0 · Console command parity.** Console and players hit the same dispatcher.
+- [~] **P0 · Console command parity.** Console and players hit the same dispatcher and smoke tests cover the shared path. Still pending: console-only/player-only command policies.
   - Acceptance: every built-in command is callable from `CommandSource::Console`; player-only commands fail with a clear console message; console-only commands are denied from chat; output routed to console log or player system chat; smoke test executes the P0 set from both sources.
 - [ ] **P0 · Audit log for privileged actions.** Durable record of permission-relevant operations.
   - Acceptance: append-only structured entries with timestamp, source, uuid/name, command, args (secret-like args redacted), permission decision, and result; `stop`, `say`, `kick`, `ban`, `op`, and plugin command invocations are logged; failed permission attempts are logged; rotation/log destination coordinated with §10 but event schema owned here; test that redaction works and a failed write is reported.
@@ -462,24 +468,24 @@ Current state: console recognizes only `stop` and `tps`; chat is plain broadcast
 
 Owner: ops agent
 
-Baseline: `SharedState::log` in `axion-core/src/state.rs` is an unconditional `println!("[{secs}] [{label}] {msg}")` with hard-coded levels; the console thread knows only `stop`/`tps`; there is no filtering, metrics, health, rotation or crash handling. Sinks live in `axion-core` with `std` + `libc` FFI (`isatty`, `gmtime_r`) only — no logging or metrics crates.
+Baseline: the original `SharedState::log` was an unconditional `println!` with hard-coded levels and no filtering, metrics, health, rotation or crash handling. `axion-core/src/observability.rs` now supplies dependency-free `LogLevel`/`LogFormat`, text/JSON formatters, a thread-safe `LogSink` with stdout/stderr/memory writers and a bounded record ring, secret redaction, atomic metrics, and health snapshots. Sinks live in `axion-core` with `std` only — no logging or metrics crates.
 
 **MVP / P0:**
 
 - [x] **P0.0 Basic timestamped log output** (existing `SharedState::log`; evolves through P0.1–P0.3).
-- [ ] **P0.1 Log levels configurable at runtime.** Add `LogLevel` (error/warn/info/debug/trace), `log-level` (default info) and a `log <level>` console command (§1/§9); map current 0/1/2/3+ call sites to levels and tag plugin-originated lines with `plugin=<id>`; gate `format!` behind a cheap level check so disabled levels allocate nothing.
+- [~] **P0.1 Log levels configurable at runtime.** `log-level` and the `log <level>` command change the sink at runtime, and legacy levels map to error/warn/info/debug/trace. `LogSink::log_if`/`log_fields_if` avoid formatting disabled records. Still pending: converting all call sites to lazy formatting and tagging plugin lines with a real plugin id rather than `source=plugin`.
   - **AC:** debug lines are absent by default and appear after `log debug`; changes take effect without restart; no message formatting occurs when the level is disabled (counting-allocator test).
-- [ ] **P0.2 Structured JSON logging option.** `log-format = text|json`; hand-written JSON escaping (quotes, backslashes, control characters, invalid UTF-8); fields `ts` (UTC RFC 3339 via `gmtime_r`), `level`, `thread`, `msg`, `version`, optional `player`/`plugin`; apply §3 redaction to tokens, secrets and auth URLs.
+- [x] **P0.2 Structured JSON logging option.** `log-format = text|json`; hand-written JSON escaping, UTC RFC 3339 millisecond timestamps, `level`, `thread`, `target`, `msg`, `version`, structured fields and §3 redaction are implemented and unit-tested.
   - **AC:** every emitted line parses as exactly one JSON object; plugin strings containing newlines/quotes stay on one line; no known secret field ever appears; escaping unit tests pass.
 - [ ] **P0.3 Configurable log destinations and rotating logs.** Sink enum for stdout/stderr/file (`log-file`, `log-max-bytes`, `log-keep`); size-based rotation under one mutex using §5's atomic-write helper; `isatty` FFI for `color = auto|always|never`, with ANSI never written to files or redirected output.
   - **AC:** hitting the size limit produces `log.1`, `log.2`, ... capped at `log-keep`; concurrent writers lose no lines; redirected output contains no escape codes; reopen-on-reload works.
-- [ ] **P0.4 Metrics file output and core counters.** Atomically incremented counters in `SharedState` at existing instrumentation points (accept, read/write, tick, save, auth); every 100 ticks write `logs/metrics.txt` (Prometheus-style text) via §5 atomic rename: `axion_tick_time_ns{sum,count,max}`, `axion_players`, `axion_packets_in_total`, `axion_packets_out_total`, `axion_bytes_in_total`, `axion_bytes_out_total`, `axion_chunks_loaded`, `axion_saves_total`, `axion_auth_failures_total`, `axion_uptime_ms`.
+- [~] **P0.4 Metrics file output and core counters.** Shared atomic metrics now cover accept/reject, packets/bytes in/out, ticks, connected players, saves, auth and plugin failures; `logs/metrics.txt` is written atomically every 100 ticks with deterministic Prometheus text and tick-time average/max. Still pending: `axion_chunks_loaded`, scripted 10-client counter verification, and an allocation-free hot-path test.
   - **AC:** the file exists within 100 ticks of boot; counters are monotonic and match a scripted 10-client session; counting per-packet updates adds no allocations.
-- [ ] **P0.5 Health checks.** Derive status from `running`, tick age (`Instant` refreshed each tick), last successful save age, plugin failure count and listener state; write `logs/health.txt` (`ok` or `degraded: <reason>`) on the metrics cadence and expose `health` on the console.
+- [~] **P0.5 Health checks.** Lifecycle state, stalled-tick detection and a reason are tracked by `HealthMonitor`; `logs/health.txt` and the `health` command are wired on the metrics cadence. Still pending: last-successful-save age, plugin-failure and listener-state inputs, and a stalled-tick recovery test.
   - **AC:** a stalled tick marks degraded within 5 missed ticks and recovers automatically; the degraded reason is present; MVP health checks open no socket.
-- [ ] **P0.6 Startup/shutdown timing breakdown and error codes.** Time config load/validation, plugin load, registry parse, bind, first tick, player disconnect and plugin shutdown; log one INFO summary; stable `axion-server` exit codes: 0 ok, 2 config invalid, 3 bind failure, 4 fatal plugin load, 5 corrupt data, 6 smoke/gate failure.
+- [~] **P0.6 Startup/shutdown timing breakdown and error codes.** Stable exit codes and startup failure diagnostics are implemented and smoke-tested. Still pending: per-phase millisecond timing summary for config, plugins, registries, bind, first tick, disconnect and plugin shutdown.
   - **AC:** the summary lists every phase actually executed with ms values; each failure class exits with its documented code; failure-injection tests assert the codes.
-- [ ] **P0.7 Crash reports with minimal environment details.** Install `std::panic::set_hook` in `axion-server` to write `crash-<unix-ms>.txt` (0600, §5 helper) with version/protocol, OS/arch, build-time rustc version constant, tick, player count and a bounded ring buffer of the last 100 log lines; omit secrets and addresses unless `RUST_BACKTRACE` is set (release uses `panic = "abort"`, so no unwinding is assumed).
+- [~] **P0.7 Crash reports with minimal environment details.** `axion-server` installs a panic hook that writes an atomic `crash-<unix-ms>.txt` with version/protocol, OS/arch, Rust version, tick, player count, uptime and the redacted bounded log ring; addresses are stripped unless `RUST_BACKTRACE` is set and report failures are ignored. Still pending: an induced-panic test and a true build-time rustc version constant.
   - **AC:** an induced panic produces a complete report and nonzero exit; no token, secret or session URL appears; a report-write failure cannot panic recursively.
 
 **Follow-up / P1–P2:**

@@ -1,6 +1,7 @@
 //! TCP accept loop, protocol state machine, tick loop and startup diagnostics.
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener};
@@ -20,14 +21,17 @@ use axion_protocol::registries::registries;
 use axion_protocol::{offline_uuid, pseudo_uuid_v4};
 
 use crate::auth::verify_session;
+use crate::config::atomic_write;
 use crate::console::{
     force_exit_if_requested, install_signal_handlers, spawn_console, spawn_signal_watcher,
     CommandSource,
 };
+use crate::observability::HealthStatus;
 use crate::persistence::{
     prepare_data_paths as prepare_persistent_paths, record_from_connection, save_player,
 };
 use crate::plugins::PluginManager;
+use crate::security::ConnectionPermit;
 use crate::state::{
     inbound_kind, ClientState, Connection, LifecycleError, LifecycleState, ReadOutcome, SharedState,
 };
@@ -180,6 +184,9 @@ impl From<LifecycleError> for StartupError {
 pub struct Server {
     shared: Arc<SharedState>,
     plugins: PluginManager,
+    tick_time_sum_ns: u128,
+    tick_time_count: u64,
+    tick_time_max_ns: u128,
 }
 
 impl Server {
@@ -187,7 +194,13 @@ impl Server {
     pub fn new(config: ServerConfig) -> Self {
         let shared = SharedState::new(config);
         let plugins = PluginManager::new(shared.clone());
-        Self { shared, plugins }
+        Self {
+            shared,
+            plugins,
+            tick_time_sum_ns: 0,
+            tick_time_count: 0,
+            tick_time_max_ns: 0,
+        }
     }
 
     /// Shared state, useful for embedding and tests.
@@ -217,6 +230,7 @@ impl Server {
         let plugin_errors = self.plugins.load_dir(&self.shared.config().plugins_dir);
         if !plugin_errors.is_empty() {
             for error in &plugin_errors {
+                self.shared.health().metrics().plugin_failures.increment();
                 self.shared.log(0, &format!("plugin startup: {error}"));
             }
             return self.fail_startup(StartupError::plugin(&plugin_errors));
@@ -252,8 +266,18 @@ impl Server {
             while let Ok((stream, addr)) = listener.accept() {
                 let shared = self.shared.clone();
                 let id = shared.next_connection_ids().0;
+                let permit = match shared.connection_limiter().acquire(addr.ip()) {
+                    Ok(permit) => permit,
+                    Err(limit) => {
+                        shared.health().metrics().rejected_connections.increment();
+                        shared.log(1, &format!("rejected {addr}: {limit}"));
+                        drop(stream);
+                        continue;
+                    }
+                };
                 match Connection::new(stream, addr, id) {
                     Ok(connection) => {
+                        shared.health().metrics().accepted_connections.increment();
                         shared.log(2, &format!("connection from {addr} (client {id})"));
                         let connection = Arc::new(connection);
                         let name = format!("axion-client-{id}");
@@ -261,9 +285,12 @@ impl Server {
                         let client_connection = connection.clone();
                         let _ = thread::Builder::new()
                             .name(name)
-                            .spawn(move || handle_client(client_shared, client_connection));
+                            .spawn(move || handle_client(client_shared, client_connection, permit));
                     }
-                    Err(error) => shared.log(0, &format!("accept from {addr} failed: {error}")),
+                    Err(error) => {
+                        shared.health().metrics().rejected_connections.increment();
+                        shared.log(0, &format!("accept from {addr} failed: {error}"));
+                    }
                 }
             }
 
@@ -296,6 +323,19 @@ impl Server {
     /// Performs one server tick.
     fn tick(&mut self, delta_ns: u64) {
         let tick = self.shared.advance_tick();
+        self.tick_time_sum_ns += u128::from(delta_ns);
+        self.tick_time_count += 1;
+        self.tick_time_max_ns = self.tick_time_max_ns.max(u128::from(delta_ns));
+        let health = self.shared.health();
+        if delta_ns > (TICK_DURATION * 5).as_nanos() as u64 {
+            health.degrade(&format!("tick stalled {} ms", delta_ns / 1_000_000));
+        } else if health.status() == HealthStatus::Degraded
+            && health
+                .reason()
+                .is_some_and(|reason| reason.starts_with("tick stalled"))
+        {
+            health.begin_running();
+        }
         self.shared
             .events()
             .emit_tick(EVENT_TICK_START, tick, delta_ns);
@@ -336,6 +376,56 @@ impl Server {
         self.shared
             .events()
             .emit_tick(EVENT_TICK_END, tick, delta_ns);
+        if tick % 100 == 0 {
+            self.write_health_files();
+        }
+    }
+
+    /// Atomically writes `logs/health.txt` and `logs/metrics.txt`.
+    fn write_health_files(&self) {
+        let config = self.shared.config();
+        let logs = match config.resolve_data_path(std::path::Path::new("logs")) {
+            Ok(path) => path,
+            Err(error) => {
+                self.shared
+                    .log(1, &format!("health paths unavailable: {error}"));
+                return;
+            }
+        };
+        let snapshot = self.shared.health().snapshot();
+        let mut metrics = snapshot.prometheus(&config.metrics_prefix);
+        let prefix = config
+            .metrics_prefix
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == ':' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let average = if self.tick_time_count == 0 {
+            0
+        } else {
+            self.tick_time_sum_ns / u128::from(self.tick_time_count)
+        };
+        let _ = writeln!(metrics, "{prefix}_tick_time_ns_average {average}");
+        let _ = writeln!(
+            metrics,
+            "{prefix}_tick_time_ns_max {}",
+            self.tick_time_max_ns
+        );
+        if let Err(error) =
+            atomic_write(&logs.join("health.txt"), snapshot.health_line().as_bytes())
+        {
+            self.shared
+                .log(1, &format!("could not write health.txt: {error}"));
+        }
+        if let Err(error) = atomic_write(&logs.join("metrics.txt"), metrics.as_bytes()) {
+            self.shared
+                .log(1, &format!("could not write metrics.txt: {error}"));
+        }
     }
 
     /// Writes a snapshot of every connected player.
@@ -355,7 +445,10 @@ impl Server {
                 continue;
             };
             match save_player(&config.data_root, &record) {
-                Ok(()) => saved += 1,
+                Ok(()) => {
+                    saved += 1;
+                    self.shared.health().metrics().saves.increment();
+                }
                 Err(error) => {
                     failed += 1;
                     self.shared.log(
@@ -391,7 +484,7 @@ impl Server {
     }
 }
 
-fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>) {
+fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>, _permit: ConnectionPermit) {
     let mut joined = false;
     loop {
         if !shared.running() {
@@ -399,6 +492,9 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>) {
         }
         match connection.read_packet() {
             Ok(ReadOutcome::Packet(id, body)) => {
+                let metrics = shared.health().metrics();
+                metrics.packets_in.increment();
+                metrics.bytes_in.add(1 + body.len() as u64);
                 let state = connection.state();
                 let kind = inbound_kind(state, id);
                 let player = connection.player_handle();
@@ -447,11 +543,14 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>) {
             let tick = shared.tick();
             if let Some(record) = record_from_connection(&connection, tick) {
                 let root = &shared.config().data_root;
-                if let Err(error) = save_player(root, &record) {
-                    shared.log(
+                match save_player(root, &record) {
+                    Ok(()) => {
+                        shared.health().metrics().saves.increment();
+                    }
+                    Err(error) => shared.log(
                         1,
                         &format!("could not save player {}: {error}", profile.username),
-                    );
+                    ),
                 }
             }
         }
@@ -525,6 +624,7 @@ fn handle_packet(
                 {
                     return Err("invalid player name".to_owned());
                 }
+                shared.admit_login(connection.addr.ip())?;
                 let (_, entity_id) = shared.next_connection_ids();
                 let uuid = if shared.config().online_mode {
                     client_uuid
@@ -644,6 +744,18 @@ fn finish_encryption(
     connection: &Arc<Connection>,
     body: &[u8],
 ) -> Result<(), String> {
+    let result = finish_encryption_inner(shared, connection, body);
+    if result.is_err() {
+        shared.record_auth_failure(connection.addr.ip());
+    }
+    result
+}
+
+fn finish_encryption_inner(
+    shared: &SharedState,
+    connection: &Arc<Connection>,
+    body: &[u8],
+) -> Result<(), String> {
     let (encrypted_secret, encrypted_token) = packets::parse_encryption_response(body)
         .ok_or_else(|| "invalid encryption response".to_owned())?;
     let (server_id, expected_token) = connection
@@ -705,6 +817,17 @@ fn finish_login(
     let profile = connection
         .profile()
         .ok_or_else(|| "login profile missing".to_owned())?;
+    let decision = if shared.config().online_mode {
+        shared
+            .identity_gate()
+            .check(profile.uuid, &profile.username)
+    } else {
+        shared.identity_gate().check_offline(&profile.username)
+    };
+    if !decision.is_allowed() {
+        return Err(decision.to_string());
+    }
+    shared.record_auth_success(connection.addr.ip());
     let seed = u64::from_be_bytes(random_bytes::<8>());
     let session_id = pseudo_uuid_v4(seed);
     send_protocol(

@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
+use crate::observability::LogLevel;
 use crate::state::{LifecycleState, SharedState};
 
 #[cfg(unix)]
@@ -208,7 +209,7 @@ impl Default for CommandDispatcher {
 }
 
 impl CommandDispatcher {
-    /// Creates a dispatcher with `help`, `stop`, `tps`, `say` and `list`.
+    /// Creates a dispatcher with the built-in administration commands.
     pub fn new() -> Self {
         let mut dispatcher = Self {
             commands: BTreeMap::new(),
@@ -235,6 +236,37 @@ impl CommandDispatcher {
                 },
             )
             .expect("help is a built-in command");
+        dispatcher
+            .register("health", "health - report health and core metrics", |ctx| {
+                let snapshot = ctx.shared().health().snapshot();
+                ctx.reply(&format!(
+                    "health {} | tick {} | {:.1} TPS | {} players | uptime {} ms",
+                    snapshot.health_line(),
+                    snapshot.tick,
+                    snapshot.tick_rate,
+                    snapshot.connected_players,
+                    snapshot.uptime_ms
+                ));
+                CommandOutcome::handled()
+            })
+            .expect("health is a built-in command");
+        dispatcher
+            .register("log", "log [level] - show or change the log level", |ctx| {
+                let args = ctx.args();
+                if args.is_empty() {
+                    ctx.reply(&format!(
+                        "log level is {}",
+                        ctx.shared().log_sink().min_level()
+                    ));
+                } else if let Some(level) = LogLevel::parse(args) {
+                    ctx.shared().log_sink().set_min_level(level);
+                    ctx.reply(&format!("log level set to {level}"));
+                } else {
+                    ctx.reply("Usage: log <error|warn|info|debug|trace>");
+                }
+                CommandOutcome::handled()
+            })
+            .expect("log is a built-in command");
         dispatcher
             .register("list", "list - show online players", |ctx| {
                 let players = ctx.shared().players();
@@ -552,6 +584,10 @@ mod tests {
         fn broadcasts(&self) -> Vec<String> {
             self.broadcasts.lock().unwrap().clone()
         }
+
+        fn clear_replies(&self) {
+            self.replies.lock().unwrap().clear();
+        }
     }
 
     impl CommandSink for RecordingSink {
@@ -581,14 +617,14 @@ mod tests {
         let dispatcher = CommandDispatcher::new();
         assert_eq!(
             dispatcher.names(),
-            vec!["help", "list", "say", "stop", "tps"]
+            vec!["health", "help", "list", "log", "say", "stop", "tps"]
         );
         let shared = shared();
         let sink = RecordingSink::new();
         let source = CommandSource::Console;
         let outcome = dispatcher.execute_with_sink(&shared, "help", &source, &sink);
         assert_eq!(outcome, CommandOutcome::handled());
-        assert!(sink.replies()[0].contains("help, list, say, stop, tps"));
+        assert!(sink.replies()[0].contains("health, help, list, log, say, stop, tps"));
         assert!(sink.replies()[1].contains("help <command>"));
     }
 
@@ -603,6 +639,39 @@ mod tests {
             sink.replies(),
             vec!["say <message> - broadcast a message".to_owned()]
         );
+    }
+
+    #[test]
+    fn log_command_changes_the_sink_level() {
+        let dispatcher = CommandDispatcher::new();
+        let shared = shared();
+        let sink = RecordingSink::new();
+        let source = CommandSource::Console;
+        dispatcher.execute_with_sink(&shared, "log", &source, &sink);
+        assert_eq!(sink.replies(), vec!["log level is INFO".to_owned()]);
+        assert_eq!(
+            shared.log_sink().min_level(),
+            crate::observability::LogLevel::Info
+        );
+
+        sink.clear_replies();
+        dispatcher.execute_with_sink(&shared, "/log DEBUG", &source, &sink);
+        assert_eq!(sink.replies(), vec!["log level set to DEBUG".to_owned()]);
+        assert_eq!(
+            shared.log_sink().min_level(),
+            crate::observability::LogLevel::Debug
+        );
+    }
+
+    #[test]
+    fn health_command_reports_a_snapshot() {
+        let dispatcher = CommandDispatcher::new();
+        let shared = shared();
+        let sink = RecordingSink::new();
+        let source = CommandSource::Console;
+        dispatcher.execute_with_sink(&shared, "health", &source, &sink);
+        assert_eq!(sink.replies().len(), 1);
+        assert!(sink.replies()[0].starts_with("health ok | tick 0"));
     }
 
     #[test]

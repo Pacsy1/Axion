@@ -1,9 +1,13 @@
 //! Axion server binary for Minecraft Java 26.3.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use axion_core::observability::{HealthMonitor, LogSink};
 use axion_core::{atomic_write, Server, ServerConfig, StartupError, EXIT_CONFIG, EXIT_IO};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,7 +50,13 @@ fn run() -> ExitCode {
         eprintln!("warning: {warning}");
     }
 
+    let hook_config = config.clone();
     let mut server = Server::new(config);
+    install_crash_hook(
+        &hook_config,
+        server.shared().log_sink(),
+        server.shared().health(),
+    );
     match server.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -130,9 +140,90 @@ fn print_help() {
            -h, --help           Print this help\n\
            -V, --version        Print version information\n\
          \n\
-         Commands: help, stop, tps, say, list (also as chat slash-commands).\n\
+         Commands: health, help, list, log, say, stop, tps (also as chat slash-commands).\n\
           SIGINT/SIGTERM stop gracefully; a second signal forces exit."
     );
+}
+
+/// Installs a panic hook that writes a bounded, redacted crash report.
+///
+/// The sink history is already secret-redacted. Addresses are stripped unless
+/// the operator explicitly enables a backtrace, and a report-write failure is
+/// intentionally ignored so the hook can never recurse.
+fn install_crash_hook(config: &ServerConfig, sink: &Arc<LogSink>, health: &Arc<HealthMonitor>) {
+    let previous = std::panic::take_hook();
+    let sink = Arc::clone(sink);
+    let health = Arc::clone(health);
+    let root = config.data_root.clone();
+    let backtraces = std::env::var_os("RUST_BACKTRACE").is_some();
+    std::panic::set_hook(Box::new(move |info| {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let snapshot = health.snapshot();
+        let mut report = String::with_capacity(4096);
+        let _ = writeln!(
+            report,
+            "Axion {VERSION} (Minecraft Java 26.3, protocol 777) panic"
+        );
+        let _ = writeln!(
+            report,
+            "os={} arch={} rust-version={}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            env!("CARGO_PKG_RUST_VERSION")
+        );
+        let _ = writeln!(
+            report,
+            "tick={} players={} uptime-ms={} status={}",
+            snapshot.tick, snapshot.connected_players, snapshot.uptime_ms, snapshot.status
+        );
+        let _ = writeln!(report, "panic={info}");
+        let _ = writeln!(report, "--- recent log records ---");
+        for record in sink.recent() {
+            let message = if backtraces {
+                record.message
+            } else {
+                redact_addresses(&record.message)
+            };
+            let _ = writeln!(
+                report,
+                "[{}] [{}] [{}] {}",
+                record.level, record.target, record.thread, message
+            );
+        }
+        let path = root.join("logs").join(format!("crash-{millis}.txt"));
+        let _ = atomic_write(&path, report.as_bytes());
+        previous(info);
+    }));
+}
+
+fn redact_addresses(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut candidate = String::new();
+    let flush = |out: &mut String, candidate: &mut String| {
+        if candidate.contains(':') || candidate.contains('.') {
+            if candidate.len() >= 7 {
+                out.push_str("<addr>");
+            } else {
+                out.push_str(candidate);
+            }
+        } else {
+            out.push_str(candidate);
+        }
+        candidate.clear();
+    };
+    for ch in line.chars() {
+        if ch.is_ascii_alphanumeric() || ch == ':' || ch == '.' {
+            candidate.push(ch);
+        } else {
+            flush(&mut out, &mut candidate);
+            out.push(ch);
+        }
+    }
+    flush(&mut out, &mut candidate);
+    out
 }
 
 fn default_config_text() -> &'static str {
@@ -154,6 +245,20 @@ fn default_config_text() -> &'static str {
         "autosave-ticks = 6000\n",
         "save-on-stop = true\n",
         "backup-keep = 3\n",
+        "log-level = info\n",
+        "log-format = text\n",
+        "log-history = 100\n",
+        "metrics-prefix = axion\n",
+        "login-window-seconds = 60\n",
+        "login-max-attempts = 5\n",
+        "login-max-failures = 3\n",
+        "login-backoff-seconds = 30\n",
+        "security-max-tracked-ips = 4096\n",
+        "max-connections-per-ip = 8\n",
+        "allowlist-uuids = \"\"\n",
+        "allowlist-usernames = \"\"\n",
+        "denylist-uuids = \"\"\n",
+        "denylist-usernames = \"\"\n",
     )
 }
 
@@ -167,6 +272,28 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn default_config_carries_observability_keys() {
+        let text = default_config_text();
+        for key in [
+            "log-level = info",
+            "log-format = text",
+            "log-history = 100",
+            "metrics-prefix = axion",
+        ] {
+            assert!(text.contains(key), "missing `{key}`");
+        }
+    }
+
+    #[test]
+    fn crash_reports_redact_addresses_without_a_backtrace() {
+        let line = "connection from 127.0.0.1:25565 (client 7) token=abc";
+        assert_eq!(
+            redact_addresses(line),
+            "connection from <addr> (client 7) token=abc"
+        );
     }
 
     #[test]

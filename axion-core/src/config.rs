@@ -6,6 +6,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::auth::parse_player_uuid;
+use crate::observability::{LogFormat, LogLevel};
+
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -89,6 +92,34 @@ pub struct ServerConfig {
     pub save_on_stop: bool,
     /// Number of backup manifests/snapshots to retain.
     pub backup_keep: usize,
+    /// Minimum log level emitted by the shared sink.
+    pub log_level: LogLevel,
+    /// Wire format used by the shared log sink.
+    pub log_format: LogFormat,
+    /// Number of recent log records retained for crash reports.
+    pub log_history: usize,
+    /// Prefix used for Prometheus-style metric names.
+    pub metrics_prefix: String,
+    /// Sliding window for login attempts, in seconds.
+    pub login_window_seconds: u64,
+    /// Maximum login attempts per IP inside the sliding window.
+    pub login_max_attempts: usize,
+    /// Failed authentications that trigger a login backoff.
+    pub login_max_failures: usize,
+    /// Failed-login backoff, in seconds; zero disables timed blocking.
+    pub login_backoff_seconds: u64,
+    /// Maximum number of IPs retained by the login throttle.
+    pub security_max_tracked_ips: usize,
+    /// Maximum simultaneous connections from one IP.
+    pub max_connections_per_ip: usize,
+    /// Comma-separated allowed player UUIDs; empty allows every UUID.
+    pub allowlist_uuids: String,
+    /// Comma-separated allowed usernames; empty allows every name.
+    pub allowlist_usernames: String,
+    /// Comma-separated denied player UUIDs.
+    pub denylist_uuids: String,
+    /// Comma-separated denied usernames.
+    pub denylist_usernames: String,
 }
 
 impl Default for ServerConfig {
@@ -110,6 +141,20 @@ impl Default for ServerConfig {
             autosave_ticks: 6000,
             save_on_stop: true,
             backup_keep: 3,
+            log_level: LogLevel::Info,
+            log_format: LogFormat::Text,
+            log_history: 100,
+            metrics_prefix: "axion".to_owned(),
+            login_window_seconds: 60,
+            login_max_attempts: 5,
+            login_max_failures: 3,
+            login_backoff_seconds: 30,
+            security_max_tracked_ips: 4096,
+            max_connections_per_ip: 8,
+            allowlist_uuids: String::new(),
+            allowlist_usernames: String::new(),
+            denylist_uuids: String::new(),
+            denylist_usernames: String::new(),
         }
     }
 }
@@ -216,6 +261,68 @@ impl ServerConfig {
                 self.backup_keep
             ));
         }
+        if self.log_history > 10_000 {
+            errors.push(format!(
+                "log-history {} is outside 0..=10000",
+                self.log_history
+            ));
+        }
+        if self.metrics_prefix.is_empty()
+            || self.metrics_prefix.len() > 64
+            || self.metrics_prefix.chars().any(char::is_control)
+        {
+            errors.push("metrics-prefix must be 1..=64 printable characters".to_owned());
+        }
+        if !(1..=86_400).contains(&self.login_window_seconds) {
+            errors.push(format!(
+                "login-window-seconds {} is outside 1..=86400",
+                self.login_window_seconds
+            ));
+        }
+        if !(1..=1_000).contains(&self.login_max_attempts) {
+            errors.push(format!(
+                "login-max-attempts {} is outside 1..=1000",
+                self.login_max_attempts
+            ));
+        }
+        if !(1..=1_000).contains(&self.login_max_failures) {
+            errors.push(format!(
+                "login-max-failures {} is outside 1..=1000",
+                self.login_max_failures
+            ));
+        }
+        if self.login_backoff_seconds > 86_400 {
+            errors.push(format!(
+                "login-backoff-seconds {} is outside 0..=86400",
+                self.login_backoff_seconds
+            ));
+        }
+        if !(1..=1_000_000).contains(&self.security_max_tracked_ips) {
+            errors.push(format!(
+                "security-max-tracked-ips {} is outside 1..=1000000",
+                self.security_max_tracked_ips
+            ));
+        }
+        if !(1..=1_000).contains(&self.max_connections_per_ip) {
+            errors.push(format!(
+                "max-connections-per-ip {} is outside 1..=1000",
+                self.max_connections_per_ip
+            ));
+        }
+        validate_identity_list(&mut errors, "allowlist-uuids", &self.allowlist_uuids, true);
+        validate_identity_list(
+            &mut errors,
+            "allowlist-usernames",
+            &self.allowlist_usernames,
+            false,
+        );
+        validate_identity_list(&mut errors, "denylist-uuids", &self.denylist_uuids, true);
+        validate_identity_list(
+            &mut errors,
+            "denylist-usernames",
+            &self.denylist_usernames,
+            false,
+        );
         if self.data_root.is_absolute()
             || self
                 .data_root
@@ -335,6 +442,61 @@ impl ServerConfig {
                         errors.push(format!("server.toml:{line_number}: invalid backup-keep"))
                     }
                 },
+                "log-level" => match LogLevel::parse(&value) {
+                    Some(level) => config.log_level = level,
+                    None => errors.push(format!("server.toml:{line_number}: invalid log-level")),
+                },
+                "log-format" => match LogFormat::parse(&value) {
+                    Some(format) => config.log_format = format,
+                    None => errors.push(format!("server.toml:{line_number}: invalid log-format")),
+                },
+                "log-history" => match value.parse::<usize>() {
+                    Ok(history) => config.log_history = history,
+                    Err(_) => {
+                        errors.push(format!("server.toml:{line_number}: invalid log-history"))
+                    }
+                },
+                "metrics-prefix" => config.metrics_prefix = value,
+                "login-window-seconds" => match value.parse::<u64>() {
+                    Ok(seconds) => config.login_window_seconds = seconds,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid login-window-seconds"
+                    )),
+                },
+                "login-max-attempts" => match value.parse::<usize>() {
+                    Ok(attempts) => config.login_max_attempts = attempts,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid login-max-attempts"
+                    )),
+                },
+                "login-max-failures" => match value.parse::<usize>() {
+                    Ok(failures) => config.login_max_failures = failures,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid login-max-failures"
+                    )),
+                },
+                "login-backoff-seconds" => match value.parse::<u64>() {
+                    Ok(seconds) => config.login_backoff_seconds = seconds,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid login-backoff-seconds"
+                    )),
+                },
+                "security-max-tracked-ips" => match value.parse::<usize>() {
+                    Ok(limit) => config.security_max_tracked_ips = limit,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid security-max-tracked-ips"
+                    )),
+                },
+                "max-connections-per-ip" => match value.parse::<usize>() {
+                    Ok(limit) => config.max_connections_per_ip = limit,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid max-connections-per-ip"
+                    )),
+                },
+                "allowlist-uuids" => config.allowlist_uuids = value,
+                "allowlist-usernames" => config.allowlist_usernames = value,
+                "denylist-uuids" => config.denylist_uuids = value,
+                "denylist-usernames" => config.denylist_usernames = value,
                 other => warnings.push(format!("server.toml:{line_number}: unknown key `{other}`")),
             }
         }
@@ -369,6 +531,26 @@ impl ServerConfig {
     }
 }
 
+fn validate_identity_list(errors: &mut Vec<String>, key: &str, value: &str, uuids: bool) {
+    if value.len() > 4096 {
+        errors.push(format!("{key} is longer than 4096 characters"));
+        return;
+    }
+    for entry in value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        if uuids {
+            if parse_player_uuid(entry).is_none() {
+                errors.push(format!("{key} contains an invalid UUID: `{entry}`"));
+            }
+        } else if entry.chars().count() > 16 || entry.chars().any(char::is_control) {
+            errors.push(format!("{key} contains an invalid username: `{entry}`"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +575,36 @@ mod tests {
         assert_eq!(config.autosave_ticks, 1200);
         assert!(!config.save_on_stop);
         assert_eq!(config.backup_keep, 5);
+    }
+
+    #[test]
+    fn parses_observability_options() {
+        let (config, warnings) = ServerConfig::parse(
+            "log-level = debug\nlog-format = json\nlog-history = 25\nmetrics-prefix = axion_test\n",
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(config.log_level, LogLevel::Debug);
+        assert_eq!(config.log_format, LogFormat::Json);
+        assert_eq!(config.log_history, 25);
+        assert_eq!(config.metrics_prefix, "axion_test");
+    }
+
+    #[test]
+    fn parses_login_security_options() {
+        let (config, warnings) = ServerConfig::parse(
+            "login-window-seconds = 30\nlogin-max-attempts = 4\nlogin-max-failures = 2\n\
+             login-backoff-seconds = 15\nsecurity-max-tracked-ips = 128\nmax-connections-per-ip = 3\n\
+             allowlist-uuids = f84c6a7957954618b8a5c6f838b1f0d8\nallowlist-usernames = Notch\n",
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(config.login_window_seconds, 30);
+        assert_eq!(config.login_max_attempts, 4);
+        assert_eq!(config.login_max_failures, 2);
+        assert_eq!(config.login_backoff_seconds, 15);
+        assert_eq!(config.security_max_tracked_ips, 128);
+        assert_eq!(config.max_connections_per_ip, 3);
+        assert_eq!(config.allowlist_uuids, "f84c6a7957954618b8a5c6f838b1f0d8");
+        assert_eq!(config.allowlist_usernames, "Notch");
     }
 
     #[test]
@@ -423,7 +635,10 @@ mod tests {
         let errors = ServerConfig::parse_strict(
             "config-version = 2\nport = 0\nview-distance = 33\nmax-players = 0\n\
              compression-threshold = -2\nspawn-chunk-radius = 9\nplugins-dir = ../escape\n\
-             autosave-ticks = 19\nbackup-keep = 101\n",
+             autosave-ticks = 19\nbackup-keep = 101\nlog-history = 10001\nmetrics-prefix = \"\"\n\
+             login-window-seconds = 0\nlogin-max-attempts = 0\nlogin-max-failures = 0\n\
+             login-backoff-seconds = 90000\nsecurity-max-tracked-ips = 0\nmax-connections-per-ip = 0\n\
+             allowlist-uuids = nonsense\n",
         )
         .expect_err("invalid values must fail strict parsing");
         assert!(errors.iter().any(|e| e.contains("config-version")));
@@ -435,6 +650,17 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("plugins-dir")));
         assert!(errors.iter().any(|e| e.contains("autosave-ticks")));
         assert!(errors.iter().any(|e| e.contains("backup-keep")));
+        assert!(errors.iter().any(|e| e.contains("log-history")));
+        assert!(errors.iter().any(|e| e.contains("metrics-prefix")));
+        assert!(errors.iter().any(|e| e.contains("login-window-seconds")));
+        assert!(errors.iter().any(|e| e.contains("login-max-attempts")));
+        assert!(errors.iter().any(|e| e.contains("login-max-failures")));
+        assert!(errors.iter().any(|e| e.contains("login-backoff-seconds")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("security-max-tracked-ips")));
+        assert!(errors.iter().any(|e| e.contains("max-connections-per-ip")));
+        assert!(errors.iter().any(|e| e.contains("allowlist-uuids")));
     }
 
     #[test]

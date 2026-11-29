@@ -7,9 +7,11 @@
 pub mod auth;
 pub mod config;
 pub mod console;
+pub mod observability;
 pub mod persistence;
 pub mod player;
 pub mod plugins;
+pub mod security;
 pub mod server;
 pub mod state;
 pub mod world;
@@ -19,8 +21,15 @@ pub use console::{
     install_signal_handlers, CommandContext, CommandDispatcher, CommandOutcome, CommandSink,
     CommandSource,
 };
+pub use observability::{
+    HealthMonitor, HealthSnapshot, HealthStatus, LogFormat, LogLevel, LogSink, Metrics,
+};
 pub use persistence::{PlayerRecord, PlayerStore};
 pub use plugins::{LoadedPlugin, PluginManager};
+pub use security::{
+    ConnectionLimit, ConnectionLimiter, ConnectionPermit, IdentityDecision, IdentityDenial,
+    IdentityGate, LoginThrottle, ThrottleDecision,
+};
 pub use server::{
     Server, StartupError, StartupFailure, EXIT_BIND, EXIT_CONFIG, EXIT_DATA, EXIT_IO, EXIT_OK,
     EXIT_PLUGIN, EXIT_SMOKE,

@@ -6,6 +6,7 @@
 
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use axion_protocol::crypto::sha1;
 
@@ -24,6 +25,13 @@ const CURLINFO_RESPONSE_CODE: c_int = 0x200_002;
 const CURL_GLOBAL_DEFAULT: c_long = 3;
 /// Session responses are a few kilobytes at most; cap allocations from the peer.
 const MAX_RESPONSE_BODY: usize = 1024 * 1024;
+/// Maximum number of characters kept in a disconnect reason or kick message.
+pub const MAX_DISCONNECT_REASON_CHARS: usize = 256;
+/// Maximum number of upstream detail characters kept in a session error.
+pub const MAX_SESSION_DETAIL_CHARS: usize = 120;
+/// Maximum Minecraft username length in characters.
+pub const MAX_USERNAME_LEN: usize = 16;
+const FALLBACK_DISCONNECT_REASON: &str = "disconnected";
 
 #[link(name = "curl")]
 extern "C" {
@@ -54,12 +62,14 @@ pub struct MojangProfile {
 
 /// Removes control characters and caps a disconnect reason for the wire.
 ///
-/// The result is single-line, NUL-free, and at most 256 characters so a
-/// malformed upstream error cannot inject newlines into logs or kick messages.
+/// The result is single-line, NUL-free, and at most
+/// [`MAX_DISCONNECT_REASON_CHARS`] characters so a malformed upstream error
+/// cannot inject newlines into logs or kick messages.
 pub fn sanitize_disconnect_reason(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(256));
+    let mut out = String::with_capacity(input.len().min(MAX_DISCONNECT_REASON_CHARS));
+    let mut count = 0usize;
     for ch in input.chars() {
-        if out.chars().count() >= 256 {
+        if count >= MAX_DISCONNECT_REASON_CHARS {
             break;
         }
         if ch.is_control() {
@@ -67,12 +77,80 @@ pub fn sanitize_disconnect_reason(input: &str) -> String {
         } else {
             out.push(ch);
         }
+        count += 1;
     }
     let trimmed = out.trim();
     if trimmed.is_empty() {
-        "disconnected".to_owned()
+        FALLBACK_DISCONNECT_REASON.to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+/// Formats a bounded, single-line error for a failed Mojang session request.
+///
+/// Upstream detail is sanitized and clipped to [`MAX_SESSION_DETAIL_CHARS`]
+/// (and to the remaining room in a [`MAX_DISCONNECT_REASON_CHARS`] message), so
+/// this is safe to use directly as a kick reason or a log line.
+pub fn session_failure_message(status: i64, detail: &str) -> String {
+    let base = format!("session server returned HTTP {status}");
+    let detail = sanitize_disconnect_reason(&redact_secrets(detail));
+    if detail == FALLBACK_DISCONNECT_REASON {
+        return base;
+    }
+    let room = MAX_DISCONNECT_REASON_CHARS
+        .saturating_sub(base.chars().count() + 2)
+        .min(MAX_SESSION_DETAIL_CHARS);
+    if room == 0 {
+        return sanitize_disconnect_reason(&base);
+    }
+    let clipped: String = detail.chars().take(room).collect();
+    format!("{base}: {clipped}")
+}
+
+/// Formats a bounded "try again later" message for throttles and backoff.
+///
+/// The wait is rounded up to whole seconds and capped at one day. `action` is
+/// sanitized, so peer-controlled text cannot inject newlines or grow the kick.
+pub fn retry_after_message(action: &str, retry_after: Duration) -> String {
+    let seconds = retry_after.as_secs().clamp(1, 24 * 60 * 60);
+    let action = sanitize_disconnect_reason(&redact_secrets(action));
+    let action = if action == FALLBACK_DISCONNECT_REASON {
+        "try again".to_owned()
+    } else {
+        action
+    };
+    sanitize_disconnect_reason(&format!("{action}; retry in {seconds}s"))
+}
+
+/// Derives the offline-mode UUID for a username from `OfflinePlayer:<name>`.
+///
+/// This is the same digest used by the protocol and is provided here so gates
+/// and login code can obtain a player's identity without trusting a UUID sent
+/// by the client.
+pub fn offline_uuid(username: &str) -> [u8; 16] {
+    axion_protocol::offline_uuid(username)
+}
+
+/// Parses a canonical dashed or compact hex player UUID.
+///
+/// Returns `None` for any other length, misplaced dash, or non-hex character.
+/// Mojang's session responses use the canonical dashed form.
+pub fn parse_player_uuid(text: &str) -> Option<[u8; 16]> {
+    let bytes = text.as_bytes();
+    let dashes = [8usize, 13, 18, 23];
+    let valid = match bytes.len() {
+        32 => bytes.iter().all(u8::is_ascii_hexdigit),
+        36 => bytes.iter().enumerate().all(|(index, byte)| {
+            dashes.contains(&index) == (*byte == b'-')
+                && (dashes.contains(&index) || byte.is_ascii_hexdigit())
+        }),
+        _ => false,
+    };
+    if valid {
+        hex_uuid(text)
+    } else {
+        None
     }
 }
 
@@ -274,13 +352,10 @@ pub fn verify_session(
     let status = handle.response_code()?;
 
     if status != 200 {
+        // The helper redacts before bounding: a secret must never survive into
+        // a kick or log line.
         let detail = String::from_utf8_lossy(&body);
-        let detail = sanitize_disconnect_reason(&redact_secrets(&detail));
-        return Err(if detail == "disconnected" {
-            format!("session server returned HTTP {status}")
-        } else {
-            format!("session server returned HTTP {status}: {detail}")
-        });
+        return Err(session_failure_message(status as i64, &detail));
     }
     let text = String::from_utf8(body).map_err(|_| "session response is not UTF-8".to_owned())?;
     parse_profile(&text)
@@ -673,5 +748,74 @@ mod tests {
         assert!(validate_properties(&profile).is_ok());
         profile.properties[0].signature = None;
         assert!(validate_properties(&profile).is_err());
+    }
+
+    #[test]
+    fn offline_uuid_matches_known_vector() {
+        let uuid = offline_uuid("Notch");
+        let hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, "b50ad385829d3141a2167e7d7539ba7f");
+        assert_eq!(hex_uuid("b50ad385-829d-3141-a216-7e7d7539ba7f"), Some(uuid));
+    }
+
+    #[test]
+    fn player_uuid_text_is_validated() {
+        assert_eq!(
+            parse_player_uuid("f84c6a79-5795-4618-b8a5-c6f838b1f0d8"),
+            hex_uuid("f84c6a7957954618b8a5c6f838b1f0d8")
+        );
+        assert!(parse_player_uuid("f84c6a7957954618b8a5c6f838b1f0d8").is_some());
+        assert!(parse_player_uuid("f84c6a79-57954618-b8a5-c6f8-38b1f0d8").is_none());
+        assert!(parse_player_uuid("f84c6a79-5795-4618-b8a5-c6f838b1f0d").is_none());
+        assert!(parse_player_uuid("not-a-uuid").is_none());
+    }
+
+    #[test]
+    fn session_failure_messages_are_bounded_and_single_line() {
+        let detail = format!("bad\n{}", "x".repeat(1_000));
+        let message = session_failure_message(429, &detail);
+        assert!(message.starts_with("session server returned HTTP 429: "));
+        assert!(message.chars().count() <= MAX_DISCONNECT_REASON_CHARS);
+        assert!(!message.contains('\n'));
+        assert_eq!(
+            session_failure_message(500, ""),
+            "session server returned HTTP 500"
+        );
+        assert_eq!(
+            session_failure_message(500, "token=0123456789abcdef0123456789abcdef"),
+            "session server returned HTTP 500: token=<redacted>"
+        );
+    }
+
+    #[test]
+    fn retry_after_messages_are_bounded() {
+        let message = retry_after_message("too many login attempts", Duration::from_secs(90));
+        assert_eq!(message, "too many login attempts; retry in 90s");
+        assert_eq!(
+            retry_after_message("", Duration::ZERO),
+            "try again; retry in 1s"
+        );
+        assert_eq!(
+            retry_after_message("blocked", Duration::from_secs(u64::MAX)),
+            "blocked; retry in 86400s"
+        );
+        let hostile = format!("x\n{}", "y".repeat(1_000));
+        let bounded = retry_after_message(&hostile, Duration::from_secs(2));
+        assert!(bounded.chars().count() <= MAX_DISCONNECT_REASON_CHARS);
+        assert!(!bounded.contains('\n'));
+    }
+
+    #[test]
+    fn sanitize_constants_match_behavior() {
+        assert_eq!(MAX_DISCONNECT_REASON_CHARS, 256);
+        let long = "z".repeat(MAX_DISCONNECT_REASON_CHARS + 1);
+        assert_eq!(
+            sanitize_disconnect_reason(&long).len(),
+            MAX_DISCONNECT_REASON_CHARS
+        );
+        assert_eq!(
+            sanitize_disconnect_reason("\u{0000}"),
+            FALLBACK_DISCONNECT_REASON
+        );
     }
 }
