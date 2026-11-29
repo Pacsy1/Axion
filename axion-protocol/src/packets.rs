@@ -1,0 +1,573 @@
+//! Builders for the 26.3 packets Axion currently sends and parses.
+//!
+//! Each builder writes the *packet body* only; `crate::frame_packet` adds the length and
+//! packet id. Keeping builders as plain functions makes the codec easy to unit-test and
+//! lets the server reuse them for broadcasts without allocating intermediate structs.
+
+use crate::codec::{Writer, packed_position_xzy};
+use crate::nbt::Nbt;
+use crate::registries::Registry;
+
+/// Minecraft Java 26.3 protocol number.
+pub const PROTOCOL_VERSION: i32 = 777;
+/// Human-readable version advertised in the server list.
+pub const VERSION_NAME: &str = "26.3";
+
+/// Status-state packet ids.
+pub mod status {
+    /// Clientbound server info response.
+    pub const SERVER_INFO: u32 = 0x00;
+    /// Clientbound pong.
+    pub const PONG: u32 = 0x01;
+    /// Serverbound status request.
+    pub const REQUEST: u32 = 0x00;
+    /// Serverbound ping.
+    pub const PING: u32 = 0x01;
+}
+
+/// Login-state packet ids.
+pub mod login {
+    /// Clientbound login disconnect.
+    pub const DISCONNECT: u32 = 0x00;
+    /// Clientbound login success.
+    pub const SUCCESS: u32 = 0x02;
+    /// Serverbound login start.
+    pub const START: u32 = 0x00;
+    /// Serverbound login acknowledged.
+    pub const ACKNOWLEDGED: u32 = 0x03;
+}
+
+/// Configuration-state packet ids.
+pub mod config {
+    /// Clientbound disconnect.
+    pub const DISCONNECT: u32 = 0x02;
+    /// Clientbound and serverbound finish configuration.
+    pub const FINISH: u32 = 0x03;
+    /// Clientbound and serverbound keep alive.
+    pub const KEEP_ALIVE: u32 = 0x04;
+    /// Clientbound ping / serverbound pong.
+    pub const PING: u32 = 0x05;
+    /// Clientbound registry data.
+    pub const REGISTRY_DATA: u32 = 0x07;
+    /// Clientbound feature flags.
+    pub const FEATURE_FLAGS: u32 = 0x0d;
+    /// Clientbound known packs.
+    pub const KNOWN_PACKS: u32 = 0x0f;
+    /// Serverbound client settings.
+    pub const SETTINGS: u32 = 0x00;
+    /// Serverbound select known packs.
+    pub const SELECT_KNOWN_PACKS: u32 = 0x07;
+}
+
+/// Play-state packet ids.
+pub mod play {
+    /// Spawn entity (players use `player_info` for their profile).
+    pub const SPAWN_ENTITY: u32 = 0x01;
+    /// Chunk batch finished.
+    pub const CHUNK_BATCH_FINISHED: u32 = 0x0b;
+    /// Chunk batch start.
+    pub const CHUNK_BATCH_START: u32 = 0x0c;
+    /// Clientbound disconnect.
+    pub const DISCONNECT: u32 = 0x20;
+    /// Sync entity position.
+    pub const SYNC_ENTITY_POSITION: u32 = 0x23;
+    /// Game state change.
+    pub const GAME_STATE_CHANGE: u32 = 0x27;
+    /// Clientbound keep alive.
+    pub const KEEP_ALIVE: u32 = 0x2d;
+    /// Chunk data and update light.
+    pub const MAP_CHUNK: u32 = 0x2e;
+    /// Join game.
+    pub const LOGIN: u32 = 0x32;
+    /// Player chat (not used by Axion's simple broadcast).
+    pub const PLAYER_CHAT: u32 = 0x42;
+    /// Player remove.
+    pub const PLAYER_REMOVE: u32 = 0x46;
+    /// Player info update.
+    pub const PLAYER_INFO: u32 = 0x47;
+    /// Player position.
+    pub const POSITION: u32 = 0x49;
+    /// Update view position.
+    pub const UPDATE_VIEW_POSITION: u32 = 0x60;
+    /// Spawn position.
+    pub const SPAWN_POSITION: u32 = 0x63;
+    /// Update health.
+    pub const UPDATE_HEALTH: u32 = 0x6a;
+    /// Update time.
+    pub const UPDATE_TIME: u32 = 0x73;
+    /// System chat.
+    pub const SYSTEM_CHAT: u32 = 0x7c;
+    /// Player list header and footer.
+    pub const PLAYERLIST_HEADER: u32 = 0x7d;
+    /// Set ticking state.
+    pub const SET_TICKING_STATE: u32 = 0x82;
+
+    /// Serverbound accept teleportation.
+    pub const TELEPORT_CONFIRM: u32 = 0x00;
+    /// Serverbound chat message.
+    pub const CHAT_MESSAGE: u32 = 0x09;
+    /// Serverbound client tick end.
+    pub const TICK_END: u32 = 0x0d;
+    /// Serverbound keep alive.
+    pub const KEEP_ALIVE_IN: u32 = 0x1c;
+    /// Serverbound position.
+    pub const POSITION_IN: u32 = 0x1e;
+    /// Serverbound position and look.
+    pub const POSITION_LOOK_IN: u32 = 0x1f;
+    /// Serverbound player loaded.
+    pub const PLAYER_LOADED: u32 = 0x2c;
+    /// Serverbound pong.
+    pub const PONG_IN: u32 = 0x2d;
+}
+
+/// Escapes a string for embedding in the server list JSON.
+pub fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Builds the server list JSON response.
+pub fn status_json(motd: &str, max_players: usize, online: usize) -> String {
+    format!(
+        concat!(
+            "{{\"version\":{{\"name\":\"26.3\",\"protocol\":777}},",
+            "\"players\":{{\"max\":{},\"online\":{},\"sample\":[]}},",
+            "\"description\":{{\"text\":\"{}\"}}}}"
+        ),
+        max_players,
+        online,
+        json_escape(motd)
+    )
+}
+
+/// Status response body.
+pub fn status_server_info(motd: &str, max_players: usize, online: usize) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.write_string(&status_json(motd, max_players, online));
+    out.into_inner()
+}
+
+/// Status pong body.
+pub fn status_pong(time: i64) -> Vec<u8> {
+    let mut out = Writer::with_capacity(8);
+    out.write_i64(time);
+    out.into_inner()
+}
+
+/// Login disconnect body (a JSON text component in 26.3).
+pub fn login_disconnect(reason: &str) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.write_string(&format!("{{\"text\":\"{}\"}}", json_escape(reason)));
+    out.into_inner()
+}
+
+/// Login success body. `session_id` is the new 26.2+ field.
+pub fn login_success(uuid: &[u8; 16], username: &str, session_id: &[u8; 16]) -> Vec<u8> {
+    let mut out = Writer::with_capacity(64);
+    out.write_uuid(uuid).write_string(username).write_varint(0).write_uuid(session_id);
+    out.into_inner()
+}
+
+/// Configuration registry data body. The NBT bytes are already complete unnamed roots.
+pub fn config_registry_data(registry: &Registry) -> Vec<u8> {
+    let mut out = Writer::with_capacity(256);
+    out.write_string(&registry.id).write_varint(registry.entries.len() as i32);
+    for entry in &registry.entries {
+        out.write_string(entry.key);
+        if entry.nbt.is_empty() {
+            out.write_bool(false);
+        } else {
+            out.write_bool(true).write_bytes(entry.nbt);
+        }
+    }
+    out.into_inner()
+}
+
+/// Configuration known-packs body (empty list).
+pub fn config_known_packs() -> Vec<u8> {
+    let mut out = Writer::with_capacity(1);
+    out.write_varint(0);
+    out.into_inner()
+}
+
+/// Configuration keep-alive body.
+pub fn keep_alive(id: i64) -> Vec<u8> {
+    let mut out = Writer::with_capacity(8);
+    out.write_i64(id);
+    out.into_inner()
+}
+
+/// Configuration ping body.
+pub fn config_ping(id: i32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(4);
+    out.write_i32(id);
+    out.into_inner()
+}
+
+/// Join-game body.
+#[allow(clippy::too_many_arguments)]
+pub fn play_login(
+    entity_id: i32,
+    hardcore: bool,
+    max_players: i32,
+    view_distance: i32,
+    simulation_distance: i32,
+    dimension: i32,
+    dimension_name: &str,
+    hashed_seed: i64,
+    gamemode: i8,
+    is_flat: bool,
+    sea_level: i32,
+    online_mode: bool,
+) -> Vec<u8> {
+    let mut out = Writer::with_capacity(128);
+    out.write_i32(entity_id).write_bool(hardcore);
+    out.write_varint(3);
+    for name in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+        out.write_string(name);
+    }
+    out.write_varint(max_players)
+        .write_varint(view_distance)
+        .write_varint(simulation_distance)
+        .write_bool(false)
+        .write_bool(true)
+        .write_bool(false);
+    // SpawnInfo
+    out.write_varint(dimension)
+        .write_string(dimension_name)
+        .write_i64(hashed_seed)
+        .write_u8(gamemode as u8)
+        .write_u8(255)
+        .write_bool(false)
+        .write_bool(is_flat)
+        .write_bool(false) // death location: absent
+        .write_varint(0)
+        .write_varint(sea_level);
+    out.write_bool(online_mode).write_bool(false);
+    out.into_inner()
+}
+
+/// Spawn position body using the packed X/Z/Y `GlobalPos` layout.
+pub fn play_spawn_position(dimension: &str, x: i32, y: i32, z: i32, yaw: f32, pitch: f32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(32);
+    out.write_string(dimension)
+        .write_u64(packed_position_xzy(x, y, z))
+        .write_f32(yaw)
+        .write_f32(pitch);
+    out.into_inner()
+}
+
+/// Information about one tab-list entry.
+#[derive(Debug, Clone)]
+pub struct TabEntry<'a> {
+    /// Player UUID (16 raw bytes).
+    pub uuid: &'a [u8; 16],
+    /// User name.
+    pub name: &'a str,
+    /// Survival=0, creative=1, etc.
+    pub gamemode: i32,
+    /// Ping in milliseconds.
+    pub latency: i32,
+}
+
+/// Player info body with the `add_player`, gamemode, listed and latency actions.
+pub fn play_player_info_add(entries: &[TabEntry<'_>]) -> Vec<u8> {
+    const ADD_PLAYER: u8 = 1 << 0;
+    const UPDATE_GAME_MODE: u8 = 1 << 2;
+    const UPDATE_LISTED: u8 = 1 << 3;
+    const UPDATE_LATENCY: u8 = 1 << 4;
+    let mut out = Writer::with_capacity(64);
+    out.write_u8(ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED | UPDATE_LATENCY);
+    out.write_varint(entries.len() as i32);
+    for entry in entries {
+        out.write_uuid(entry.uuid);
+        out.write_string(entry.name).write_varint(0); // profile properties
+        out.write_varint(entry.gamemode);
+        out.write_bool(true); // listed
+        out.write_varint(entry.latency);
+    }
+    out.into_inner()
+}
+
+/// Player info body with only the remove action.
+pub fn play_player_remove(uuids: &[&[u8; 16]]) -> Vec<u8> {
+    let mut out = Writer::with_capacity(32);
+    out.write_varint(uuids.len() as i32);
+    for uuid in uuids {
+        out.write_uuid(uuid);
+    }
+    out.into_inner()
+}
+
+/// Spawn entity body. A zero velocity is encoded as one byte.
+#[allow(clippy::too_many_arguments)]
+pub fn play_spawn_entity(
+    entity_id: i32,
+    uuid: &[u8; 16],
+    entity_type: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: i8,
+    pitch: i8,
+    head_pitch: i8,
+    object_data: i32,
+) -> Vec<u8> {
+    let mut out = Writer::with_capacity(64);
+    out.write_varint(entity_id)
+        .write_uuid(uuid)
+        .write_varint(entity_type)
+        .write_f64(x)
+        .write_f64(y)
+        .write_f64(z)
+        .write_u8(0) // zero velocity
+        .write_u8(yaw as u8)
+        .write_u8(pitch as u8)
+        .write_u8(head_pitch as u8)
+        .write_varint(object_data);
+    out.into_inner()
+}
+
+/// Player position/teleport body. Flags is the `PositionUpdateRelatives` bitmask.
+#[allow(clippy::too_many_arguments)]
+pub fn play_position(
+    teleport_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    flags: u32,
+) -> Vec<u8> {
+    let mut out = Writer::with_capacity(64);
+    out.write_varint(teleport_id)
+        .write_f64(x)
+        .write_f64(y)
+        .write_f64(z)
+        .write_f64(0.0)
+        .write_f64(0.0)
+        .write_f64(0.0)
+        .write_f32(yaw)
+        .write_f32(pitch)
+        .write_varuint(flags);
+    out.into_inner()
+}
+
+/// Sync entity position body (linear variant).
+pub fn play_sync_entity_position(entity_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, on_ground: bool) -> Vec<u8> {
+    let mut out = Writer::with_capacity(48);
+    out.write_varint(entity_id)
+        .write_varint(0)
+        .write_f64(x)
+        .write_f64(y)
+        .write_f64(z)
+        .write_f32(yaw)
+        .write_f32(pitch)
+        .write_bool(on_ground);
+    out.into_inner()
+}
+
+/// Sets the client tick rate. 20 TPS, not frozen.
+pub fn play_set_ticking_state(tps: f32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(5);
+    out.write_f32(tps).write_bool(false);
+    out.into_inner()
+}
+
+/// Game state change body.
+pub fn play_game_state_change(reason: u8, value: f32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(5);
+    out.write_u8(reason).write_f32(value);
+    out.into_inner()
+}
+
+/// Update time body with no custom clocks.
+pub fn play_update_time(age: i64) -> Vec<u8> {
+    let mut out = Writer::with_capacity(5);
+    out.write_i64(age).write_varint(0);
+    out.into_inner()
+}
+
+/// Update view position body.
+pub fn play_update_view_position(cx: i32, cz: i32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(4);
+    out.write_varint(cx).write_varint(cz);
+    out.into_inner()
+}
+
+/// System chat body. A bare NBT string is a valid text component.
+pub fn play_system_chat(message: &str, action_bar: bool) -> Vec<u8> {
+    let mut out = Writer::with_capacity(message.len() + 8);
+    Nbt::String(message.to_owned()).encode(&mut out);
+    out.write_bool(action_bar);
+    out.into_inner()
+}
+
+/// Kick/disconnect body (unnamed NBT text component).
+pub fn play_disconnect(message: &str) -> Vec<u8> {
+    Nbt::String(message.to_owned()).to_bytes()
+}
+
+/// Player list header/footer body.
+pub fn play_playerlist_header(header: &str, footer: &str) -> Vec<u8> {
+    let mut out = Writer::with_capacity(header.len() + footer.len() + 8);
+    Nbt::String(header.to_owned()).encode(&mut out);
+    Nbt::String(footer.to_owned()).encode(&mut out);
+    out.into_inner()
+}
+
+/// Update health body.
+pub fn play_update_health(health: f32, food: i32, saturation: f32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(12);
+    out.write_f32(health).write_varint(food).write_f32(saturation);
+    out.into_inner()
+}
+
+/// Empty chunk batch start body.
+pub fn play_chunk_batch_start() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Chunk batch finished body.
+pub fn play_chunk_batch_finished(size: i32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(2);
+    out.write_varint(size);
+    out.into_inner()
+}
+
+/// Serialises one empty (all-air) chunk section: non-empty count, fluid count, block
+/// container (single air), biome container (single biome id 0).
+fn empty_section(biome: i32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(8);
+    out.write_u16(0) // non-air block count
+        .write_u16(0) // fluid count
+        .write_u8(0) // single-value block container
+        .write_varint(0) // air
+        .write_u8(0) // single-value biome container
+        .write_varint(biome);
+    out.into_inner()
+}
+
+/// Builds the inner `chunkData` byte array for a flat all-air chunk.
+pub fn empty_chunk_data(sections: usize, biome: i32) -> Vec<u8> {
+    let mut section_data = Writer::with_capacity(sections * 8);
+    for _ in 0..sections {
+        section_data.write_bytes(&empty_section(biome));
+    }
+    section_data.into_inner()
+}
+
+/// Builds a `map_chunk` body with no block entities and no light data.
+pub fn play_map_chunk(cx: i32, cz: i32, chunk_data: &[u8]) -> Vec<u8> {
+    let mut out = Writer::with_capacity(chunk_data.len() + 32);
+    out.write_i32(cx).write_i32(cz);
+    out.write_varint(0); // heightmaps: none (vanilla client accepts this)
+    out.write_byte_array(chunk_data);
+    out.write_varint(0); // block entities
+    out.write_byte_array(&[]); // sky light mask
+    out.write_byte_array(&[]); // block light mask
+    out.write_byte_array(&[]); // empty sky light mask
+    out.write_byte_array(&[]); // empty block light mask
+    out.write_varint(0); // sky light arrays
+    out.write_varint(0); // block light arrays
+    out.into_inner()
+}
+
+/// Parses a serverbound chat message body and returns the message text.
+pub fn parse_chat_message(body: &[u8]) -> Option<String> {
+    crate::codec::Cursor::new(body).read_string().ok()
+}
+
+/// Parses a serverbound keep-alive body.
+pub fn parse_keep_alive(body: &[u8]) -> Option<i64> {
+    crate::codec::Cursor::new(body).read_i64().ok()
+}
+
+/// Parses a handshake body.
+pub fn parse_handshake(body: &[u8]) -> Option<(i32, String, u16, i32)> {
+    let mut cursor = crate::codec::Cursor::new(body);
+    let version = cursor.read_varint().ok()?;
+    let host = cursor.read_string().ok()?;
+    let port = cursor.read_u16().ok()?;
+    let next_state = cursor.read_varint().ok()?;
+    Some((version, host, port, next_state))
+}
+
+/// Parses a login start body into username and UUID.
+pub fn parse_login_start(body: &[u8]) -> Option<(String, [u8; 16])> {
+    let mut cursor = crate::codec::Cursor::new(body);
+    let username = cursor.read_string().ok()?;
+    let uuid = cursor.read_uuid().ok()?;
+    Some((username, uuid))
+}
+
+/// Parses a position or position-and-look body.
+pub fn parse_position(body: &[u8], look: bool) -> Option<(f64, f64, f64, f32, f32)> {
+    let mut cursor = crate::codec::Cursor::new(body);
+    let x = cursor.read_f64().ok()?;
+    let y = cursor.read_f64().ok()?;
+    let z = cursor.read_f64().ok()?;
+    let (yaw, pitch) = if look {
+        (cursor.read_f32().ok()?, cursor.read_f32().ok()?)
+    } else {
+        (0.0, 0.0)
+    };
+    Some((x, y, z, yaw, pitch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{Cursor, frame_packet};
+
+    #[test]
+    fn status_json_has_version() {
+        let json = status_json("Axion", 20, 3);
+        assert!(json.contains("\"protocol\":777"));
+        assert!(json.contains("\"online\":3"));
+    }
+
+    #[test]
+    fn login_success_has_four_uuids() {
+        let uuid = [7u8; 16];
+        let body = login_success(&uuid, "Steve", &uuid);
+        let mut cursor = Cursor::new(&body);
+        assert_eq!(cursor.read_uuid().unwrap(), uuid);
+        assert_eq!(cursor.read_string().unwrap(), "Steve");
+        assert_eq!(cursor.read_varint().unwrap(), 0);
+        assert_eq!(cursor.read_uuid().unwrap(), uuid);
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn map_chunk_roundtrip_shape() {
+        let data = empty_chunk_data(24, 0);
+        let body = play_map_chunk(1, -2, &data);
+        let mut cursor = Cursor::new(&body);
+        assert_eq!(cursor.read_i32().unwrap(), 1);
+        assert_eq!(cursor.read_i32().unwrap(), -2);
+        assert_eq!(cursor.read_varint().unwrap(), 0);
+        assert_eq!(cursor.read_byte_array().unwrap().len(), data.len());
+    }
+
+    #[test]
+    fn framed_packet_has_correct_length() {
+        let body = vec![1, 2, 3];
+        let frame = frame_packet(0x2d, &body);
+        let mut cursor = Cursor::new(&frame);
+        assert_eq!(cursor.read_varint().unwrap(), 4);
+        assert_eq!(cursor.read_varint().unwrap(), 0x2d);
+        assert_eq!(cursor.read_bytes(3).unwrap(), &[1, 2, 3]);
+    }
+}

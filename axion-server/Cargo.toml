@@ -1,0 +1,15 @@
+[package]
+name = "axion-server"
+description = "Axion Minecraft Java 26.3 server binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "axion"
+path = "src/main.rs"
+
+[dependencies]
+axion-api = { path = "../axion-api" }
+axion-core = { path = "../axion-core" }

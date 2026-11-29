@@ -1,0 +1,11 @@
+[package]
+name = "axion-core"
+description = "Server runtime, event dispatch and plugin management for Axion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axion-api = { path = "../axion-api" }
+axion-protocol = { path = "../axion-protocol" }
