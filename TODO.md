@@ -116,13 +116,13 @@ Acceptance criteria for this section:
 - [x] TLS/certificate verification hardening for libcurl (explicit peer/host verification).
 - [x] Security regression tests for malformed encryption responses and wrong-length RSA blocks.
 - [~] Session server timeouts and clear failure messages (retries still planned).
-- [ ] Profile property validation (textures signature checks where applicable).
+- [x] Profile property validation (textures signature checks where applicable).
 - [ ] Per-IP login throttling and failed-auth backoff.
 - [ ] Maximum simultaneous connections per IP.
 - [ ] Optional allowlist / denylist with UUID support.
 - [ ] Operator permission storage with secure file permissions.
-- [ ] Disconnect reason sanitization.
-- [ ] Log redaction for tokens, secrets, and auth URLs.
+- [x] Disconnect reason sanitization.
+- [x] Log redaction for tokens, secrets, and auth URLs.
 
 ---
 

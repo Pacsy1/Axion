@@ -52,6 +52,97 @@ pub struct MojangProfile {
     pub properties: Vec<MojangProperty>,
 }
 
+/// Removes control characters and caps a disconnect reason for the wire.
+///
+/// The result is single-line, NUL-free, and at most 256 characters so a
+/// malformed upstream error cannot inject newlines into logs or kick messages.
+pub fn sanitize_disconnect_reason(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(256));
+    for ch in input.chars() {
+        if out.chars().count() >= 256 {
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "disconnected".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Redacts likely credentials and auth URLs before a string is logged.
+///
+/// This is intentionally conservative: query strings on Mojang session URLs,
+/// bearer tokens, sensitive `key=value` pairs, and long hex blobs are replaced
+/// with `<redacted>`.
+pub fn redact_secrets(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|token| {
+            if token.contains("sessionserver.mojang.com") || token.contains("hasJoined?") {
+                let base = token.split('?').next().unwrap_or(token);
+                return format!("{base}?<redacted>");
+            }
+            if let Some((key, value)) = token.split_once('=') {
+                let lower = key.to_ascii_lowercase();
+                if [
+                    "token",
+                    "secret",
+                    "password",
+                    "authorization",
+                    "hash",
+                    "key",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle))
+                {
+                    return format!("{key}=<redacted>");
+                }
+                if value.len() >= 32 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return format!("{key}=<redacted>");
+                }
+            }
+            if token.len() >= 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                "<redacted>".to_owned()
+            } else {
+                token.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Checks that Mojang profile properties are safe to forward to clients.
+///
+/// Unknown property names are allowed but ignored by callers; a `textures`
+/// property must carry a non-empty signed value.
+pub fn validate_properties(profile: &MojangProfile) -> Result<(), String> {
+    for property in &profile.properties {
+        if property.name.len() > 64 || property.value.len() > 16 * 1024 {
+            return Err("session profile property is too large".to_owned());
+        }
+        if property.name == "textures" {
+            if property.value.is_empty() || property.signature.as_deref().unwrap_or("").is_empty() {
+                return Err("textures property is missing value or signature".to_owned());
+            }
+            if !property
+                .value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            {
+                return Err("textures property is not base64".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 static CURL_READY: OnceLock<Result<(), String>> = OnceLock::new();
 
 fn ensure_curl() -> Result<(), String> {
@@ -184,8 +275,8 @@ pub fn verify_session(
 
     if status != 200 {
         let detail = String::from_utf8_lossy(&body);
-        let detail: String = detail.trim().chars().take(256).collect();
-        return Err(if detail.is_empty() {
+        let detail = sanitize_disconnect_reason(&redact_secrets(&detail));
+        return Err(if detail == "disconnected" {
             format!("session server returned HTTP {status}")
         } else {
             format!("session server returned HTTP {status}: {detail}")
@@ -202,11 +293,13 @@ fn parse_profile(json: &str) -> Result<MojangProfile, String> {
         find_string(json, "name").ok_or_else(|| "session response has no name".to_owned())?;
     let uuid = hex_uuid(&id).ok_or_else(|| "session response has an invalid id".to_owned())?;
     let properties = parse_properties(json);
-    Ok(MojangProfile {
+    let profile = MojangProfile {
         uuid,
         username,
         properties,
-    })
+    };
+    validate_properties(&profile)?;
+    Ok(profile)
 }
 
 fn parse_properties(json: &str) -> Vec<MojangProperty> {
@@ -552,5 +645,33 @@ mod tests {
         };
         assert_eq!(rejected, 0);
         assert_eq!(sink.len(), chunk.len());
+    }
+
+    #[test]
+    fn disconnect_reasons_are_single_line_and_bounded() {
+        assert_eq!(sanitize_disconnect_reason("bad\nname\u{0000}"), "bad name");
+        assert_eq!(sanitize_disconnect_reason(""), "disconnected");
+        let long = "x".repeat(500);
+        assert_eq!(sanitize_disconnect_reason(&long).len(), 256);
+    }
+
+    #[test]
+    fn log_redaction_hides_tokens_and_auth_urls() {
+        let input = "GET https://sessionserver.mojang.com/session/minecraft/hasJoined?username=Notch&serverId=0123456789abcdef0123456789abcdef token=0123456789abcdef0123456789abcdef Bearer 0123456789abcdef0123456789abcdef";
+        let redacted = redact_secrets(input);
+        assert!(redacted.contains("hasJoined?<redacted>"));
+        assert!(redacted.contains("token=<redacted>"));
+        assert!(!redacted.contains("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn profile_properties_are_validated() {
+        let mut profile = parse_profile(
+            r#"{"id":"f84c6a79-5795-4618-b8a5-c6f838b1f0d8","name":"Notch","properties":[{"name":"textures","value":"abc==","signature":"sig=="}]}"#,
+        )
+        .unwrap();
+        assert!(validate_properties(&profile).is_ok());
+        profile.properties[0].signature = None;
+        assert!(validate_properties(&profile).is_err());
     }
 }
