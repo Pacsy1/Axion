@@ -220,8 +220,15 @@ impl Server {
     pub fn run(&mut self) -> Result<(), StartupError> {
         let address = self.shared.config().listen_addr();
         self.shared.transition_lifecycle(LifecycleState::Starting)?;
-        self.shared
-            .log(2, &format!("starting Axion 26.3 on {address}"));
+        self.shared.log(
+            2,
+            &format!(
+                "starting Axion {} on {address} (Minecraft Java {} / protocol {})",
+                crate::VERSION,
+                crate::GAME_VERSION,
+                crate::PROTOCOL_VERSION
+            ),
+        );
 
         if let Err(error) = prepare_persistent_paths(&self.shared.config()) {
             let root = self.shared.config().data_root.clone();
@@ -480,7 +487,15 @@ impl Server {
         let _ = self.shared.transition_lifecycle(LifecycleState::Stopped);
         self.plugins.shutdown();
         self.check_force_exit();
-        self.shared.log(2, "Axion stopped");
+        self.shared.log(
+            2,
+            &format!(
+                "Axion {} stopped (Minecraft Java {} / protocol {})",
+                crate::VERSION,
+                crate::GAME_VERSION,
+                crate::PROTOCOL_VERSION
+            ),
+        );
     }
 }
 
@@ -595,7 +610,7 @@ fn handle_packet(
                     shared,
                     connection,
                     packets::status::SERVER_INFO,
-                    packets::status_server_info(
+                    status_server_info(
                         &shared.config().motd,
                         shared.config().max_players,
                         shared.player_count(),
@@ -853,6 +868,25 @@ fn send_protocol(shared: &SharedState, connection: &Connection, id: u32, body: V
     shared.send_protocol(connection, id, body);
 }
 
+/// Builds the server list response body with Axion's version constants.
+fn status_server_info(motd: &str, max_players: usize, online: usize) -> Vec<u8> {
+    let mut out = axion_protocol::Writer::new();
+    let json = format!(
+        concat!(
+            "{{\"version\":{{\"name\":\"{}\",\"protocol\":{}}},",
+            "\"players\":{{\"max\":{},\"online\":{},\"sample\":[]}},",
+            "\"description\":{{\"text\":\"{}\"}}}}"
+        ),
+        packets::json_escape(crate::GAME_VERSION),
+        crate::PROTOCOL_VERSION,
+        max_players,
+        online,
+        packets::json_escape(motd)
+    );
+    out.write_string(&json);
+    out.into_inner()
+}
+
 fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), String> {
     let Some(profile) = connection.profile() else {
         return Err("login profile missing".to_owned());
@@ -920,7 +954,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         shared,
         connection,
         packets::play::PLAYERLIST_HEADER,
-        packets::play_playerlist_header("Axion 26.3", "Powered by Rust"),
+        packets::play_playerlist_header(&format!("Axion {}", crate::VERSION), "Powered by Rust"),
     );
     send(
         shared,
@@ -1238,6 +1272,16 @@ mod tests {
         assert_eq!(data.failure, StartupFailure::Data);
         assert!(data.message.contains("plugins"));
         assert!(data.message.contains("permission denied"));
+    }
+
+    #[test]
+    fn status_server_info_uses_version_constants() {
+        let body = status_server_info("Axion test", 20, 3);
+        let mut cursor = axion_protocol::Cursor::new(&body);
+        let json = cursor.read_string().unwrap();
+        assert!(json.contains(&format!("\"name\":\"{}\"", crate::GAME_VERSION)));
+        assert!(json.contains(&format!("\"protocol\":{}", crate::PROTOCOL_VERSION)));
+        assert!(json.contains("Axion test"));
     }
 
     #[test]

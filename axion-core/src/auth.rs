@@ -11,6 +11,8 @@ use std::time::Duration;
 use axion_protocol::crypto::sha1;
 
 const SESSION_URL: &str = "https://sessionserver.mojang.com/session/minecraft/hasJoined";
+/// User-Agent sent to Mojang session endpoints.
+const USER_AGENT: &str = concat!("Axion/", env!("CARGO_PKG_VERSION"));
 const CURLOPT_WRITEDATA: c_int = 10_001;
 const CURLOPT_URL: c_int = 10_002;
 const CURLOPT_USERAGENT: c_int = 10_018;
@@ -329,8 +331,7 @@ pub fn verify_session(
         url_encode(username)
     );
     let url = CString::new(url).map_err(|_| "session URL contains a NUL byte".to_owned())?;
-    let agent = CString::new(concat!("Axion/", env!("CARGO_PKG_VERSION")))
-        .map_err(|_| "invalid user agent".to_owned())?;
+    let agent = CString::new(USER_AGENT).map_err(|_| "invalid user agent".to_owned())?;
 
     let handle = Easy::new()?;
     let mut body = Vec::new();
@@ -756,6 +757,11 @@ mod tests {
         let hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(hex, "b50ad385829d3141a2167e7d7539ba7f");
         assert_eq!(hex_uuid("b50ad385-829d-3141-a216-7e7d7539ba7f"), Some(uuid));
+    }
+
+    #[test]
+    fn user_agent_matches_version_constant() {
+        assert_eq!(USER_AGENT, concat!("Axion/", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]

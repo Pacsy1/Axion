@@ -4,6 +4,15 @@
 //! player state and plugin managers. Wire-level encoding lives in `axion-protocol`;
 //! the stable plugin surface lives in `axion-api`.
 
+/// Axion crate version, sourced from `CARGO_PKG_VERSION`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Minecraft Java Edition version targeted by this build.
+pub const GAME_VERSION: &str = axion_protocol::VERSION_NAME;
+
+/// Minecraft Java Edition protocol number targeted by this build.
+pub const PROTOCOL_VERSION: i32 = axion_protocol::PROTOCOL_VERSION;
+
 pub mod auth;
 pub mod config;
 pub mod console;
@@ -44,3 +53,15 @@ pub use server::{
 pub use state::{
     ClientState, Connection, Lifecycle, LifecycleError, LifecycleState, PlayerProfile, SharedState,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_constants_match_protocol() {
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(GAME_VERSION, "26.3");
+        assert_eq!(PROTOCOL_VERSION, 777);
+    }
+}

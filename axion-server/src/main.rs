@@ -1,4 +1,4 @@
-//! Axion server binary for Minecraft Java 26.3.
+//! Axion server binary.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -8,9 +8,10 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axion_core::observability::{HealthMonitor, LogSink};
-use axion_core::{atomic_write, Server, ServerConfig, StartupError, EXIT_CONFIG, EXIT_IO};
-
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use axion_core::{
+    atomic_write, Server, ServerConfig, StartupError, EXIT_CONFIG, EXIT_IO, GAME_VERSION,
+    PROTOCOL_VERSION, VERSION,
+};
 
 fn main() -> ExitCode {
     let handle = thread::Builder::new()
@@ -90,6 +91,7 @@ fn startup_exit_code(error: &StartupError) -> ExitCode {
     ExitCode::from(error.code)
 }
 
+#[derive(Debug)]
 struct Options {
     config: PathBuf,
 }
@@ -105,7 +107,7 @@ impl Options {
                     return Err(ExitCode::SUCCESS);
                 }
                 "-V" | "--version" => {
-                    println!("Axion {VERSION} (Minecraft Java 26.3, protocol 777)");
+                    println!("Axion {VERSION} (Minecraft Java {GAME_VERSION}, protocol {PROTOCOL_VERSION})");
                     return Err(ExitCode::SUCCESS);
                 }
                 "-c" | "--config" => {
@@ -131,7 +133,7 @@ impl Options {
 
 fn print_help() {
     println!(
-        "Axion {VERSION} — fast, lightweight Minecraft Java 26.3 server\n\
+        "Axion {VERSION} — fast, lightweight Minecraft Java {GAME_VERSION} server (protocol {PROTOCOL_VERSION})\n\
          \n\
          Usage: axion [OPTIONS] [CONFIG]\n\
          \n\
@@ -165,7 +167,7 @@ fn install_crash_hook(config: &ServerConfig, sink: &Arc<LogSink>, health: &Arc<H
         let mut report = String::with_capacity(4096);
         let _ = writeln!(
             report,
-            "Axion {VERSION} (Minecraft Java 26.3, protocol 777) panic"
+            "Axion {VERSION} (Minecraft Java {GAME_VERSION}, protocol {PROTOCOL_VERSION}) panic"
         );
         let _ = writeln!(
             report,
@@ -226,46 +228,50 @@ fn redact_addresses(line: &str) -> String {
     out
 }
 
-fn default_config_text() -> &'static str {
-    concat!(
-        "# Axion server configuration\n",
-        "# key = value (strings may be quoted)\n",
-        "config-version = 1\n",
-        "bind = 0.0.0.0\n",
-        "port = 25565\n",
-        "motd = \"Axion 26.3 - fast, lightweight, extensible\"\n",
-        "max-players = 20\n",
-        "view-distance = 8\n",
-        "simulation-distance = 8\n",
-        "spawn-chunk-radius = 2\n",
-        "plugins-dir = plugins\n",
-        "online-mode = false\n",
-        "encryption = false\n",
-        "compression-threshold = 256\n",
-        "autosave-ticks = 6000\n",
-        "save-on-stop = true\n",
-        "backup-keep = 3\n",
-        "log-level = info\n",
-        "log-format = text\n",
-        "log-history = 100\n",
-        "log-destination = stdout\n",
-        "log-file = \"logs/axion.log\"\n",
-        "log-max-bytes = 10485760\n",
-        "log-keep = 3\n",
-        "color = auto\n",
-        "metrics-prefix = axion\n",
-        "login-window-seconds = 60\n",
-        "login-max-attempts = 5\n",
-        "login-max-failures = 3\n",
-        "login-backoff-seconds = 30\n",
-        "security-max-tracked-ips = 4096\n",
-        "max-connections-per-ip = 8\n",
-        "allowlist-uuids = \"\"\n",
-        "allowlist-usernames = \"\"\n",
-        "denylist-uuids = \"\"\n",
-        "denylist-usernames = \"\"\n",
-        "audit-log = true\n",
-    )
+fn default_config_text() -> String {
+    let mut out = String::new();
+    out.push_str("# Axion server configuration\n");
+    out.push_str("# key = value (strings may be quoted)\n");
+    out.push_str("config-version = 1\n");
+    out.push_str("bind = 0.0.0.0\n");
+    out.push_str("port = 25565\n");
+    let _ = writeln!(
+        out,
+        "motd = \"Axion {} - fast, lightweight, extensible\"",
+        GAME_VERSION
+    );
+    out.push_str("max-players = 20\n");
+    out.push_str("view-distance = 8\n");
+    out.push_str("simulation-distance = 8\n");
+    out.push_str("spawn-chunk-radius = 2\n");
+    out.push_str("plugins-dir = plugins\n");
+    out.push_str("online-mode = false\n");
+    out.push_str("encryption = false\n");
+    out.push_str("compression-threshold = 256\n");
+    out.push_str("autosave-ticks = 6000\n");
+    out.push_str("save-on-stop = true\n");
+    out.push_str("backup-keep = 3\n");
+    out.push_str("log-level = info\n");
+    out.push_str("log-format = text\n");
+    out.push_str("log-history = 100\n");
+    out.push_str("log-destination = stdout\n");
+    out.push_str("log-file = \"logs/axion.log\"\n");
+    out.push_str("log-max-bytes = 10485760\n");
+    out.push_str("log-keep = 3\n");
+    out.push_str("color = auto\n");
+    out.push_str("metrics-prefix = axion\n");
+    out.push_str("login-window-seconds = 60\n");
+    out.push_str("login-max-attempts = 5\n");
+    out.push_str("login-max-failures = 3\n");
+    out.push_str("login-backoff-seconds = 30\n");
+    out.push_str("security-max-tracked-ips = 4096\n");
+    out.push_str("max-connections-per-ip = 8\n");
+    out.push_str("allowlist-uuids = \"\"\n");
+    out.push_str("allowlist-usernames = \"\"\n");
+    out.push_str("denylist-uuids = \"\"\n");
+    out.push_str("denylist-usernames = \"\"\n");
+    out.push_str("audit-log = true\n");
+    out
 }
 
 fn write_default_config(path: &PathBuf) -> std::io::Result<()> {
@@ -283,6 +289,10 @@ mod tests {
     #[test]
     fn default_config_carries_observability_keys() {
         let text = default_config_text();
+        assert!(text.contains(&format!(
+            "motd = \"Axion {} - fast, lightweight, extensible\"",
+            GAME_VERSION
+        )));
         for key in [
             "log-level = info",
             "log-format = text",
@@ -321,6 +331,24 @@ mod tests {
     }
 
     #[test]
+    fn version_flag_prints_version_and_protocol() {
+        let err = Options::parse(&args(&["--version"])).unwrap_err();
+        assert_eq!(err, ExitCode::SUCCESS);
+        let help = {
+            let mut text = String::new();
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                text,
+                "Axion {VERSION} (Minecraft Java {GAME_VERSION}, protocol {PROTOCOL_VERSION})"
+            );
+            text
+        };
+        assert!(help.contains(VERSION));
+        assert!(help.contains(GAME_VERSION));
+        assert!(help.contains(&PROTOCOL_VERSION.to_string()));
+    }
+
+    #[test]
     fn startup_error_maps_to_a_stable_exit_code() {
         let error = StartupError::plugin(&["plugins/bad.so: incompatible".to_owned()]);
         assert_eq!(error.code, axion_core::EXIT_PLUGIN);
@@ -329,7 +357,7 @@ mod tests {
 
     #[test]
     fn default_config_is_strictly_valid() {
-        let (config, warnings) = ServerConfig::parse_strict(default_config_text())
+        let (config, warnings) = ServerConfig::parse_strict(&default_config_text())
             .expect("generated config must pass strict validation");
         assert!(warnings.is_empty());
         assert_eq!(config.config_version, 1);
