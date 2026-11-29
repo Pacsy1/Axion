@@ -4,6 +4,8 @@ Target: **Minecraft Java 26.3, protocol 777**.
 
 Language policy: **Rust and low-level C only**. Do not add Python, JavaScript, or other interpreted tooling to the project. System C libraries linked through Rust FFI (zlib, OpenSSL `libcrypto`, libcurl) are acceptable; crates.io dependencies are currently unavailable.
 
+API documentation policy: use **Rustdoc** for all public Rust APIs. Document public items with `///`, keep examples as doc tests where practical, and validate with `cargo doc --no-deps --workspace`. Do not maintain a separate hand-written API reference.
+
 Legend:
 - `[x]` implemented and verified
 - `[~]` in progress / partially implemented
@@ -137,19 +139,35 @@ Owner: rust-tools agent
 
 Owner: ops agent
 
-- [x] TOML-like config parser with defaults.
-- [x] Vendored registry data loaded at startup.
-- [ ] Atomic writes for all mutable server data.
-- [ ] World save format and chunk storage.
-- [ ] Player data storage (inventory, position, health, stats).
-- [ ] Config hot-reload for safe options.
-- [ ] Config schema validation and migration.
-- [ ] Backup/restore commands.
-- [ ] Structured data directory layout.
-- [ ] Plugin-owned data isolation.
-- [ ] Save-on-stop and periodic autosave.
-- [ ] Corrupt-file recovery with backups.
-- [ ] Encryption of sensitive local files where appropriate.
+Baseline in this copy: `axion-core/src/config.rs` is a warning-only `key = value` parser; `axion-server/src/main.rs` writes `server.toml` with plain `fs::write`; `SharedState` holds profile/position in memory only; the 26.3 registry blob is immutable `include_bytes!`. No writer or directory layout exists yet. Solutions use `std::fs` plus `libc` FFI (`open`, `fsync`, `fchmod`, `rename`) where POSIX semantics are needed — no crates, no Python.
+
+**MVP / P0 — trusted local state (do these first):**
+
+- [ ] **P0.1 Structured data directory layout.** Add `data-root` (default `.`) and resolve `plugins-dir`, logs, backups and saves against it; create `world/`, `players/`, `plugins/`, `logs/`, `backups/` with 0700 on boot; keep `data/26.3/` read-only; reject absolute paths, `..` and symlink escapes in any configured path.
+  - **AC:** cold boot in an empty directory creates the tree with expected modes; relative paths resolve under `data-root`; no mutable file is ever written into `data/26.3/`; unit tests cover path-escape and symlink rejection.
+- [ ] **P0.2 Atomic writes for all mutable server data.** One `atomic_write(path, bytes)` helper in `axion-core`: temp file in the same directory (0600), `File::sync_all`, `rename`, then fsync the parent directory via `libc`; clean up temp files on error; route every config, save and backup write through it.
+  - **AC:** injected failure at each step leaves either the old or the new complete file, never a partial one; no temp files survive a restart; test asserts fsync/rename ordering by injecting errors.
+- [ ] **P0.3 Config schema validation and migration.** Add `config-version = 1`, typed range checks (port 1..=65535, view/simulation distance 1..=32, compression-threshold -1..=1 MiB, max-players 1..=1000, spawn-chunk-radius 0..=8), hard failure on invalid values with a stable exit code (see §10), and a v0 → v1 migration for today's version-less files; unknown keys stay warnings.
+  - **AC:** table-driven tests for every bound and the migration; invalid config never opens the listener; the generated default config parses with zero warnings; a migrated file is rewritten atomically once.
+- [ ] **P0.4 Player data storage.** `players/<uuid>.bin` with magic + format version + hand-rolled CRC32, serialized with existing `axion-protocol` `Writer`/NBT: username, UUID, last position/dimension, health, game mode, inventory slots, stats, last-seen tick; use the P0.2 writer and 0600 mode; load on join, save on leave/autosave.
+  - **AC:** round-trip test for all fields; a truncated/corrupt file is rejected without affecting other players; a wrong version is rejected with a warning; 100 players save in one autosave without blocking a tick > 5 ms.
+- [ ] **P0.5 Save-on-stop and periodic autosave.** `autosave-ticks` (default 6000 = 5 min at 20 TPS) plus `save-on-stop`; run on the tick loop and in `Server::shutdown` before `EVENT_SERVER_STOPPED`, with per-player write serialization; log failures but continue shutdown (signal handling from §1 is the trigger).
+  - **AC:** graceful stop persists last positions and restart restores them; `SIGKILL` loses at most one autosave interval; no partial files under concurrent join/leave; test covers save failure during shutdown.
+- [ ] **P0.6 Backup/restore commands and corrupt-file recovery.** `backup`, `backup list`, `restore <id>` on the console (§1/§9 dispatch); hard-link snapshots with a versioned manifest (timestamp, checksums) into `backups/`, retaining `backup-keep` (default 3); on parse failure quarantine as `<name>.corrupt-<unix-ms>` and restore the newest valid backup; restore requires a stopped server.
+  - **AC:** backup of a live data dir is cheap and immutable; injected corruption recovers from the last good snapshot; with no valid backup the server boots on defaults plus a WARN; restore refuses while running or on manifest checksum mismatch.
+- [ ] **P0.7 Config hot-reload for safe options.** Reload only `motd`, `log-level`, `log-format`, `backup-keep` on console `reload`/SIGHUP (§1/§9); keep last-good config in memory; unsafe keys (`bind`, `port`, `plugins-dir`, `online-mode`, `encryption`, distances, threshold) log "restart required"; poll mtime with `std::fs::metadata` in the tick loop (no inotify crate).
+  - **AC:** a MOTD change appears on the next status ping without reconnect; an invalid reload leaves the previous config active and logs an error; unsafe edits never mutate runtime state; repeated reloads are stable.
+- [ ] **P0.8 Plugin-owned data isolation (host side).** Give each loaded plugin a sanitized `plugins/<name>/` directory derived from its ABI descriptor name; expose only `axion_core`-resolved paths to plugin code, rejecting absolute paths, `..` and symlinks. The API itself is §8's scope; this is the on-disk enforcement.
+  - **AC:** two plugins cannot read or write each other's directory; traversal and symlink escapes are denied; the example plugin writes and re-reads its own state file across a restart.
+
+**Follow-up / P1–P2 (after chunk/gameplay structures exist):**
+
+- [ ] **P1.1 World save format and chunk storage.** Define `world/level.dat` (magic, version, seed, spawn) and `world/regions/r.<rx>.<rz>.bin` (32x32 index + per-chunk CRC) with the existing codec/NBT; implement a save provider once §6 exposes `Chunk`, with dirty flags and lazy load/save scheduling; persist dimension id and heightmaps.
+  - **AC:** chunk round-trip preserves block states, biomes and heightmaps; a corrupt chunk drops only that chunk; a missing world file generates a deterministic one from the seed.
+- [ ] **P1.2 Backup automation.** Automatic pre-autosave snapshot and retention pruning via atomic manifest replacement; optional snapshot compression through system zlib FFI.
+  - **AC:** backup count never exceeds `backup-keep`; pruning keeps the newest N valid manifests; disk use stays bounded.
+- [ ] **P2.1 Encryption of sensitive local files.** Only if a credential is ever persisted (none today): AES-256-GCM via OpenSSL `libcrypto` FFI, key from a 0600 key file or env, never from `server.toml`; versioned ciphertext header and key rotation.
+  - **AC:** plaintext never appears on disk or in logs; a wrong key fails closed; rotation re-encrypts atomically.
 
 ---
 
@@ -157,22 +175,57 @@ Owner: ops agent
 
 Owner: world agent
 
-- [ ] Chunk data structures for 26.3.
-- [ ] Heightmaps, block states, biomes, and palettes.
-- [ ] Chunk storage provider: memory, disk, optional regional format.
-- [ ] Chunk generation pipeline with deterministic seeds.
-- [ ] Vanilla-compatible biome generator research.
-- [ ] Spawn chunk pre-generation.
-- [ ] Chunk streaming based on player position and view distance.
-- [ ] Chunk unload and save scheduling.
-- [ ] Block update pipeline.
-- [ ] Lighting engine: sky light and block light.
-- [ ] World borders.
-- [ ] Dimensions and dimension switching.
-- [ ] Tickable chunks and random tick scheduling.
-- [ ] Structure generation.
-- [ ] World generation plugins/hooks.
-- [ ] Memory budget controls for generated chunks.
+Priority order: P0 data model and 26.3 wire format -> P1 playable deterministic overworld -> P2 mutation/streaming at scale -> P3 parity and extension. New code belongs in an `axion-core::world` module that calls `axion-protocol` for byte layout; no crates.io dependencies and no runtime JSON parsing. Storage hooks follow §5; packet ids/dispatch follow §2.
+
+### P0 - chunk model and 26.3 serialization
+
+- [ ] **6.1 Chunk identity, sections, and block-state table (P0).** Define `ChunkKey(dimension, x, z)`, `ChunkColumn`, `ChunkSection`, and `BlockState` with `min_y`/`height` derived from the vendored `minecraft:dimension_type` registry; store blocks/biomes in flat primitive arrays, not per-block heap objects. Generate a version-checked Rust table of 26.3 block-state ids/properties into the workspace with Rust tooling (§4).
+  - **Acceptance:** overworld has 24 sections (`min_y = -64`, `height = 384`), nether/end have 16; `air -> 0` plus `stone`, `dirt`, `grass_block`, `water` and 20+ common states resolve by key and id; unknown ids are rejected without panic.
+- [ ] **6.2 Section serialization (P0).** Implement the 26.3 `map_chunk` (0x2e) section layout: `i16` non-air count, `i16` fluid count, block container, biome container, packed long array. Support single-value (`bits = 0`), inline palette (`1..=8` bits), and direct ids (`> 8`) with bounded palette sizes and bounds-checked bit packing.
+  - **Acceptance:** generated columns encode/decode byte-for-byte to identical blocks; all-air output matches the current `empty_chunk_data`; malformed bit widths/palette lengths are rejected, never trusted.
+- [ ] **6.3 Heightmaps (P0).** Emit typed heightmap entries (mapper varint plus varint-counted `i64` data, per `data/26.3/protocol.json`), starting with `world_surface` (type 1) and `motion_blocking` (type 4); recompute on generation and block edits.
+  - **Acceptance:** bit width is `ceil(log2(height + 1))` over 256 columns; a fixed column fixture decodes to known surface/motion-blocking y values; mob-safe spawn lookup can query them without decoding packets.
+- [ ] **6.4 Biomes and palettes (P0).** Store 64 biome holder ids per section (4x4x4 cells), resolve them through the existing `minecraft:worldgen/biome` registry indices, and serialize the biome container plus standalone `chunk_biomes` (0x0d) for biome-only deltas.
+  - **Acceptance:** `plains` and `badlands` round-trip to their registry holder ids in both section data and `chunk_biomes`; a 64-cell palette compresses to a single value when uniform.
+- [ ] **6.5 Block entities (P0).** Encode the varint-counted `chunkBlockEntity` list (packed 4-bit x/z + 12-bit y, varint type, optional unnamed NBT) and keep block-entity state attached to the owning column.
+  - **Acceptance:** a chest at a known local coordinate produces correct packed coordinates and NBT; unsupported types are skipped with a warning instead of corrupting the packet.
+- [ ] **6.6 Light serialization (P0).** Replace the all-lit placeholder with real `update_light` (0x31) payloads: byte-array masks covering sections `-1..=24` for the overworld (bit `n` = section `n - 1`), empty-sentinel masks, and one 2048-byte packed 4-bit array per flagged section.
+  - **Acceptance:** a vanilla client renders non-empty terrain without black or permanently bright chunks; unit tests assert mask length, bit mapping and array count/count ordering.
+
+### P1 - playable world
+
+- [ ] **6.7 Chunk storage provider (P1).** Introduce a `ChunkStorage` trait with memory and versioned binary-disk providers under the §5 data directory; use atomic temp-file + rename writes, magic/version/length/checksum headers, and keep disk I/O off the tick thread. Follow-up: region/Anvil-compatible files with per-chunk zlib compression via Rust FFI, plus migration from the MVP format.
+  - **Acceptance:** edited blocks survive a clean restart; a truncated/corrupt column is quarantined and regenerated; memory use stays within the cache cap with 10k+ generated columns.
+- [ ] **6.8 Deterministic generation pipeline (P1).** Add a `WorldGen` trait and a default in-Rust noise/climate generator (stone/dirt/grass surface, sea level 63, biome choice from seeded noise); caves, ores and vanilla parity are follow-ups. Add `level-seed` config (coordinate with §5) and derive the login `hashed_seed` from that same seed instead of the hardcoded `VANILLA_HASHED_SEED` (Java string-hash semantics).
+  - **Acceptance:** identical seed + dimension + coordinates yield identical section bytes across runs and machines; golden hash fixtures exist; release-mode generation is bounded (target < 5 ms/column) and never uses wall-clock time or randomness.
+- [ ] **6.9 Spawn preparation (P1).** Pre-generate `max(spawn_chunk_radius, 2)` columns around spawn and choose spawn y from the surface heightmap before sending the batch.
+  - **Acceptance:** a fresh world joins on solid ground at the configured spawn, with no void gaps or unlit edges; repeated joins with the same seed see the same terrain and spawn.
+- [ ] **6.10 Position-based chunk streaming (P1).** Track each player's sent chunks, clamp `view-distance` to 2..=32, send nearest-first in `chunk_batch_start`/`map_chunk`/`chunk_batch_finished` batches, honour serverbound `chunk_batch_received` (0x0b) as backpressure, and send `update_view_position` on 8-chunk boundary crossings.
+  - **Acceptance:** walking/teleporting loads the new ring and drops the old one with no duplicate or missing columns; batch size adapts to client acknowledgement; one player at view distance 8 stays inside the 20 TPS send budget.
+
+### P2 - mutation, scheduling, and scale
+
+- [ ] **6.11 Block update pipeline (P2).** Queue `(dimension, pos, new_state, flags)` changes at the tick boundary with neighbour notification, heightmap dirty marking and light invalidation; broadcast `block_change` (0x08) only to players tracking that column. Fluid/redstone/block-entity behaviour is delegated to §7.
+  - **Acceptance:** out-of-bounds and unloaded updates are ignored safely; updates apply in submission order and produce exactly one client update per affected position; heightmaps match after the change.
+- [ ] **6.12 Lighting engine (P2).** MVP: compute sky light from heightmaps plus block light BFS from an emissive-block table, with cross-column propagation radius 15 and incremental updates on block changes. Follow-up: daylight/skylight recalculation tuning and cache reuse for unchanged columns.
+  - **Acceptance:** surface columns are fully sky-lit, sealed caves are dark, and a torch lights blocks up to 15 away; incremental results equal a full-column recompute in fixtures.
+- [ ] **6.13 Tickable chunks and random ticks (P2).** Maintain the set of chunks inside simulation distance, schedule seeded random ticks with a fixed per-tick budget, and skip unloaded/non-tickable chunks; block-specific random-tick behaviour comes from §7/§8 hooks.
+  - **Acceptance:** no ticks occur outside simulation distance; tick count is deterministic for a given seed/tick and capped even with thousands of loaded columns.
+- [ ] **6.14 Unload, save scheduling, and memory budget (P2).** Reference-count chunks by viewing players, unload only outside all view distances, save dirty columns on unload/autosave/stop (align with §5), and cancel queued generation on shutdown. Add `max-loaded-chunks`, `gen-budget-per-tick` and `chunk-send-budget-per-tick` controls with an LRU cache.
+  - **Acceptance:** after two players move far apart, resident chunks fall back to the configured cap; no dirty edits are lost on stop; generation and send work never blocks the tick loop.
+- [ ] **6.15 Dimensions and switching (P2).** Drive dimension behaviour from `minecraft:dimension_type` entries (`min_y`, `height`, `has_skylight`, `logical_height`, `coordinate_scale`); per-dimension chunk caches and section counts, with nether scale 8. On switch, clear per-player tracking and resend the full chunk set for the destination.
+  - **Acceptance:** joining/respawning in nether/end sends 16 valid sections and correct light masks; returning to overworld restores the previously saved 24-section columns.
+- [ ] **6.16 World borders (P2).** MVP: one static configured centre/size, movement clamping and client border packets for the overworld. Follow-up: per-dimension borders and runtime resizing.
+  - **Acceptance:** a player cannot walk past the configured limit and reconnecting shows the same border; invalid sizes are rejected at startup with a clear warning.
+
+### P3 - extensibility and parity
+
+- [ ] **6.17 World-generation plugins/hooks (P3).** Expose post-generation, biome-override and block-change hooks through the existing `EventRegistry` with owned, C-ABI-friendly payloads, deterministic priority order and invariant validation after each hook.
+  - **Acceptance:** a plugin can replace one section's blocks or one biome id without desynchronising heightmaps/light; cancellation semantics are documented and a misbehaving hook cannot corrupt the column.
+- [ ] **6.18 Structure generation (P3).** MVP: seed-derived deterministic placement of simple structures in the section post-process step. Follow-up: vendored NBT templates/Jigsaw-style assembly, dimension-specific rules and structure block entities.
+  - **Acceptance:** the same seed produces the same placements; generated structures obey column bounds and emit their block entities in `map_chunk`.
+- [ ] **6.19 Vanilla-compatible biome generator research (P3).** Document the gap between the MVP noise/climate biomes and vanilla 26.3 generation (noise settings, climate sampling, carvers, feature order), with a go/no-go estimate for dependency-free implementation.
+  - **Acceptance:** a written decision with concrete data files needed and compatibility scope; no parity is assumed by P0-P2 code.
 
 ---
 
@@ -180,28 +233,91 @@ Owner: world agent
 
 Owner: gameplay agent
 
-- [ ] Player join/leave flow into play state.
-- [ ] Position/rotation tracking and movement validation.
-- [ ] Client settings handling.
-- [ ] Chat packets, system messages, and broadcast rules.
-- [ ] Inventory model and slot updates.
-- [ ] Block interaction and digging.
-- [ ] Item use and placement.
-- [ ] Entity registry and entity id allocation.
-- [ ] Entity spawn/despawn packets.
-- [ ] Entity metadata serialization.
-- [ ] Basic mob AI research.
-- [ ] Health, damage, death, and respawn.
-- [ ] Game mode switching.
-- [ ] Effects, potions, and enchantments.
-- [ ] Sound and particle events.
-- [ ] Advancements and statistics.
-- [ ] Scoreboards and teams.
-- [ ] Boss bars.
-- [ ] Map data.
-- [ ] Redstone/block entity behavior.
-- [ ] Vehicle and riding state.
-- [ ] Combat mechanics.
+Scope: P0 is the first playable MVP (join, move, chat, break/place, survive); P1/P2 are follow-ups. All work stays in `axion-core` modules fed by `axion-protocol` codec/NBT/registry builders and `axion-api` events: dependency-free Rust only, no ECS and no new toolchains. `[~]` means current `server.rs`/`state.rs` code already covers part of the item. Every "AC" below is an acceptance criterion.
+
+### P0 — MVP (playable loop)
+
+- [~] 7.1 Player join/leave flow into play state. Current: `enter_play` sends login/spawn/chunks/player-info and fires `EVENT_PLAYER_JOIN`/`EVENT_PLAYER_LEAVE`. Finish: clientbound tab removal on leave (`player_remove` 0x46 or `player_info` remove action), entity deregistration, and no writes after `Connection::close`.
+  - AC: two vanilla 26.3 clients see each other in tab list and at synced positions; a leave removes the tab entry within one tick on the remaining client; a plugin-cancelled join leaves no entry in `SharedState::players`; unit test covers join/leave event ordering.
+  - Deps: §2 play state, §8 events; no gameplay prerequisite.
+- [~] 7.2 Position/rotation tracking and movement validation. Current: `Connection::position`, `parse_position`, `parse_teleport_confirm`, outbound `sync_entity_position`. Finish: pending teleport-id tracking, finite-value checks, yaw/pitch normalisation, and a documented per-tick movement bound with resync instead of panic/kick.
+  - AC: only teleports issued by the server are confirmed; NaN/Inf and absurd deltas are rejected without desyncing other players; normal `0x1e`/`0x1f` movement reaches peers in the same tick; unit tests for truncated position/teleport bodies and stale teleport ids.
+  - Deps: 7.1; 7.5 for authoritative entity state. Interaction reach checks in 7.7/7.8/7.15 depend on this.
+- [ ] 7.3 Client settings handling. Parse the shared `packet_common_settings` schema from serverbound config `0x00` and play `0x0e` (locale, viewDistance, chatFlags, chatColors, skinParts, mainHand, text filtering, server listing, particleStatus) and store it per `Connection`.
+  - AC: settings are accepted in both states, invalid lengths/ranges disconnect cleanly, `chatColors` affects 7.4 components and `mainHand` affects 7.8, and viewDistance/particleStatus are stored but only consumed when §6 streaming and 7.13 land.
+  - Deps: none; feeds 7.4, 7.8, 7.13.
+- [~] 7.4 Chat packets, system messages, and broadcast rules. Current: plain-text `EVENT_PLAYER_CHAT` broadcast plus `system_chat` helper. Finish: bounded input, sanitisation, action-bar support, and explicit chat-vs-system rules.
+  - AC: plugin cancellation suppresses the message and replacement text is what gets broadcast; only play-state clients receive it (sender included); message cap and control-character/`§` filtering are unit-tested; system messages never render as `<player>` chat; action-bar flag round-trips through NBT.
+  - Deps: 7.1, 7.3 for colours; no inventory dependency.
+- [ ] 7.5 Entity registry and entity id allocation. Current: `next_connection_ids` hands out `i32` entity ids. Add a std-only core `EntityRegistry` (`HashMap<i32, Entity>` with kind, uuid, position, tracked-by) and use vendored `registry_index("minecraft:entity_type", key)` for type ids.
+  - AC: ids are unique with wrap protection, players reuse their profile entity id, despawn removes all references, duplicate/missing ids cannot panic a tick, and unit tests pin allocation/removal/type-index lookups.
+  - Deps: 7.1; prerequisite for 7.7, 7.9, 7.11–7.15, 7.18, 7.22.
+- [ ] 7.6 Inventory model and slot updates. `ItemStack { count, item_id, components }` must match the 26.3 `Slot` layout (itemCount varint; when non-zero, itemId, added/removed component counts and NBT components). Model 36 player slots + offhand + cursor/held slot; send `window_items` 0x12 on join, `set_slot` 0x14 on change, `held_item_slot` 0x6b, `set_player_inventory` 0x6e.
+  - AC: empty slots encode `itemCount = 0`; stack counts stay 1..64 (per-item cap where known); state ids increase monotonically; held slot stays 0..8; encode/decode round-trip tests with NBT components; a vanilla client hotbar switch is reflected server-side.
+  - Deps: NBT codec and vendored item registry; required before 7.7 drops, 7.8 consumption, 7.10 creative mode, 7.14 potions/enchantments and 7.15 combat.
+- [ ] 7.7 Block interaction and digging. Parse `block_dig` 0x29 (status, position, face, sequence), read block state through the §6 provider, check reach/dimension/gamemode, then send `acknowledge_player_digging` 0x04, `block_change` 0x08 and `block_break_animation` 0x05; drops go to 7.6.
+  - AC: start/finish yields exactly one block update and one drop; cancelled events change nothing; malformed position/face/sequence disconnects cleanly; out-of-reach requests are ignored; tests use synthetic request bodies against a stub block provider.
+  - Deps: 7.2, 7.5, 7.6, and a §6 block read/write API.
+- [ ] 7.8 Item use and placement. Parse `block_place` 0x42, `use_item` 0x43 and `held_item_slot` 0x36; use held/offhand stacks, decrement counts outside creative, emit 7.6 slot updates, write the block through §6, and send `set_cooldown` 0x16 for timed items.
+  - AC: empty-hand use is a no-op; one placement consumes exactly one item; creative mode (7.10) does not consume; cooldown prevents repeat-use spam; invalid hand/direction/cursor values are rejected without panic; integration test shows a placed block and updated hotbar in the client.
+  - Deps: 7.2, 7.6, §6 block provider; 7.10 for creative exceptions.
+- [ ] 7.9 Health, damage, death, and respawn. Keep health/food/saturation on the player record; send `update_health` 0x6a; broadcast `damage_event` 0x19 with ids from the vendored `minecraft:damage_type` registry; at zero health stop interactions, send death combat event 0x45, then `respawn` 0x54 plus position/teleport and reset state.
+  - AC: damage never yields negative health, death fires once, respawn restores a documented baseline and clears pending teleports, damage type ids come from the registry (no magic numbers), and a two-client test observes damage, death and respawn without a client disconnect.
+  - Deps: 7.5, 7.6, 7.2 and §6 spawn/dimension data.
+- [ ] 7.10 Game mode switching. Track per-player gamemode, apply changes requested through §9 commands/permissions, and send `game_state_change` 0x27, `player_info` gamemode update and `abilities` 0x41.
+  - AC: survival creative-flight requests via `flying` 0x21 are denied; creative allows flight and free item use; tab list gamemode matches server state; unauthorised clients cannot switch modes; unit test pins packet bodies.
+  - Deps: 7.6, 7.1, §9 command dispatcher/permissions.
+
+### P1 — follow-up (after MVP)
+
+- [ ] 7.11 Entity spawn/despawn packets for non-player entities. Use `spawn_entity` 0x01, `entity_destroy` 0x4e, `sync_entity_position` 0x23, `entity_teleport` 0x80 and the existing `play_spawn_entity`/`play_player_remove` builders; track visibility from `Connection::view_position`.
+  - AC: an entity spawned once appears in a client's view, updates move it, destroy removes it, and no duplicate spawn is sent to the same viewer; tests assert ids/types against `data/26.3/protocol.json`.
+  - Deps: 7.5, 7.2, §6 chunk streaming for visibility.
+- [ ] 7.12 Entity metadata serialization. Implement the 26.3 `entityMetadata` loop with NBT-backed values and a per-kind field table registered alongside entity types.
+  - AC: only registered fields are written, known kinds round-trip through `Writer`/`Cursor`, unknown kinds are skipped rather than crashing a tick, and a client renders the changed state (e.g. crouching/invisible), as verified by a smoke scenario.
+  - Deps: 7.11, NBT codec, vendored registries.
+- [ ] 7.13 Sound and particle events. Clientbound `sound_effect` 0x77, `entity_sound_effect` 0x76, `world_particles` 0x30 and `world_event` 0x2f, with ids from vendored sound registries and `particleStatus` from 7.3.
+  - AC: events are broadcast only to players in range, minimal particle status drops cosmetic packets, unknown ids are ignored with a warning, and builders have round-trip tests.
+  - Deps: 7.2, 7.3, 7.5, registries.
+- [ ] 7.14 Effects, potions, and enchantments. Tick effect durations on players/entities; send `entity_effect` 0x87 and `remove_entity_effect` 0x4f; store potion/enchantment data as item components via 7.6.
+  - AC: effect ids come from the vendored effect/enchantment registries, expiry removes the effect exactly once, drinking/consuming a potion updates the stack, and malformed component NBT cannot poison inventory state.
+  - Deps: 7.6, 7.5, 7.9, NBT codec.
+- [ ] 7.15 Combat mechanics. Serverbound `attack` 0x01 and swing 0x7b, damage through 7.9, knockback via `entity_velocity` 0x67, `set_cooldown` 0x16, and reach/critical checks from 7.2.
+  - AC: one attack applies at most one damage event per swing cooldown, self-hit and out-of-reach hit are rejected, death integrates with 7.9 once, and a two-client test verifies damage/knockback/death.
+  - Deps: 7.2, 7.5, 7.6, 7.9 (and 7.12 for visual feedback).
+- [ ] 7.16 Scoreboards and teams. `scoreboard_objective` 0x6c, `scoreboard_display_objective` 0x64, `scoreboard_score` 0x70 and `teams` 0x6f with std-only state and §9 commands as the writer.
+  - AC: join sends current objectives/scores/teams to late joiners, leave cleans up members, incremental updates do not resend whole snapshots, and unit tests cover action encoding.
+  - Deps: 7.1, §9 permissions/commands.
+- [ ] 7.17 Boss bars. Send/update/remove `boss_bar` 0x09 from server-side state.
+  - AC: add, health change and removal produce the correct actions; bars are visible to all play-state clients or a named subset; no stale bar after player leave.
+  - Deps: 7.1; 7.5 only if linked to an entity.
+
+### P2 — long tail / research
+
+- [?] 7.18 Basic mob AI research. Define a bounded, std-only tick budget and decide which 26.3 entity types get simple wander/target behaviour versus no AI; document vanilla-parity gaps before coding pathfinding.
+  - AC: a design note lists entity kinds, tick rate, CPU/memory budget and required block-query hooks; a prototype never exceeds the budget in a benchmark.
+  - Deps: 7.5, 7.11, 7.12, §6 block queries and tickable chunks.
+- [ ] 7.19 Advancements and statistics. Emit `advancements` 0x85 and `statistics` 0x03 from server-side counters, persisted through §5 player data.
+  - AC: late joiners receive completed advancements, counters survive reconnect, unknown criteria are ignored, and NBT payloads round-trip in tests.
+  - Deps: 7.1, §5 player data storage.
+- [ ] 7.20 Map data. Build `map` 0x34 packets and NBT map data plus matching item components.
+  - AC: map item in 7.6 renders in a vanilla client, updates are incremental and bounded, and data loads from §5 without panics on corrupt files.
+  - Deps: 7.6, NBT codec, §5 persistence.
+- [?] 7.21 Redstone/block entity behavior. Research 26.3 `tile_entity_data` 0x06, `block_action` 0x07 and `block_change` 0x08 semantics and a cheap scheduler; scope an MVP subset before implementation.
+  - AC: research note identifies supported block entities, update ordering and save format; prototype stays inside the tick budget and survives chunk unload/save.
+  - Deps: 7.7/7.8, §6 chunk storage, tickable chunks and §5 persistence.
+- [ ] 7.22 Vehicle and riding state. Handle `vehicle_move` 0x22, `steer_boat` 0x23 and clientbound `set_passengers` 0x6d/`move_minecart` 0x38/`vehicle_move` 0x3a with validated passenger links.
+  - AC: enter/exit updates all viewers, passenger movement cannot teleport others, invalid passenger ids are rejected, and a two-client ride test passes.
+  - Deps: 7.5, 7.11, 7.12, 7.2.
+
+### Dependency order and shared acceptance criteria
+
+- MVP critical path: 7.1 → 7.5 → 7.6 → 7.7/7.8 → 7.9 → 7.15. Inventory (7.6) lands before item use/placement (7.8), drops (7.7), potions/enchantments (7.14) and combat (7.15); entity ids (7.5) and validated position (7.2) before any interaction; health (7.9) before combat and respawn.
+- Cross-section inputs: §6 supplies block read/write, spawn/dimension and chunk-visibility APIs; §5 supplies player-data persistence for 7.6/7.19/7.20; §9 supplies commands/permissions for 7.10/7.16/7.17; §4 owns the Rust smoke harness. 7.3 is independent but gates cosmetic filtering in 7.13.
+- Every new serverbound id is a named constant in `axion-protocol`, checked against `data/26.3/protocol.json`; parsers consume exactly the schema and fail with a clean disconnect, never a panic.
+- Every new clientbound packet has a builder plus a `Cursor` round-trip unit test; registry ids use `registry_index` instead of hard-coded numbers.
+- Per-player state stays on `Connection`/core structs behind the existing locks; gameplay mutations go through `EventRegistry` and honour cancellation; no new threads or crates.
+- MVP exit: a Rust-only two-synthetic-client smoke run joins, exchanges settings, moves, chats, breaks and places a block, changes inventory, takes damage, dies and respawns on stock 26.3 protocol 777 without client disconnect errors or server panics.
 
 ---
 
@@ -209,26 +325,74 @@ Owner: gameplay agent
 
 Owner: plugins agent
 
-- [x] Stable C ABI descriptor and lifecycle.
-- [x] Event registration and cancellation.
-- [x] Packet payload replacement events.
-- [x] Example hello and event plugins.
-- [ ] ABI version negotiation and capability flags.
-- [ ] Safe string/byte slice helpers across FFI.
-- [ ] Plugin dependency declarations and load ordering.
-- [ ] Plugin reload support.
-- [ ] Per-plugin data directories.
-- [ ] Plugin permission scopes.
-- [ ] Plugin error isolation and panic containment.
-- [ ] Plugin tick/event timeouts.
-- [ ] In-process Rust plugin API improvements.
-- [ ] Scheduled task API.
-- [ ] Scheduler with sync/async split.
-- [ ] Plugin-to-plugin messaging.
-- [ ] Configuration API for plugins.
-- [ ] Storage API for plugins.
-- [ ] Command registration API.
-- [ ] Event catalogue documentation.
+ABI guardrail: `AXION_ABI_VERSION == 1` is frozen (struct sizes/offsets pinned in `axion-api/src/abi.rs`). All work below must be additive: new capability bits, new event ids/field ids, sidecar manifests, and `AxionHostApiV1::get_api` extensions. Never resize/reorder `AxionStr`, `AxionBytes`, `AxionEventContext`, `AxionHostApiV1`, or `AxionPluginV1`, and never mutate an existing event payload layout. Items marked **ABI v2** are the only exceptions.
+
+### Implemented baseline — keep stable
+
+- [x] Stable C ABI descriptor and lifecycle — `AxionPluginV1`/`export_plugin!` in `axion-api`, `dlopen(RTLD_NOW | RTLD_LOCAL)` loader in `axion-core/src/plugins.rs`.
+- [x] Event registration and cancellation — `EventRegistry` priority order, `EventControl`, `host_subscribe`/`host_unsubscribe`.
+- [x] Packet payload replacement events — `EVENT_PACKET_INBOUND`/`EVENT_PACKET_OUTBOUND` with `FIELD_PACKET_PAYLOAD`; bridge captures replacements per handler.
+- [x] Example hello and event plugins — `examples/hello-plugin` (macro) and `examples/event-plugin` (raw host table).
+
+### MVP / P0 — before the server can be called plugin-capable
+
+- [ ] **P0 · ABI version negotiation and capability flags.** Validate descriptor `struct_size`/`version`/`min_host_abi`/`flags`; advertise only implemented `AXION_CAP_*` bits; consume `get_api` instead of returning `AXION_UNSUPPORTED` for everything.
+  - Acceptance: a descriptor with `min_host_abi > 1` or unknown required `flags` is rejected with a named log line before `on_load`; `host_capabilities()` returns the exact implemented bitmask (`AXION_CAP_PLAYER_API` stays clear until the player API lands); plugins check the bit before calling optional host functions and degrade cleanly; unit tests cover version mismatch, unknown flag, and `get_api` unknown name/version returning `AXION_UNSUPPORTED`.
+  - ABI: v1-safe — new bits/constants are additive; no struct changes.
+- [ ] **P0 · Safe string/byte slice helpers across FFI.** Harden `axion-api/src/util.rs` and the host-side conversions in `plugins.rs`.
+  - Acceptance: checked helpers reject null-with-nonzero-length, lengths above `isize::MAX`, and invalid UTF-8 with an explicit status instead of silently returning `""`; existing `str_from_axion` keeps its v1 behavior; unit tests cover empty/null/oversized/invalid-UTF-8 slices and confirm no pointer is retained past the callback; `AxionStr`/`AxionBytes` layout unchanged.
+- [ ] **P0 · Plugin error isolation and panic containment.** Contain failures per handler/plugin instead of taking down the server.
+  - Acceptance: `EventRegistry::dispatch` wraps native handlers in `catch_unwind`, logs `plugin_id + event_id`, keeps dispatching later handlers, and disables a plugin after a configurable failure budget; `export_plugin!` entry points catch Rust panics and return `AXION_ERR`; workspace release profile uses `panic = "unwind"` (or containment is explicitly limited to pre-validation and status codes under `panic = "abort"`); FFI bridge validates context size/version/magic/host pointer/field id before every call; regression test with a panicking native plugin and a panicking `export_plugin!` callback.
+  - ABI: v1 can require "no unwind across the FFI boundary" and status codes, but cannot contain a foreign panic that unwinds through the host; that needs **ABI v2** (explicit error contract/thread affinity) or process isolation.
+- [ ] **P0 · Plugin permission scopes.** Host-enforced capability grant per plugin id, distinct from player permission nodes in §9.
+  - Acceptance: scopes (`event.subscribe`, `packet.intercept`, `player_api`, `commands.<name>`, `storage.<namespace>`, `data_dir.<namespace>`) are declared in config/manifest, never self-granted by a plugin; every host service and command registration checks the caller's plugin handle; denial returns `AXION_UNSUPPORTED`/`false` (never fake success); test that a plugin without `player_api` cannot resolve/send/disconnect even after `AXION_CAP_PLAYER_API` is advertised, and that disabling a plugin revokes all its scopes.
+  - ABI: v1-safe when scopes live in sidecar config and are checked by the host; adding a scope field to `AxionPluginV1` requires **ABI v2**.
+- [ ] **P0 · Command registration API for plugins.** Bridge §9's dispatcher without giving plugins raw console access.
+  - Acceptance: `PluginContext::commands()` (Rust) and `get_api("axion.commands.v1")` (C) register `(namespace, name, permission_node, handler)`; handlers receive source (`Player(handle)`/`Console`), parsed args, and raw input, and return a typed result/status; duplicate or unnamespaced built-in names are rejected; all registrations are removed on `on_disable`; §9 checks permissions before invoking handlers; example plugin registers `/helloplugin` and passes a smoke test from both console and chat.
+  - ABI: v1-safe via `get_api` with borrowed strings/handles. New command/suggestion C events may be added as new ids + new `#[repr(C)]` structs; changing `AxionEventContext` would be **ABI v2**.
+- [ ] **P0 · Event catalogue documentation.** Make the frozen contract reviewable by plugin authors.
+  - Acceptance: table lists every `EVENT_*` id and `PK_*` kind from `axion-api/src/lib.rs`, each `#[repr(C)]` payload, field-id matrix matching `field_allowed`, cancellation semantics (join rejects, chat suppresses, last field write wins), priority/registration order, and thread affinity implied by `AXION_CAP_MULTI_THREAD_DISPATCH`; ids are documented as append-only (retired ids are reserved, never reused); a Rust test/check in CI flags any public event/packet constant missing from the table.
+- [ ] **P0 · Rustdoc API reference.** Generate the Rust plugin and embedding API reference from Rustdoc comments, not from a parallel hand-written document.
+  - Acceptance: `cargo doc --no-deps --workspace` succeeds with no broken intra-doc links; every public type/function in `axion-api`, `axion-core`, and `axion-protocol` has a `///` comment; key plugin usage examples are doc tests; `PLUGINS.md` links to the generated Rustdoc output instead of duplicating signatures.
+
+### MVP / P1 — first hardening and ergonomics pass
+
+- [ ] **P1 · ABI negotiation follow-through for the player API.** Advertise and implement `AXION_CAP_PLAYER_API` without losing v1 compatibility.
+  - Acceptance: a v1 `get_api("axion.player.v1")` interface provides `player_name`, `send_message`, `disconnect`, and UUID/position lookup using borrowed strings and handles; `HostServices` in `export.rs` stops returning hard-coded defaults when the capability is present; `event-plugin` logs a name resolved through the API; when the capability is absent, all calls return `AXION_UNSUPPORTED`.
+  - ABI: v1-safe through `get_api`; no change to `AxionHostApiV1` fields.
+- [ ] **P1 · Per-plugin data directories.** Isolated, sanitized storage roots keyed by plugin id.
+  - Acceptance: default root `plugin-data/<id>/` (configurable), id restricted to `[a-z0-9_.-]` with no separators or `..`, directories created `0700` on Unix; config/storage APIs cannot escape the root; layout coordinated with §5 but API owned here; test rejects traversal ids and verifies two plugins cannot read each other's namespace.
+- [ ] **P1 · Configuration API for plugins.** Typed, namespaced settings with safe reload behavior.
+  - Acceptance: get/set for string/int/bool with schema version and validation callback; values live under the plugin data dir and are written atomically; reload either re-runs `on_enable` hooks or reports "restart required" (no silent half-applied state); `AXION_BUFFER_TOO_SMALL`/`AXION_INVALID_ARG` used for undersized C buffers; unit tests for invalid values and atomic write failure.
+- [ ] **P1 · Storage API for plugins.** Bounded key/value and blob storage behind `get_api`, not raw filesystem paths.
+  - Acceptance: keys namespaced by plugin id, default quotas (e.g. 1 MiB config / 16 MiB blobs, configurable), atomic writes with temp-file + rename, corrupt-file recovery to `.bak`, explicit `AXION_ERR` on quota violation, and all handles canceled on plugin disable; test crash/rename failure and quota enforcement.
+- [ ] **P1 · In-process Rust plugin API improvements.** Ergonomic extensions that do not break existing implementors.
+  - Acceptance: `PluginContext` gains `config()`, `storage()`, `scheduler()`, `commands()`, `permissions()`, and `plugins()` accessors via default methods/new traits with blanket impls; `NoopServices` and `()` stay usable; existing example plugins compile unchanged; a native example uses scheduler + config + a command; no ABI types touched.
+- [ ] **P1 · Scheduled task API.** Build on the existing one-shot `host.schedule`/`cancel_task` path.
+  - Acceptance: Rust `Scheduler::after_ticks`/`every_ticks`/`cancel` with owner tagging, deterministic ordering by `(due_tick, plugin_id, task_id)`, bounded due queue, and cancellation on disable/shutdown with no callback after teardown; C repeating tasks exposed through `get_api("axion.scheduler.v1")` rather than new host-table fields; test two plugins scheduling tasks and one being disabled mid-queue.
+- [ ] **P1 · Plugin dependency declarations and load ordering.** Deterministic load plan before any `on_load` runs.
+  - Acceptance: sidecar manifest declares `depends = ["id@^1.0"]`, `optional-deps`, `load-after`, and `conflicts`; loader builds a DAG, rejects cycles/missing/incompatible versions with actionable errors, and enables plugins in topological order with path/name as tie-breaker; failure of a dependency prevents dependents from enabling; tests cover diamond dependency, cycle, and optional missing dep.
+  - ABI: v1-safe via sidecar manifests; embedding dependency metadata in `AxionPluginV1` requires **ABI v2**.
+- [ ] **P1 · Plugin-to-plugin messaging.** Namespaced channels with backpressure and clear lifetimes.
+  - Acceptance: Rust typed channels and C byte-message `get_api("axion.messaging.v1")`; bounded queues with documented drop-oldest behavior and a counter for drops; sender/recipient namespaced by plugin id; messages never cross server instances (current weak `HostState`/thread-local host guard); endpoints unsubscribed on disable; two-plugin example passes.
+- [ ] **P1 · Plugin reload support (soft reload in v1).** Lifecycle restart without breaking the "no `dlclose`" rule.
+  - Acceptance: native plugins can be disabled, dropped, and reloaded with exactly one live subscription/task/command set; `cdylib` plugins may be disabled/re-enabled in place but statics may persist and the docs must say "hard reload requires restart"; no second `on_load` without matching `on_unload`; test that a soft reload does not duplicate handlers or stale handles.
+  - ABI: full hot swap with `dlclose`, destructor ordering, and symbol re-resolution requires **ABI v2** (as noted in `PLUGINS.md`).
+
+### Follow-up / P2
+
+- [ ] **P2 · Plugin tick/event timeouts.** Cooperative budgets now, preemption later.
+  - Acceptance: per-event and per-tick budgets from config, measured with `Instant`; slow handlers logged with plugin id and event id, plugin marked unhealthy after repeated overruns, and `EventControl::deadline_ns()` available for cooperative bail-out; test with a sleeping native handler. A blocking foreign callback cannot be interrupted in-process; forced preemption requires worker/process isolation and an **ABI v2** thread-affinity/error contract.
+- [ ] **P2 · Scheduler with sync/async split.** Separate main-tick work from bounded worker work.
+  - Acceptance: `Scheduler::sync()` runs on the tick thread, `Scheduler::worker()` on a bounded Rust thread pool; new `AXION_CAP_ASYNC_TASKS` bit advertised only when the pool exists; worker callbacks require `Send` userdata in Rust and documented ownership in C; cancellation is idempotent with defined "already dequeued" race; test that worker tasks never run on the tick thread and that shutdown drains them.
+  - ABI: v1-safe via capability bit + `get_api`; changing `AxionTaskCallback` or `AxionEventContext` requires **ABI v2**.
+
+### Requires ABI v2 — do not mutate v1 to implement
+
+- [ ] **ABI v2 · Hard dynamic plugin reload/unload.** Explicit `dlclose`, destructor order, and thread-affinity guarantees before libraries are unloaded; all live subscriptions, tasks, commands, and borrowed pointers must be provably dead first.
+- [ ] **ABI v2 · Any frozen-struct change.** Adding fields to `AxionStr`, `AxionBytes`, `AxionEventContext`, `AxionHostApiV1`, or `AxionPluginV1` (including mandatory dependency/permission/data-dir fields) — use sidecar manifests and `get_api` in v1 instead.
+- [ ] **ABI v2 · Owned/async payloads that outlive a call.** Requires explicit ownership/lifetime flags in the ABI; v1 pointers are borrowed for the call only.
+- [ ] **ABI v2 · Preemptive containment of foreign callbacks.** Requires a callback contract that permits host-side cancellation or process isolation; v1 `extern "C"` callbacks are synchronous and trusted not to block or unwind.
 
 ---
 
@@ -236,17 +400,44 @@ Owner: plugins agent
 
 Owner: plugins agent
 
-- [ ] Built-in command dispatcher.
-- [ ] Argument parsing and suggestions.
-- [ ] `/help`, `/stop`, `/say`, `/list`, `/tp`, `/give`, `/gamemode`, `/kick`, `/ban`.
-- [ ] Permission groups and inheritance.
-- [ ] Operator JSON storage.
-- [ ] Command cooldowns and rate limits.
-- [ ] Command aliases.
-- [ ] Console command parity.
-- [ ] Remote admin API research.
-- [ ] Audit log for privileged actions.
-- [ ] Localization framework.
+Scope: this section owns the host-side dispatcher, permission model, and admin commands. Plugin-side registration is §8. No §9 item changes frozen v1 ABI structs: keep command state in Rust and expose it to C plugins through `get_api("axion.commands.v1")`. If C plugins ever need command/suggestion events, add new event ids and new `#[repr(C)]` structs (additive); only changing `AxionEventContext` or `AxionHostApiV1` would force **ABI v2**.
+
+Current state: console recognizes only `stop` and `tps`; chat is plain broadcast and serverbound chat-command packet `0x07` is ignored. There is no dispatcher, permission check, or audit path yet.
+
+### MVP / P0
+
+- [ ] **P0 · Built-in command dispatcher.** Single `CommandRegistry` shared by console and players.
+  - Acceptance: input is trimmed, optional leading `/` removed, and resolved against built-ins plus §8 plugin commands; unknown commands return a consistent "Unknown command" message to the sender; every execution goes through one permission check before any side effect; `CommandSource` is `Console | Player(handle)`; unit tests cover empty input, leading slash, duplicate names, and permission denial.
+- [ ] **P0 · Permission groups and inheritance.** Host-enforced node model used by every command and plugin scope check.
+  - Acceptance: nodes `axion.command.<name>` and `axion.plugin.<id>.<cap>`; `permissions.json` defines `default`, `groups`, `users` with cycle detection and explicit-deny-overrides-allow; console is root by default; missing node denies; plugin handlers cannot grant nodes to themselves; test inherited allow, explicit deny, cycle rejection, and console vs player.
+- [ ] **P0 · Operator JSON storage.** `ops.json` is loaded at startup and consumed by the permission model.
+  - Acceptance: versioned JSON keyed by player UUID with cached name and level→preset mapping; atomic writes, `0600` on Unix, corrupt/missing file recovers from `.bak` with a warning; file permissions/ownership requirements coordinated with §3 (security owner); `/op`/`/deop` are follow-up writers, never client-supplied identity; test offline-mode UUID derivation and rename handling.
+- [ ] **P0 · `/help`, `/stop`, `/say`, `/list`, `/kick`.** First commands that need no gameplay systems beyond current chat/connection APIs.
+  - Acceptance: `/help [command]` lists only commands visible to sender; `/stop` requires `axion.command.stop` and calls the existing graceful shutdown path; `/say` broadcasts as server via system chat and is audit logged; `/list` shows online players; `/kick <target> [reason]` uses `SharedState::disconnect_player` with sanitized reason; all five work from console and chat with permission-filtered output.
+- [ ] **P0 · Console command parity.** Console and players hit the same dispatcher.
+  - Acceptance: every built-in command is callable from `CommandSource::Console`; player-only commands fail with a clear console message; console-only commands are denied from chat; output routed to console log or player system chat; smoke test executes the P0 set from both sources.
+- [ ] **P0 · Audit log for privileged actions.** Durable record of permission-relevant operations.
+  - Acceptance: append-only structured entries with timestamp, source, uuid/name, command, args (secret-like args redacted), permission decision, and result; `stop`, `say`, `kick`, `ban`, `op`, and plugin command invocations are logged; failed permission attempts are logged; rotation/log destination coordinated with §10 but event schema owned here; test that redaction works and a failed write is reported.
+
+### MVP / P1
+
+- [ ] **P1 · Argument parsing and suggestions.** Typed, bounded, permission-filtered arguments.
+  - Acceptance: parser supports quoted strings/escapes, player name/UUID/prefix selector, bounded int/float, enum, and greedy message; malformed/UTF-8 input yields a usage error, never a disconnect; suggestions use the 26.3 suggestion packet ids verified against `data/26.3/`, are permission-filtered, rate-limited, and do not execute commands; unit tests for quoting, out-of-range numbers, and suggestion ordering.
+- [ ] **P1 · `/tp`, `/give`, `/gamemode` with explicit capability gating.** Command surface now, behavior when gameplay APIs exist.
+  - Acceptance: MVP parses and permission-checks arguments and validates item/gamemode names against vendored registries; if §6/§7 movement, inventory, or game-mode APIs are absent, return "not available yet" without changing state; follow-up implements real behavior against those APIs; tests cover valid/invalid ids and the unsupported path.
+- [ ] **P1 · `/ban` and unban with persistent ban store.** Identity-based moderation independent of online state.
+  - Acceptance: `bans.json` stores UUID (with name cache) and reason, written atomically with `0600`; banned UUIDs are rejected at login before `EVENT_PLAYER_JOIN`; `/unban <target>` removes entries; aliases cannot bypass; audit logged; test ban→rejoin rejection→unban→rejoin in offline mode.
+- [ ] **P1 · Command cooldowns and rate limits.** Abuse control per source and command.
+  - Acceptance: per-`source + command-node` cooldowns and a global command rate limit from config; permission check runs before per-command cooldown so denied attempts do not consume that budget; the global rate limit still applies to all requests to prevent probing; `axion.cooldown.bypass` skips cooldown only; suggestions share the rate limiter; test two players, console exemption policy, and reset on disconnect.
+- [ ] **P1 · Command aliases.** Namespaced shortcuts that cannot escalate permissions.
+  - Acceptance: alias file maps alias → canonical command + prebound args; plugin aliases prefixed with plugin id; cycle detection and conflict rejection at registration; permission is checked on the expanded command, not the alias; `/help` shows canonical name; test alias with prebound args and alias-to-denied-command.
+
+### Follow-up / P2
+
+- [ ] **P2 · Remote admin API research.** Design only; no listener in MVP.
+  - Acceptance: written threat model comparing vanilla RCON, authenticated local Unix socket, and TLS-authenticated TCP; defines permission mapping, rate limiting, audit integration, secret rotation, and failure messages; explicitly does not reuse the plugin ABI or accept plaintext credentials; reviewed by security owner before any code.
+- [ ] **P2 · Localization framework.** Message keys instead of hard-coded English.
+  - Acceptance: dispatcher and built-ins emit keys (e.g. `command.unknown`, `command.kick.reason`) with `en_us` fallback; per-player locale read from client settings when §7 exposes it; plugin translations namespaced by plugin id; switching locale changes command feedback and missing keys fall back; test missing key and plugin namespace collision.
 
 ---
 
@@ -254,19 +445,32 @@ Owner: plugins agent
 
 Owner: ops agent
 
-- [x] Basic timestamped log output.
-- [ ] Log levels configurable at runtime.
-- [ ] Structured JSON logging option.
-- [ ] Metrics endpoint or file output.
-- [ ] Metrics: tick time, players, packets in/out, bytes in/out, chunks loaded.
-- [ ] Health checks.
-- [ ] Crash reports with minimal environment details.
-- [ ] Startup/shutdown timing breakdown.
-- [ ] Profiling hooks.
-- [ ] Rotating logs.
-- [ ] Console color handling.
-- [ ] Configurable log destinations.
-- [ ] Error codes for common startup failures.
+Baseline: `SharedState::log` in `axion-core/src/state.rs` is an unconditional `println!("[{secs}] [{label}] {msg}")` with hard-coded levels; the console thread knows only `stop`/`tps`; there is no filtering, metrics, health, rotation or crash handling. Sinks live in `axion-core` with `std` + `libc` FFI (`isatty`, `gmtime_r`) only — no logging or metrics crates.
+
+**MVP / P0:**
+
+- [x] **P0.0 Basic timestamped log output** (existing `SharedState::log`; evolves through P0.1–P0.3).
+- [ ] **P0.1 Log levels configurable at runtime.** Add `LogLevel` (error/warn/info/debug/trace), `log-level` (default info) and a `log <level>` console command (§1/§9); map current 0/1/2/3+ call sites to levels and tag plugin-originated lines with `plugin=<id>`; gate `format!` behind a cheap level check so disabled levels allocate nothing.
+  - **AC:** debug lines are absent by default and appear after `log debug`; changes take effect without restart; no message formatting occurs when the level is disabled (counting-allocator test).
+- [ ] **P0.2 Structured JSON logging option.** `log-format = text|json`; hand-written JSON escaping (quotes, backslashes, control characters, invalid UTF-8); fields `ts` (UTC RFC 3339 via `gmtime_r`), `level`, `thread`, `msg`, `version`, optional `player`/`plugin`; apply §3 redaction to tokens, secrets and auth URLs.
+  - **AC:** every emitted line parses as exactly one JSON object; plugin strings containing newlines/quotes stay on one line; no known secret field ever appears; escaping unit tests pass.
+- [ ] **P0.3 Configurable log destinations and rotating logs.** Sink enum for stdout/stderr/file (`log-file`, `log-max-bytes`, `log-keep`); size-based rotation under one mutex using §5's atomic-write helper; `isatty` FFI for `color = auto|always|never`, with ANSI never written to files or redirected output.
+  - **AC:** hitting the size limit produces `log.1`, `log.2`, ... capped at `log-keep`; concurrent writers lose no lines; redirected output contains no escape codes; reopen-on-reload works.
+- [ ] **P0.4 Metrics file output and core counters.** Atomically incremented counters in `SharedState` at existing instrumentation points (accept, read/write, tick, save, auth); every 100 ticks write `logs/metrics.txt` (Prometheus-style text) via §5 atomic rename: `axion_tick_time_ns{sum,count,max}`, `axion_players`, `axion_packets_in_total`, `axion_packets_out_total`, `axion_bytes_in_total`, `axion_bytes_out_total`, `axion_chunks_loaded`, `axion_saves_total`, `axion_auth_failures_total`, `axion_uptime_ms`.
+  - **AC:** the file exists within 100 ticks of boot; counters are monotonic and match a scripted 10-client session; counting per-packet updates adds no allocations.
+- [ ] **P0.5 Health checks.** Derive status from `running`, tick age (`Instant` refreshed each tick), last successful save age, plugin failure count and listener state; write `logs/health.txt` (`ok` or `degraded: <reason>`) on the metrics cadence and expose `health` on the console.
+  - **AC:** a stalled tick marks degraded within 5 missed ticks and recovers automatically; the degraded reason is present; MVP health checks open no socket.
+- [ ] **P0.6 Startup/shutdown timing breakdown and error codes.** Time config load/validation, plugin load, registry parse, bind, first tick, player disconnect and plugin shutdown; log one INFO summary; stable `axion-server` exit codes: 0 ok, 2 config invalid, 3 bind failure, 4 fatal plugin load, 5 corrupt data, 6 smoke/gate failure.
+  - **AC:** the summary lists every phase actually executed with ms values; each failure class exits with its documented code; failure-injection tests assert the codes.
+- [ ] **P0.7 Crash reports with minimal environment details.** Install `std::panic::set_hook` in `axion-server` to write `crash-<unix-ms>.txt` (0600, §5 helper) with version/protocol, OS/arch, build-time rustc version constant, tick, player count and a bounded ring buffer of the last 100 log lines; omit secrets and addresses unless `RUST_BACKTRACE` is set (release uses `panic = "abort"`, so no unwinding is assumed).
+  - **AC:** an induced panic produces a complete report and nonzero exit; no token, secret or session URL appears; a report-write failure cannot panic recursively.
+
+**Follow-up / P1–P2:**
+
+- [ ] **P1.1 Metrics endpoint.** Loopback-only `TcpListener` on a named `axion-metrics` thread serving `/metrics` and `/health` from the same in-memory values; bounded request line, 1 MiB response cap, optional token from config; no HTTP framework.
+  - **AC:** `/metrics` matches `metrics.txt`; oversized/malformed requests close without panic; a non-loopback bind requires explicit opt-in.
+- [ ] **P1.2 Profiling hooks.** Optional per-phase tick timers (events, plugins, keep-alive, broadcast) exported as extra metrics and as sampled spans for plugins; disabled by default via `profile = true`.
+  - **AC:** recorded phase times sum to no more than wall tick time; enabling profiling does not change gameplay behaviour; overhead stays below 1% when enabled and is zero when off.
 
 ---
 
@@ -274,20 +478,42 @@ Owner: ops agent
 
 Owner: ops agent
 
-- [x] Dependency-free Rust workspace.
-- [ ] Zero-copy packet parsing where practical.
-- [ ] Pooled buffers for hot packet paths.
-- [ ] Per-client compression state reuse.
-- [ ] Avoid allocations in tick loop.
-- [ ] Benchmark suite and regression tracking.
-- [ ] flamegraph/profiling workflow using Rust tooling only.
-- [ ] Chunk cache tuning.
-- [ ] Entity spatial index.
-- [ ] Tick batching for static entities.
-- [ ] Bounded task queues.
-- [ ] Memory leak checks for plugin loads.
-- [ ] Release profile tuning: LTO, codegen units, panic strategy.
-- [ ] Load test harness with synthetic clients.
+Baseline: the workspace is dependency-free, and `[profile.release]` already sets `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`. Current hot paths allocate: `FrameDecoder::next_frame` returns an owned `Vec`, `write_frame`/`frame_packet_compressed` build fresh frames, `SharedState::broadcast` clones the body per player, `players()` clones the whole Vec, and the tick loop calls `format!` while logging. Measure first; all fixes stay in `std` + zlib/`libc` FFI.
+
+**MVP / P0:**
+
+- [x] **P0.0 Dependency-free Rust workspace** (keep; every item below must preserve it).
+- [ ] **P0.1 Benchmark suite and regression tracking (do first).** Rust `axion-bench` binary: status-ping burst, N-client login/chat/movement workload, tick p50/p99/max via `Instant`, RSS from `/proc/self/statm`, allocation counts via a test-only global allocator; store results with rustc version, commit hash and host info under `bench/results/`; fail on p99 tick regression > 10% against the committed baseline.
+  - **AC:** two runs on one host agree within 10%; a baseline is produced from this commit; §4's Cargo-only CI can consume it.
+- [ ] **P0.2 Avoid allocations in the tick loop.** Iterate players under one `RwLockReadGuard` instead of cloning the Vec; build broadcast bodies once and pass `&[u8]` through `send`; gate `format!` behind §10's level check; reuse a scratch `Vec` in `Server`.
+  - **AC:** zero heap allocations per empty tick (counting-allocator test); 50-player tick p99 < 2 ms on the benchmark host; keep-alive/chat behaviour unchanged.
+- [ ] **P0.3 Zero-copy packet parsing where practical.** Let `FrameDecoder` expose borrowed `&[u8]` frames and parse with `Cursor` without `to_vec()`; retain owned copies only when a plugin intercept needs them (§8).
+  - **AC:** status ping, keep-alive ack and position updates complete with no packet-body copy; tests prove borrowed cursors cannot outlive the frame buffer.
+- [ ] **P0.4 Pooled buffers for hot packet paths.** Per-connection reusable read and frame-scratch buffers plus a byte-bounded global pool (`pool-max-bytes`) returned on drop; remove per-packet `vec![0; N]` from `read_packet`.
+  - **AC:** 10k packets produce < 1k allocations in the counting allocator; the pool never exceeds its byte cap; no stale bytes leak between connections.
+- [ ] **P0.5 Per-client compression state reuse.** Replace one-shot `compress2`/`uncompress` with zlib `deflateInit2_`/`inflateInit2_` streams held in `Connection`, reused per frame and ended in `Drop` (`deflateEnd`/`inflateEnd`); preserve `MAX_FRAME_LEN` and threshold semantics; add `compression-level` 0..9.
+  - **AC:** byte-for-byte parity with current `frame_packet_compressed` at threshold boundaries; no zlib state leak over 10k frames; per-connection memory stays under a documented cap.
+- [ ] **P0.6 Bounded task queues and accept-loop fairness.** Cap concurrent connections (`max-connections`) and plugin tasks (`max-tasks`) via `sync_channel`/fixed scheduler tables; temporarily stop accepting when full and answer status with "server full"; keep named, capped client threads.
+  - **AC:** 1000 rapid connects cause no OOM or tick stall; excess clients get a clean "server full" response; thread count stays bounded and fairness is asserted by test.
+- [ ] **P0.7 Release profile tuning (verify, then adjust).** Keep `panic = "abort"`, `strip = true`, `codegen-units = 1`; evaluate `lto = "fat"`, `debug = 0`, `incremental = false`; record binary size, cold start and benchmark deltas without breaking §10 crash reports.
+  - **AC:** release builds with `--locked --offline`; size/startup/timing changes are documented and within budget; no debug sections in the shipped binary.
+- [ ] **P0.8 Load test harness with synthetic clients.** Rust `axion-loadgen` binary using `axion-protocol` framing: configurable client count, ramp rate, chat/movement rate and keep-alive responses; reports connect success, disconnect reasons and tick/bytes stats feeding §10 metrics.
+  - **AC:** 50 synthetic clients complete login + 60 s of traffic with zero unexpected disconnects; no external crates; results reproduce from a checked-in config.
+
+**Follow-up / P1–P2:**
+
+- [ ] **P1.1 Chunk cache tuning.** Shared template for identical empty spawn chunks plus a byte-bounded LRU (`chunk-cache-chunks`, `chunk-cache-bytes`) with deterministic eviction; expose hit/miss counters to §10.
+  - **AC:** 50 joins do not rebuild 50 identical chunk payloads; eviction never exceeds the byte cap; hit rate is visible in metrics.
+- [ ] **P1.2 Entity spatial index.** Spatial hash grid for entity/player visibility once §7 exposes entity positions; replace the current O(n²) `for other in players()` broadcast with a query by view position.
+  - **AC:** 100 moving players cost O(k) per player where k is neighbours; no stale entries on disconnect; benchmark shows reduced CPU at scale.
+- [ ] **P1.3 Memory leak checks for plugin loads.** RSS sampling over repeated native-plugin register/reload cycles (§8) plus dlopen/dlclose handle accounting; warn when RSS grows > 5% over baseline after idle cycles.
+  - **AC:** 100 reload cycles stay within the RSS budget; no leaked host handles; the report is included in benchmark artifacts.
+- [ ] **P1.4 flamegraph/profiling workflow using Rust tooling only.** Rust sampling hook (libc `sigaction(SIGPROF)` + `backtrace`) writes folded stacks; a companion Rust binary renders SVG; no `flamegraph.pl`, Python or JS; sample rate configurable, default off.
+  - **AC:** a 60 s benchmark produces an openable SVG flamegraph; disabled mode adds < 1% overhead; no interpreted tooling enters the project tree.
+- [ ] **P2.1 Tick batching for static entities.** Batch updates for sleeping/static entities onto a slower cadence once §7 has entity flags.
+  - **AC:** no visible desync in the Rust smoke test and a measured tick-time reduction.
+- [ ] **P2.2 Batched writes via libc `writev`/`sendmmsg`.** Coalesce headers and bodies for broadcasts.
+  - **AC:** fewer syscalls per 100-player broadcast with no partial-frame corruption.
 
 ---
 
@@ -295,16 +521,18 @@ Owner: ops agent
 
 Owner: primary agent
 
+Compatibility rule: protocol 777 / 26.3 is the only supported version until a versioned codec is added.
+
 - [x] 26.3 protocol constant and vendored data.
-- [ ] Version manifest checker using Rust/libcurl.
-- [ ] Upgrade checklist for new Minecraft versions.
-- [ ] Generator update workflow for new protocol JSON.
-- [ ] Backward-compatible config migrations.
-- [ ] Plugin ABI compatibility policy.
-- [ ] Data format versioning.
-- [ ] Client protocol mismatch messaging.
-- [ ] Optional multi-version support research.
-- [ ] Java edition feature parity matrix.
+- [ ] Version manifest checker using Rust/libcurl. Criteria: checks Mojang's manifest over HTTPS and reports available latest release/snapshot without adding crates.
+- [ ] Upgrade checklist for new Minecraft versions. Criteria: lists protocol JSON capture, generator run, packet-id diff, registry diff, NBT diff, and smoke test.
+- [ ] Generator update workflow for new protocol JSON. Criteria: Rust generator is deterministic and byte-identical on repeat runs.
+- [ ] Backward-compatible config migrations. Criteria: unknown old keys are migrated or rejected with an actionable error.
+- [ ] Plugin ABI compatibility policy. Criteria: ABI v1 remains frozen; breaking changes require a new ABI header/version.
+- [ ] Data format versioning. Criteria: registry blobs and world saves carry a format version.
+- [ ] Client protocol mismatch messaging. Criteria: unsupported versions get a readable disconnect reason.
+- [ ] Optional multi-version support research. Criteria: design document explains codec selection and registry loading per version.
+- [ ] Java edition feature parity matrix. Criteria: tracks implemented features against vanilla 26.3.
 
 ---
 
@@ -312,13 +540,15 @@ Owner: primary agent
 
 Owner: docs agent
 
-Policy: Rust and low-level C only. Docs must not present Python or other interpreted tooling as supported; system C libraries used through Rust FFI (zlib, OpenSSL `libcrypto`, libcurl) are supported and documented as link dependencies.
+Policy: Rust and low-level C only. Docs must not present Python or other interpreted tooling as supported; system C libraries used through Rust FFI (zlib, OpenSSL `libcrypto`, libcurl) are supported and documented as link dependencies. Public Rust APIs are documented with Rustdoc and validated with `cargo doc --no-deps --workspace`.
 
 - [x] README, PROTOCOL, ARCHITECTURE, PLUGINS docs exist.
 - [x] Document encryption, compression, and online-mode authentication.
   - Accept: README lists `encryption`, `compression-threshold` (`-1` disables, default `256`) and `online-mode` (forces encryption), plus system library requirements.
   - Accept: PROTOCOL specifies the login wire order, encrypted/compressed framing, offline UUID derivation, and Mojang profile properties in Login Success.
   - Accept: ARCHITECTURE describes the per-connection cipher, compression threshold, Mojang auth module, and lazily generated shared RSA key.
+- [ ] Rustdoc API reference.
+  - Accept: `cargo doc --no-deps --workspace` succeeds, public API items carry `///` docs, and the docs index is linked from the README/PLUGINS guide.
 - [ ] Contributor guide.
   - Accept: explains the crate layout, `cargo test --workspace`, `cargo build --release --workspace`, and the Rust/C-only tooling policy with no interpreted commands.
 - [ ] Build instructions with no crates.io dependency.
@@ -346,15 +576,35 @@ Policy: Rust and low-level C only. Docs must not present Python or other interpr
 
 Owner: primary agent
 
-- [ ] Version constant surfaced in status and logs.
-- [ ] Reproducible release build instructions.
-- [ ] Changelog generation from commits.
-- [ ] Binary packaging layout.
-- [ ] License/NOTICE verification.
-- [ ] Git tag workflow.
-- [ ] Smoke test required before release.
-- [ ] Rollback documentation.
-- [ ] GitHub release checklist.
+Baseline: the workspace version is `0.1.0`; `--version` and the auth user agent use `CARGO_PKG_VERSION`, but status ping and server logs carry no version; there is no CI/tag/archive/checksum flow, and `tools/smoke_test.py` is still Python. Artifacts are produced with Cargo and Rust-native helpers only (system `git`/`tar` are native binaries, not project tooling).
+
+**MVP / P0 — first publishable 0.1 artifact:**
+
+- [ ] **P0.1 Version constant surfaced in status and logs.** Expose `axion_core::VERSION` (`env!("CARGO_PKG_VERSION")`) and reuse it in `axion-server --version`, startup/shutdown logs, the status ping description and the libcurl user agent; print `Minecraft Java 26.3 / protocol 777` alongside it.
+  - **AC:** status ping and logs show the same version as `--version`; a test asserts the constant appears in both; no second hard-coded version string.
+- [ ] **P0.2 Reproducible release build instructions and checksums.** Document/script `cargo build --release --workspace --locked --offline` with rustc 1.100 and pinned system libs (zlib, libcurl, libcrypto, libdl); no embedded timestamps, record `SOURCE_DATE_EPOCH` in the manifest; SHA-256 computed by a Rust helper (in-house implementation or libcrypto EVP FFI) into `SHA256SUMS`.
+  - **AC:** two clean builds produce identical hashes for every shipped file; no crates.io access during the build; instructions list exact commands and library requirements.
+- [ ] **P0.3 Binary packaging layout.** `axion-<version>-<target>/` with `axion`, `README.md`, `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE`, `server.toml.example` (matching §5 validation), `data/26.3/` (read-only reference), `CHANGELOG.md`, `SHA256SUMS` and an empty `plugins/`; exclude `target/`, `.git/`, `*.py`, `__pycache__/`, `*.log`.
+  - **AC:** the unpacked archive starts in a clean directory and passes P0.6; `ldd axion` shows only libc/libz/libcurl/libcrypto/libdl; no interpreted file is in the archive.
+- [ ] **P0.4 License/NOTICE verification.** A release helper asserts both license files and NOTICE are present, every workspace crate declares `MIT OR Apache-2.0`, and no Mojang binaries/assets are bundled (NOTICE's data-only claim holds); follow-up: SPDX header lint over `*.rs` (none exist today).
+  - **AC:** verification fails on a missing/altered license file; the archive manifest includes license checksums.
+- [ ] **P0.5 Changelog generation from commits.** Rust `axion-release changelog` invokes `git log` via `std::process::Command` between the previous tag and HEAD, groups Conventional Commits (feat/fix/perf/docs/chore), sorts deterministically and emits `CHANGELOG.md`; no scripting language.
+  - **AC:** output for `v0.1.0..HEAD` matches manual review; repeated runs are byte-identical; merge commits are excluded.
+- [ ] **P0.6 Smoke test required before release.** Gate on the Rust smoke test from §4 (status, offline login, config → play, chat broadcast, plugin load, compressed and encrypted+compressed login) run against the packaged binary in a clean temp directory; retain the log as a release artifact; failure blocks tagging.
+  - **AC:** the release helper exits nonzero on any failed scenario; the artifact log is attached to the checklist; no commit is tagged without a passing smoke run.
+- [ ] **P0.7 Git tag workflow.** Annotated `v<major>.<minor>.<patch>` tags only from a clean tree after P0.2 and P0.6 pass; a Rust pre-tag check compares the tag name with the workspace version; signed tags preferred (`git tag -s`).
+  - **AC:** tagging a dirty tree or a mismatched version is rejected; the tag points to the exact smoke-tested commit; pushing tags is a separate explicit step.
+- [ ] **P0.8 Rollback documentation.** Keep the last two archives plus `SHA256SUMS`; document stop → replace binary → restart with the existing data dir, and the §5 data-format guard that stops a newer save being opened by an older binary; rehearse an upgrade/rollback on a copy of the data dir.
+  - **AC:** the drill restores a working server with player data intact; a downgrade against a newer save fails with a clear error instead of corrupting data; exact commands are listed.
+- [ ] **P0.9 GitHub release checklist.** Draft from the tag, mark 0.x as pre-release, attach the archive, `SHA256SUMS` and changelog excerpt, verify README/NOTICE links and known-limitations text, publish only after every item is signed off.
+  - **AC:** each checklist item has an owner/sign-off; published assets match verified checksums; notes state 26.3/protocol 777 support.
+
+**Follow-up / P1–P2:**
+
+- [ ] **P1.1 Cargo-only CI release gate.** Wire §4's Cargo-only CI to run fmt, tests, release build and the Rust smoke test on every tag; no non-Cargo build scripts.
+  - **AC:** CI is green before a GitHub release is publishable; artifacts are uploaded with checksums.
+- [ ] **P2.1 Additional targets and minimal SBOM.** Cross-build archives for other Linux targets where system libs exist; generate a text SBOM of rustc version and linked system-library versions using only Rust and `ldd` output.
+  - **AC:** each target has its own checksums and smoke result; the SBOM matches the shipped binary.
 
 ---
 

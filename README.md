@@ -82,9 +82,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md), [PLUGINS.md](PLUGINS.md), [PROTOCOL.md](
 ```sh
 cargo test --workspace
 cargo build --release --workspace
+cargo doc --no-deps --workspace
 ```
 
-Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. Registry regeneration and smoke tests are tracked as Rust targets in `TODO.md` sections 4 and 13.
+The public Rust API is documented with Rustdoc; use `cargo doc --no-deps --workspace --open` to browse it locally. Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. Registry regeneration and smoke tests are tracked as Rust targets in `TODO.md` sections 4 and 13.
 
 ## Known limitations
 

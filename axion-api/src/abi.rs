@@ -107,7 +107,7 @@ pub struct AxionEventContext {
 
 /// Host log sink. `msg` is only valid for the duration of the call.
 pub type AxionLogFn = unsafe extern "C" fn(level: u32, msg: AxionStr);
-/// Returns the bitmask of [`AXION_CAP_*`] capabilities.
+/// Returns the bitmask of `AXION_CAP_*` capabilities.
 pub type AxionCapabilitiesFn = unsafe extern "C" fn() -> u32;
 /// Resolves an optional extension API. On success writes the interface pointer
 /// and its size to `out`/`out_size` and returns [`AXION_OK`].

@@ -1,5 +1,7 @@
 # Plugin API
 
+The Rust-facing plugin and embedding API is documented with Rustdoc. Generate and open it with `cargo doc --no-deps --workspace --open`; this file covers the stable C ABI contract that Rustdoc cannot express as Rust signatures.
+
 Axion exposes two plugin paths:
 
 1. **Native Rust plugins** implement the `Plugin` trait and receive a `PluginContext`.

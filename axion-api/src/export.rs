@@ -164,7 +164,7 @@ impl PluginServices for HostServices {
 ///
 /// The generated symbols are:
 ///
-/// - `AXION_PLUGIN_V1`: a static [`AxionPluginV1`] descriptor;
+/// - `AXION_PLUGIN_V1`: a static [`crate::abi::AxionPluginV1`] descriptor;
 /// - `axion_plugin_descriptor_v1()`: returns `&AXION_PLUGIN_V1`;
 /// - `axion_plugin_on_load`, `axion_plugin_on_enable`,
 ///   `axion_plugin_on_disable`, `axion_plugin_on_unload`: the C lifecycle
