@@ -1,21 +1,24 @@
 //! Shared server state and per-connection wire I/O.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axion_api::{
-    EventRegistry, PluginServices, EVENT_PACKET_OUTBOUND, PK_CHAT, PK_FINISH_CONFIG, PK_KEEP_ALIVE,
-    PK_LOGIN_ACK, PK_LOGIN_START, PK_MOVEMENT, PK_PING, PK_PLAYER_LOADED, PK_STATUS_REQUEST,
-    PK_UNKNOWN,
+    EventRegistry, PluginServices, EVENT_PACKET_OUTBOUND, EVENT_SERVER_STARTED,
+    EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING, PK_CHAT, PK_FINISH_CONFIG,
+    PK_KEEP_ALIVE, PK_LOGIN_ACK, PK_LOGIN_START, PK_MOVEMENT, PK_PING, PK_PLAYER_LOADED,
+    PK_STATUS_REQUEST, PK_UNKNOWN,
 };
 use axion_protocol::crypto::{CipherStream, RsaKeyPair};
 use axion_protocol::{
     frame_packet_compressed, packets, Cursor, DecodeError, FrameDecoder, MAX_FRAME_LEN,
 };
 
+use crate::console::{CommandDispatcher, CommandOutcome, CommandSource};
 use crate::ServerConfig;
 
 /// Protocol state of one connection.
@@ -38,6 +41,149 @@ impl ClientState {
     /// Stable numeric phase reported to plugins.
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+}
+
+/// Observable server lifecycle phase.
+///
+/// The normal path is [`LifecycleState::Loading`] → [`LifecycleState::Starting`]
+/// → [`LifecycleState::Running`] → [`LifecycleState::Stopping`] →
+/// [`LifecycleState::Stopped`]. Cancelling before the listener is up moves
+/// directly from `Loading`/`Starting` to `Stopping`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LifecycleState {
+    /// Configuration and data directories are being prepared.
+    Loading = 0,
+    /// Plugins and the listener are being started.
+    Starting = 1,
+    /// Accepting connections and ticking.
+    Running = 2,
+    /// Disconnecting clients and disabling plugins.
+    Stopping = 3,
+    /// Shutdown is complete.
+    Stopped = 4,
+}
+
+impl LifecycleState {
+    /// Stable numeric phase, useful for diagnostics.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a numeric phase, rejecting unknown values.
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Loading),
+            1 => Some(Self::Starting),
+            2 => Some(Self::Running),
+            3 => Some(Self::Stopping),
+            4 => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+
+    /// Short label used in log and error messages.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// Whether `next` is a legal successor of this phase.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Loading, Self::Starting)
+                | (Self::Loading, Self::Stopping)
+                | (Self::Starting, Self::Running)
+                | (Self::Starting, Self::Stopping)
+                | (Self::Running, Self::Stopping)
+                | (Self::Stopping, Self::Stopped)
+        )
+    }
+}
+
+/// A rejected lifecycle transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LifecycleError {
+    /// Phase the server was in.
+    pub from: LifecycleState,
+    /// Phase that was requested.
+    pub to: LifecycleState,
+}
+
+impl fmt::Display for LifecycleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid lifecycle transition {} -> {}",
+            self.from.label(),
+            self.to.label()
+        )
+    }
+}
+
+impl std::error::Error for LifecycleError {}
+
+/// Atomic lifecycle state machine.
+///
+/// Transitions use a compare-and-swap so concurrent stop requests cannot both
+/// win; the loser receives a [`LifecycleError`] instead of emitting a second
+/// shutdown event.
+#[derive(Debug)]
+pub struct Lifecycle {
+    state: AtomicU8,
+}
+
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Lifecycle {
+    /// Creates a lifecycle in [`LifecycleState::Loading`].
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(LifecycleState::Loading as u8),
+        }
+    }
+
+    /// Current lifecycle phase.
+    pub fn state(&self) -> LifecycleState {
+        LifecycleState::from_u8(self.state.load(Ordering::SeqCst))
+            .unwrap_or(LifecycleState::Stopped)
+    }
+
+    /// Attempts a transition from the current phase.
+    ///
+    /// Returns the previous phase on success. Rejected transitions leave the
+    /// phase unchanged.
+    pub fn transition(&self, to: LifecycleState) -> Result<LifecycleState, LifecycleError> {
+        self.compare_and_transition(self.state(), to)
+    }
+
+    /// Attempts a transition only if the current phase is `from`.
+    pub fn compare_and_transition(
+        &self,
+        from: LifecycleState,
+        to: LifecycleState,
+    ) -> Result<LifecycleState, LifecycleError> {
+        if !from.can_transition_to(to) {
+            return Err(LifecycleError { from, to });
+        }
+        self.state
+            .compare_exchange(from as u8, to as u8, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| from)
+            .map_err(|actual| LifecycleError {
+                from: LifecycleState::from_u8(actual).unwrap_or(LifecycleState::Stopped),
+                to,
+            })
     }
 }
 
@@ -450,7 +596,8 @@ pub fn inbound_kind(state: ClientState, id: u32) -> u32 {
 pub struct SharedState {
     config: ServerConfig,
     events: Arc<EventRegistry>,
-    running: AtomicBool,
+    commands: Arc<CommandDispatcher>,
+    lifecycle: Lifecycle,
     tick: AtomicU64,
     started: Instant,
     next_id: AtomicU64,
@@ -459,12 +606,13 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// Builds a fresh shared state.
+    /// Builds a fresh shared state in [`LifecycleState::Loading`].
     pub fn new(config: ServerConfig) -> Arc<Self> {
         Arc::new(Self {
             config,
             events: Arc::new(EventRegistry::new()),
-            running: AtomicBool::new(true),
+            commands: Arc::new(CommandDispatcher::new()),
+            lifecycle: Lifecycle::new(),
             tick: AtomicU64::new(0),
             started: Instant::now(),
             next_id: AtomicU64::new(0),
@@ -495,14 +643,68 @@ impl SharedState {
         &self.events
     }
 
-    /// Whether the server should keep accepting and ticking.
-    pub fn running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+    /// Shared console/chat command dispatcher.
+    pub fn commands(&self) -> &Arc<CommandDispatcher> {
+        &self.commands
     }
 
-    /// Requests server shutdown.
+    /// Dispatches one console or chat command line.
+    pub fn dispatch_command(&self, input: &str, source: CommandSource) -> CommandOutcome {
+        self.commands.execute(self, input, source)
+    }
+
+    /// Lifecycle state machine for this server.
+    pub fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
+    }
+
+    /// Current lifecycle phase.
+    pub fn lifecycle_state(&self) -> LifecycleState {
+        self.lifecycle.state()
+    }
+
+    /// Advances the lifecycle and emits the matching server event when one
+    /// exists for `target`.
+    ///
+    /// `Loading` has no event id in the frozen plugin API, so that transition
+    /// is silent. Rejected transitions are returned as [`LifecycleError`] and
+    /// never emit an event.
+    pub fn transition_lifecycle(
+        &self,
+        target: LifecycleState,
+    ) -> Result<LifecycleState, LifecycleError> {
+        let from = self.lifecycle.transition(target)?;
+        let tick = self.tick();
+        let event = match target {
+            LifecycleState::Loading => None,
+            LifecycleState::Starting => Some(EVENT_SERVER_STARTING),
+            LifecycleState::Running => Some(EVENT_SERVER_STARTED),
+            LifecycleState::Stopping => Some(EVENT_SERVER_STOPPING),
+            LifecycleState::Stopped => Some(EVENT_SERVER_STOPPED),
+        };
+        if let Some(event) = event {
+            self.events().emit_server(event, tick);
+        }
+        Ok(from)
+    }
+
+    /// Whether the server should keep accepting and ticking.
+    pub fn running(&self) -> bool {
+        self.lifecycle_state() == LifecycleState::Running
+    }
+
+    /// Requests graceful shutdown.
+    ///
+    /// A server in `Loading`, `Starting` or `Running` moves to `Stopping`, which
+    /// emits `EVENT_SERVER_STOPPING`. Repeated requests are ignored because the
+    /// transition can only succeed once.
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
+        if matches!(
+            self.lifecycle_state(),
+            LifecycleState::Loading | LifecycleState::Starting | LifecycleState::Running
+        ) {
+            let _ = self.transition_lifecycle(LifecycleState::Stopping);
+        }
     }
 
     /// Current tick.
@@ -678,4 +880,178 @@ pub fn body_cursor(body: &[u8]) -> Cursor<'_> {
 /// Converts a decode error into a human-readable kick reason.
 pub fn decode_reason(error: DecodeError) -> String {
     format!("Invalid packet: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axion_api::EventPayload;
+    use std::thread;
+
+    fn lifecycle_at(state: LifecycleState) -> Lifecycle {
+        let lifecycle = Lifecycle::new();
+        if state == LifecycleState::Loading {
+            return lifecycle;
+        }
+        for target in [
+            LifecycleState::Starting,
+            LifecycleState::Running,
+            LifecycleState::Stopping,
+            LifecycleState::Stopped,
+        ] {
+            lifecycle.transition(target).unwrap();
+            if lifecycle.state() == state {
+                break;
+            }
+        }
+        assert_eq!(lifecycle.state(), state);
+        lifecycle
+    }
+
+    #[test]
+    fn lifecycle_accepts_the_documented_sequence() {
+        let lifecycle = Lifecycle::new();
+        assert_eq!(lifecycle.state(), LifecycleState::Loading);
+        for (from, to) in [
+            (LifecycleState::Loading, LifecycleState::Starting),
+            (LifecycleState::Starting, LifecycleState::Running),
+            (LifecycleState::Running, LifecycleState::Stopping),
+            (LifecycleState::Stopping, LifecycleState::Stopped),
+        ] {
+            assert_eq!(lifecycle.transition(to).unwrap(), from);
+            assert_eq!(lifecycle.state(), to);
+        }
+        assert_eq!(LifecycleState::Running.as_u8(), 2);
+        assert_eq!(LifecycleState::from_u8(4), Some(LifecycleState::Stopped));
+        assert_eq!(LifecycleState::from_u8(99), None);
+    }
+
+    #[test]
+    fn invalid_lifecycle_transitions_are_rejected() {
+        let cases = [
+            (LifecycleState::Loading, LifecycleState::Running),
+            (LifecycleState::Loading, LifecycleState::Stopped),
+            (LifecycleState::Starting, LifecycleState::Stopped),
+            (LifecycleState::Running, LifecycleState::Loading),
+            (LifecycleState::Running, LifecycleState::Running),
+            (LifecycleState::Running, LifecycleState::Stopped),
+            (LifecycleState::Stopping, LifecycleState::Starting),
+            (LifecycleState::Stopping, LifecycleState::Running),
+            (LifecycleState::Stopped, LifecycleState::Starting),
+            (LifecycleState::Stopped, LifecycleState::Stopped),
+        ];
+        for (from, to) in cases {
+            let lifecycle = lifecycle_at(from);
+            let error = lifecycle.transition(to).unwrap_err();
+            assert_eq!(error.from, from);
+            assert_eq!(error.to, to);
+            assert_eq!(
+                lifecycle.state(),
+                from,
+                "failed transition {from:?} -> {to:?}"
+            );
+            assert!(error.to_string().contains(from.label()));
+            assert!(error.to_string().contains(to.label()));
+        }
+    }
+
+    #[test]
+    fn lifecycle_events_follow_transitions() {
+        let shared = SharedState::new(ServerConfig::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut subscriptions = Vec::new();
+        for event in [
+            EVENT_SERVER_STARTING,
+            EVENT_SERVER_STARTED,
+            EVENT_SERVER_STOPPING,
+            EVENT_SERVER_STOPPED,
+        ] {
+            let seen = Arc::clone(&seen);
+            subscriptions.push(shared.events().subscribe(event, 0, move |payload, _| {
+                assert!(matches!(payload, EventPayload::Server { .. }));
+                seen.lock().unwrap().push(event);
+            }));
+        }
+
+        shared
+            .transition_lifecycle(LifecycleState::Starting)
+            .unwrap();
+        shared
+            .transition_lifecycle(LifecycleState::Running)
+            .unwrap();
+        shared
+            .transition_lifecycle(LifecycleState::Stopping)
+            .unwrap();
+        shared
+            .transition_lifecycle(LifecycleState::Stopped)
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                EVENT_SERVER_STARTING,
+                EVENT_SERVER_STARTED,
+                EVENT_SERVER_STOPPING,
+                EVENT_SERVER_STOPPED
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_is_idempotent_and_rejects_duplicate_events() {
+        let shared = SharedState::new(ServerConfig::default());
+        let stopping = Arc::new(Mutex::new(0));
+        let stopped = Arc::new(Mutex::new(0));
+        let stop_counter = Arc::clone(&stopping);
+        let _stopping = shared
+            .events()
+            .subscribe(EVENT_SERVER_STOPPING, 0, move |_, _| {
+                *stop_counter.lock().unwrap() += 1;
+            });
+        let stop_counter = Arc::clone(&stopped);
+        let _stopped = shared
+            .events()
+            .subscribe(EVENT_SERVER_STOPPED, 0, move |_, _| {
+                *stop_counter.lock().unwrap() += 1;
+            });
+
+        shared
+            .transition_lifecycle(LifecycleState::Starting)
+            .unwrap();
+        shared
+            .transition_lifecycle(LifecycleState::Running)
+            .unwrap();
+        assert!(shared.running());
+        shared.stop();
+        assert_eq!(shared.lifecycle_state(), LifecycleState::Stopping);
+        assert!(!shared.running());
+        shared.stop();
+        assert_eq!(*stopping.lock().unwrap(), 1);
+        shared
+            .transition_lifecycle(LifecycleState::Stopped)
+            .unwrap();
+        shared.stop();
+        assert_eq!(*stopped.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn concurrent_transitions_have_a_single_winner() {
+        let lifecycle = Arc::new(lifecycle_at(LifecycleState::Starting));
+        let successes = Arc::new(Mutex::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let lifecycle = Arc::clone(&lifecycle);
+            let successes = Arc::clone(&successes);
+            threads.push(thread::spawn(move || {
+                if lifecycle.transition(LifecycleState::Running).is_ok() {
+                    *successes.lock().unwrap() += 1;
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*successes.lock().unwrap(), 1);
+        assert_eq!(lifecycle.state(), LifecycleState::Running);
+    }
 }

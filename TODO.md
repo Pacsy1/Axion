@@ -46,15 +46,15 @@ MVP acceptance criteria: server starts, accepts clients, ticks at 20 TPS, and st
 - [x] Fixed tick loop with start/end events.
 - [x] Graceful stop via stdin/console and shared stop flag.
 - [x] Shared player registry and per-connection state.
-- [ ] Console command loop separated from stdin watcher. Criteria: console commands dispatch through the same registry as chat commands and work when stdin is a pipe.
-- [ ] Signal handling (`SIGINT`, `SIGTERM`) with graceful save-and-stop. Criteria: one signal saves and closes listeners; a second signal force-exits.
-- [ ] Server lifecycle state machine: loading → starting → running → stopping → stopped. Criteria: invalid transitions are rejected and observable via events.
-- [ ] Startup diagnostics: bind errors, plugin load errors, missing data files. Criteria: each failure has a stable error code and actionable message.
+- [x] Console command loop separated from stdin watcher. `axion-stdin` only forwards lines over a channel to `axion-console`; `help`, `stop`, `tps`, `say` and `list` live in one `CommandDispatcher` shared with chat slash-commands, including piped stdin.
+- [~] Signal handling (`SIGINT`, `SIGTERM`) with graceful stop. Handlers only set atomics; one signal requests graceful stop and closes the listener on exit, a second forces exit. Actual save hooks remain owned by §5 P0.5.
+- [x] Server lifecycle state machine: loading → starting → running → stopping → stopped with compare-and-swap transitions and `EVENT_SERVER_*` events; invalid transitions return `LifecycleError`.
+- [x] Startup diagnostics: bind (3), plugin (4) and data (5) failures return `StartupError` with actionable messages and stable exit codes (0 ok, 1 I/O, 2 config, 6 smoke codes reserved for their owners).
 - [ ] Watchdog for stalled ticks and stuck client tasks. Criteria: tick stalls beyond a configurable threshold are logged with a sampled reason.
 - [ ] Clean shutdown of client tasks and plugin callbacks. Criteria: no client/plugin thread remains 5 seconds after stop.
 - [ ] Backpressure and per-client write queues. Criteria: a slow client cannot block the tick loop or other clients.
 - [ ] Connection rate limiting and accept-loop fairness. Criteria: burst floods are rejected without starving normal accepts.
-- [ ] Thread naming and stable thread pools for client work. Criteria: all runtime threads have stable `axion-*` names.
+- [x] Stable thread names for spawned runtime threads: `axion-main`, `axion-stdin`, `axion-console`, `axion-signals` and `axion-client-<id>`. Dedicated pools are still a follow-up.
 - [ ] Deterministic tick timing and tick lag warnings. Criteria: tick backlog is reported and caught up without drift.
 
 ---

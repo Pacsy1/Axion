@@ -1,15 +1,16 @@
-//! TCP accept loop, protocol state machine and tick loop.
+//! TCP accept loop, protocol state machine, tick loop and startup diagnostics.
 
+use std::fmt;
 use std::fs::File;
-use std::io::{self, BufRead, Read};
-use std::net::TcpListener;
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use axion_api::{
-    Plugin, EVENT_PACKET_INBOUND, EVENT_PLAYER_JOIN, EVENT_PLAYER_LEAVE, EVENT_SERVER_STARTED,
-    EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING, EVENT_TICK_END,
+    Plugin, EVENT_PACKET_INBOUND, EVENT_PLAYER_JOIN, EVENT_PLAYER_LEAVE, EVENT_TICK_END,
     EVENT_TICK_START,
 };
 use axion_protocol::crypto::constant_time_eq;
@@ -19,8 +20,14 @@ use axion_protocol::registries::registries;
 use axion_protocol::{offline_uuid, pseudo_uuid_v4};
 
 use crate::auth::verify_session;
+use crate::console::{
+    force_exit_if_requested, install_signal_handlers, spawn_console, spawn_signal_watcher,
+    CommandSource,
+};
 use crate::plugins::PluginManager;
-use crate::state::{inbound_kind, ClientState, Connection, ReadOutcome, SharedState};
+use crate::state::{
+    inbound_kind, ClientState, Connection, LifecycleError, LifecycleState, ReadOutcome, SharedState,
+};
 use crate::ServerConfig;
 
 const TICK_DURATION: Duration = Duration::from_millis(50);
@@ -28,6 +35,143 @@ const OVERWORLD_SEA_LEVEL: i32 = 63;
 const VANILLA_HASHED_SEED: i64 = -2_885_373_439_924_820_622;
 const SURVIVAL_GAMEMODE: i8 = 0;
 const PREVIOUS_GAMEMODE: u8 = 0;
+
+/// Successful process exit.
+pub const EXIT_OK: u8 = 0;
+/// Generic I/O or lifecycle failure.
+pub const EXIT_IO: u8 = 1;
+/// Invalid configuration (reserved for the configuration owner in §5).
+pub const EXIT_CONFIG: u8 = 2;
+/// Listener bind or configuration failure.
+pub const EXIT_BIND: u8 = 3;
+/// Fatal plugin load failure.
+pub const EXIT_PLUGIN: u8 = 4;
+/// Missing or unusable data path.
+pub const EXIT_DATA: u8 = 5;
+/// Smoke/gate failure (reserved for the tooling owner in §4).
+pub const EXIT_SMOKE: u8 = 6;
+
+/// Class of a startup failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFailure {
+    /// Listener could not be bound.
+    Bind,
+    /// One or more plugins failed to load.
+    Plugin,
+    /// A required data directory was missing or unusable.
+    Data,
+    /// Configuration was rejected.
+    Config,
+    /// Generic I/O or lifecycle failure.
+    Io,
+}
+
+impl StartupFailure {
+    /// Stable process exit code for this failure class.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Bind => EXIT_BIND,
+            Self::Plugin => EXIT_PLUGIN,
+            Self::Data => EXIT_DATA,
+            Self::Config => EXIT_CONFIG,
+            Self::Io => EXIT_IO,
+        }
+    }
+}
+
+/// Failure returned by [`Server::run`] with an actionable message and a stable
+/// exit code for `axion-server`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupError {
+    /// Process exit code to use.
+    pub code: u8,
+    /// Failure category.
+    pub failure: StartupFailure,
+    /// Human-readable diagnostic including a suggested fix.
+    pub message: String,
+}
+
+impl StartupError {
+    /// Builds a bind failure with a hint tailored to the OS error.
+    pub fn bind(address: SocketAddr, error: &io::Error) -> Self {
+        use io::ErrorKind::*;
+        let hint = match error.kind() {
+            AddrInUse => format!(
+                "port {} is already in use; set another `port` in server.toml or stop the process listening on {address}",
+                address.port()
+            ),
+            PermissionDenied => format!(
+                "binding {address} was denied; use a port >= 1024 or grant this process permission"
+            ),
+            AddrNotAvailable => {
+                format!("{address} is not local; fix `bind` in server.toml")
+            }
+            _ => format!("check `bind` and `port` in server.toml"),
+        };
+        Self {
+            code: EXIT_BIND,
+            failure: StartupFailure::Bind,
+            message: format!("could not bind {address}: {error}; {hint}"),
+        }
+    }
+
+    /// Builds a plugin load failure listing every rejected file.
+    pub fn plugin(errors: &[String]) -> Self {
+        Self {
+            code: EXIT_PLUGIN,
+            failure: StartupFailure::Plugin,
+            message: format!(
+                "plugin load failed: {}; fix or remove the failing .so file(s) and restart",
+                errors.join("; ")
+            ),
+        }
+    }
+
+    /// Builds a data-path failure with the affected path and suggested fix.
+    pub fn data(path: &Path, action: &str, detail: &str) -> Self {
+        Self {
+            code: EXIT_DATA,
+            failure: StartupFailure::Data,
+            message: format!(
+                "data path {} {action} failed: {detail}; fix `plugins-dir` in server.toml and check directory permissions",
+                path.display()
+            ),
+        }
+    }
+
+    /// Wraps an uncategorised I/O error.
+    pub fn io(error: &io::Error) -> Self {
+        Self {
+            code: EXIT_IO,
+            failure: StartupFailure::Io,
+            message: format!("I/O failure: {error}; check server logs and file permissions"),
+        }
+    }
+}
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (axion exit code {})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for StartupError {}
+
+impl From<io::Error> for StartupError {
+    fn from(error: io::Error) -> Self {
+        Self::io(&error)
+    }
+}
+
+impl From<LifecycleError> for StartupError {
+    fn from(error: LifecycleError) -> Self {
+        Self {
+            code: EXIT_IO,
+            failure: StartupFailure::Io,
+            message: format!("startup aborted: {error}"),
+        }
+    }
+}
 
 /// An Axion server instance.
 pub struct Server {
@@ -54,39 +198,53 @@ impl Server {
     }
 
     /// Runs until shutdown is requested.
-    pub fn run(&mut self) -> io::Result<()> {
+    ///
+    /// Startup failures are returned as [`StartupError`] after lifecycle
+    /// cleanup, so the binary can use the documented stable exit codes.
+    pub fn run(&mut self) -> Result<(), StartupError> {
         let address = self.shared.config().listen_addr();
+        self.shared.transition_lifecycle(LifecycleState::Starting)?;
         self.shared
             .log(2, &format!("starting Axion 26.3 on {address}"));
-        self.shared
-            .events()
-            .emit_server(EVENT_SERVER_STARTING, self.shared.tick());
 
+        if let Err(error) = prepare_data_paths(&self.shared.config().plugins_dir) {
+            return self.fail_startup(error);
+        }
         let plugin_errors = self.plugins.load_dir(&self.shared.config().plugins_dir);
-        for error in plugin_errors {
-            self.shared.log(1, &error);
+        if !plugin_errors.is_empty() {
+            for error in &plugin_errors {
+                self.shared.log(0, &format!("plugin startup: {error}"));
+            }
+            return self.fail_startup(StartupError::plugin(&plugin_errors));
         }
 
         let listener = match TcpListener::bind(address) {
             Ok(listener) => listener,
-            Err(error) => {
-                self.shutdown();
-                return Err(error);
-            }
+            Err(error) => return self.fail_startup(StartupError::bind(address, &error)),
         };
         if let Err(error) = listener.set_nonblocking(true) {
-            self.shutdown();
-            return Err(error);
+            return self.fail_startup(StartupError::bind(address, &error));
         }
         self.shared.log(2, &format!("listening on {address}"));
 
-        spawn_stdin_watcher(self.shared.clone());
-        self.shared
-            .events()
-            .emit_server(EVENT_SERVER_STARTED, self.shared.tick());
+        // Unit-test builds do not install process-wide signal handlers: the
+        // signal unit tests call the recording helper directly. Production and
+        // integration-test binaries take this path.
+        if !cfg!(test) {
+            if let Err(error) = install_signal_handlers() {
+                self.shared
+                    .log(1, &format!("signal handlers unavailable: {error}"));
+            }
+            spawn_signal_watcher(self.shared.clone());
+        }
+        spawn_console(self.shared.clone());
+        if let Err(error) = self.shared.transition_lifecycle(LifecycleState::Running) {
+            return self.fail_startup(StartupError::from(error));
+        }
 
         let mut last_tick = Instant::now();
         while self.shared.running() {
+            self.check_force_exit();
             while let Ok((stream, addr)) = listener.accept() {
                 let shared = self.shared.clone();
                 let id = shared.next_connection_ids().0;
@@ -115,6 +273,20 @@ impl Server {
 
         self.shutdown();
         Ok(())
+    }
+
+    /// Gives a second signal priority over graceful shutdown.
+    fn check_force_exit(&self) {
+        if !cfg!(test) {
+            force_exit_if_requested();
+        }
+    }
+
+    /// Logs a startup diagnostic and moves the lifecycle to `Stopped`.
+    fn fail_startup<T>(&mut self, error: StartupError) -> Result<T, StartupError> {
+        self.shared.log(0, &format!("startup failed: {error}"));
+        self.shutdown();
+        Err(error)
     }
 
     /// Performs one server tick.
@@ -159,42 +331,40 @@ impl Server {
 
     /// Disconnects players, stops plugins and emits shutdown events.
     fn shutdown(&mut self) {
-        let tick = self.shared.tick();
-        self.shared
-            .events()
-            .emit_server(EVENT_SERVER_STOPPING, tick);
+        self.check_force_exit();
+        self.shared.stop();
         for connection in self.shared.players() {
             disconnect(&connection, &self.shared, "Server stopping");
+            self.check_force_exit();
         }
-        self.shared.events().emit_server(EVENT_SERVER_STOPPED, tick);
+        // `stop()` emits EVENT_SERVER_STOPPING; completing the lifecycle emits
+        // EVENT_SERVER_STOPPED exactly once, including on failed startups.
+        let _ = self.shared.transition_lifecycle(LifecycleState::Stopped);
         self.plugins.shutdown();
+        self.check_force_exit();
         self.shared.log(2, "Axion stopped");
     }
 }
 
-fn spawn_stdin_watcher(shared: Arc<SharedState>) {
-    let _ = thread::Builder::new()
-        .name("axion-console".to_owned())
-        .spawn(move || {
-            let stdin = io::stdin();
-            for line in stdin.lock().lines() {
-                match line {
-                    Ok(line) if line.trim().eq_ignore_ascii_case("stop") => {
-                        shared.stop();
-                        break;
-                    }
-                    Ok(line) if line.trim().eq_ignore_ascii_case("tps") => {
-                        shared.log(2, &format!("tick {}", shared.tick()));
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        shared.log(1, &format!("console read failed: {error}"));
-                        break;
-                    }
-                }
-            }
-            // EOF (for example a redirected stdin) is not a shutdown request.
-        });
+/// Ensures mutable data directories exist before plugins and the listener start.
+fn prepare_data_paths(plugins_dir: &Path) -> Result<(), StartupError> {
+    match std::fs::metadata(plugins_dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(StartupError::data(
+            plugins_dir,
+            "resolve",
+            "path exists but is not a directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(plugins_dir)
+                .map_err(|error| StartupError::data(plugins_dir, "create", &error.to_string()))
+        }
+        Err(error) => Err(StartupError::data(
+            plugins_dir,
+            "inspect",
+            &error.to_string(),
+        )),
+    }
 }
 
 fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>) {
@@ -727,6 +897,18 @@ fn handle_play(
             else {
                 return Ok(());
             };
+            if message.trim_start().starts_with('/') {
+                // Slash commands go through the same registry as console input.
+                // Replies are sent privately by the dispatcher's player sink.
+                shared.dispatch_command(
+                    &message,
+                    CommandSource::Player {
+                        player: connection.id,
+                        name: profile.username.clone(),
+                    },
+                );
+                return Ok(());
+            }
             if !message.is_empty() {
                 shared.broadcast_message(&format!("<{}> {}", profile.username, message));
             }
@@ -798,7 +980,180 @@ fn disconnect(connection: &Connection, shared: &SharedState, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axion_api::{EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING};
+    use axion_protocol::{FrameDecoder, Writer, MAX_FRAME_LEN};
     use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::sync::Mutex;
+
+    static TEST_PATH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (server, peer)
+    }
+
+    fn unique_temp_path(tag: &str) -> PathBuf {
+        let sequence = TEST_PATH_SEQUENCE.fetch_add(1, AtomicOrdering::SeqCst);
+        std::env::temp_dir().join(format!("axion-{tag}-{}-{sequence}", std::process::id()))
+    }
+
+    #[test]
+    fn startup_exit_codes_are_stable() {
+        assert_eq!(EXIT_OK, 0);
+        assert_eq!(EXIT_IO, 1);
+        assert_eq!(EXIT_CONFIG, 2);
+        assert_eq!(EXIT_BIND, 3);
+        assert_eq!(EXIT_PLUGIN, 4);
+        assert_eq!(EXIT_DATA, 5);
+        assert_eq!(EXIT_SMOKE, 6);
+        assert_eq!(StartupFailure::Bind.code(), EXIT_BIND);
+        assert_eq!(StartupFailure::Plugin.code(), EXIT_PLUGIN);
+        assert_eq!(StartupFailure::Data.code(), EXIT_DATA);
+    }
+
+    #[test]
+    fn bind_errors_are_actionable() {
+        let address: SocketAddr = "127.0.0.1:25565".parse().unwrap();
+        let in_use = StartupError::bind(address, &io::Error::from(io::ErrorKind::AddrInUse));
+        assert_eq!(in_use.code, EXIT_BIND);
+        assert_eq!(in_use.failure, StartupFailure::Bind);
+        assert!(in_use.message.contains("25565 is already in use"));
+        assert!(in_use.message.contains("server.toml"));
+        assert!(in_use.to_string().contains("exit code 3"));
+
+        let denied = StartupError::bind(address, &io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(denied.message.contains("port >= 1024"));
+    }
+
+    #[test]
+    fn plugin_and_data_errors_carry_stable_codes() {
+        let plugin = StartupError::plugin(&["plugins/bad.so: incompatible descriptor".to_owned()]);
+        assert_eq!(plugin.code, EXIT_PLUGIN);
+        assert!(plugin.message.contains("plugins/bad.so"));
+        assert!(plugin.message.contains("fix or remove"));
+
+        let data = StartupError::data(Path::new("plugins"), "create", "permission denied");
+        assert_eq!(data.code, EXIT_DATA);
+        assert_eq!(data.failure, StartupFailure::Data);
+        assert!(data.message.contains("plugins"));
+        assert!(data.message.contains("permission denied"));
+    }
+
+    #[test]
+    fn prepare_data_paths_rejects_a_file_and_creates_missing_directories() {
+        let file = unique_temp_path("data-file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let error = prepare_data_paths(&file).unwrap_err();
+        assert_eq!(error.code, EXIT_DATA);
+        assert!(error.message.contains("not a directory"));
+        std::fs::remove_file(&file).unwrap();
+
+        let directory = unique_temp_path("data-dir");
+        assert!(prepare_data_paths(&directory).is_ok());
+        assert!(directory.is_dir());
+        std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn bind_failure_stops_the_lifecycle_and_emits_events() {
+        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let plugins_dir = unique_temp_path("bind-plugins");
+        let config = ServerConfig {
+            bind: "127.0.0.1".parse().unwrap(),
+            port,
+            plugins_dir: plugins_dir.clone(),
+            ..ServerConfig::default()
+        };
+        let mut server = Server::new(config);
+        let shared = Arc::clone(server.shared());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut subscriptions = Vec::new();
+        for event in [
+            EVENT_SERVER_STARTING,
+            EVENT_SERVER_STOPPING,
+            EVENT_SERVER_STOPPED,
+        ] {
+            let seen = Arc::clone(&seen);
+            subscriptions.push(shared.events().subscribe(event, 0, move |_, _| {
+                seen.lock().unwrap().push(event);
+            }));
+        }
+
+        let error = server.run().unwrap_err();
+        assert_eq!(error.code, EXIT_BIND);
+        assert_eq!(shared.lifecycle_state(), LifecycleState::Stopped);
+        assert!(!shared.running());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                EVENT_SERVER_STARTING,
+                EVENT_SERVER_STOPPING,
+                EVENT_SERVER_STOPPED
+            ]
+        );
+
+        drop(subscriptions);
+        drop(holder);
+        std::fs::remove_dir(&plugins_dir).unwrap();
+    }
+
+    #[test]
+    fn chat_slash_commands_use_the_shared_dispatcher() {
+        let shared = SharedState::new(ServerConfig::default());
+        let (socket, mut peer) = tcp_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:9".parse().unwrap(), 1).unwrap());
+        connection.set_state(ClientState::Play);
+        connection.set_profile(crate::state::PlayerProfile {
+            username: "Alex".to_owned(),
+            uuid: [1; 16],
+            entity_id: 1,
+        });
+        shared.add_player(Arc::clone(&connection));
+
+        let mut chat = Writer::new();
+        chat.write_string("/say hello from chat")
+            .write_i64(0)
+            .write_i64(0)
+            .write_bool(false)
+            .write_varint(0)
+            .write_bytes(&[0; 3])
+            .write_u8(0);
+        handle_play(
+            &shared,
+            &connection,
+            packets::play::CHAT_MESSAGE,
+            &chat.into_inner(),
+        )
+        .unwrap();
+
+        let mut decoder = FrameDecoder::new(MAX_FRAME_LEN);
+        let mut buffer = [0u8; 2048];
+        let frame = loop {
+            if let Some(frame) = decoder.next_frame().unwrap() {
+                break frame;
+            }
+            let count = peer.read(&mut buffer).unwrap();
+            assert!(count > 0, "no reply from slash command");
+            decoder.push(&buffer[..count]);
+        };
+        assert_eq!(frame.0, packets::play::SYSTEM_CHAT);
+        assert_eq!(
+            frame.1,
+            packets::play_system_chat("[Alex] hello from chat", false)
+        );
+
+        shared.remove_player(1);
+        connection.close();
+    }
 
     #[test]
     fn server_starts_with_no_plugins() {

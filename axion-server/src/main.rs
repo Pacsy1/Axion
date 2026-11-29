@@ -2,12 +2,24 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
 
-use axion_core::{Server, ServerConfig};
+use axion_core::{Server, ServerConfig, StartupError, EXIT_IO};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
+    let handle = thread::Builder::new()
+        .name("axion-main".to_owned())
+        .spawn(run)
+        .expect("could not spawn axion-main thread");
+    match handle.join() {
+        Ok(code) => code,
+        Err(_) => ExitCode::from(EXIT_IO),
+    }
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match Options::parse(&args) {
         Ok(options) => options,
@@ -36,9 +48,13 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("fatal: {error}");
-            ExitCode::FAILURE
+            startup_exit_code(&error)
         }
     }
+}
+
+fn startup_exit_code(error: &StartupError) -> ExitCode {
+    ExitCode::from(error.code)
 }
 
 struct Options {
@@ -91,7 +107,8 @@ fn print_help() {
            -h, --help           Print this help\n\
            -V, --version        Print version information\n\
          \n\
-         Type `stop` on stdin to shut the server down gracefully."
+         Commands: help, stop, tps, say, list (also as chat slash-commands).\n\
+          SIGINT/SIGTERM stop gracefully; a second signal forces exit."
     );
 }
 
@@ -134,5 +151,12 @@ mod tests {
     fn parse_positional_config() {
         let options = Options::parse(&args(&["other.toml"])).unwrap();
         assert_eq!(options.config, PathBuf::from("other.toml"));
+    }
+
+    #[test]
+    fn startup_error_maps_to_a_stable_exit_code() {
+        let error = StartupError::plugin(&["plugins/bad.so: incompatible".to_owned()]);
+        assert_eq!(error.code, axion_core::EXIT_PLUGIN);
+        let _ = startup_exit_code(&error);
     }
 }

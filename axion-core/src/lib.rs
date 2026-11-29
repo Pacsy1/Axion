@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod console;
 pub mod player;
 pub mod plugins;
 pub mod server;
@@ -13,6 +14,15 @@ pub mod state;
 pub mod world;
 
 pub use config::ServerConfig;
+pub use console::{
+    install_signal_handlers, CommandContext, CommandDispatcher, CommandOutcome, CommandSink,
+    CommandSource,
+};
 pub use plugins::{LoadedPlugin, PluginManager};
-pub use server::Server;
-pub use state::{ClientState, Connection, PlayerProfile, SharedState};
+pub use server::{
+    Server, StartupError, StartupFailure, EXIT_BIND, EXIT_CONFIG, EXIT_DATA, EXIT_IO, EXIT_OK,
+    EXIT_PLUGIN, EXIT_SMOKE,
+};
+pub use state::{
+    ClientState, Connection, Lifecycle, LifecycleError, LifecycleState, PlayerProfile, SharedState,
+};
