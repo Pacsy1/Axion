@@ -369,6 +369,20 @@ impl Drop for CipherStream {
     }
 }
 
+/// Compares two byte strings without early exit.
+///
+/// Used for the four-byte verify token in the encryption handshake; a timing
+/// difference there would leak the token one byte at a time.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut difference = (a.len() as u64) ^ (b.len() as u64);
+    for index in 0..a.len().max(b.len()) {
+        let left = a.get(index).copied().unwrap_or(0);
+        let right = b.get(index).copied().unwrap_or(0);
+        difference |= u64::from(left ^ right);
+    }
+    difference == 0
+}
+
 /// Computes a SHA-1 digest over the concatenated `parts`.
 pub fn sha1(parts: &[&[u8]]) -> [u8; 20] {
     let mut input = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
@@ -417,6 +431,44 @@ mod tests {
         let mut inbound = outbound.clone();
         cipher.decrypt(&mut inbound).unwrap();
         assert_eq!(inbound, expected);
+    }
+
+    #[test]
+    fn aes_cfb8_is_equivalent_byte_at_a_time() {
+        let plaintext = b"stream ciphers must not care about chunk boundaries";
+        let mut whole = plaintext.to_vec();
+        CipherStream::new(&[9u8; 16])
+            .unwrap()
+            .encrypt(&mut whole)
+            .unwrap();
+
+        let mut chunked = plaintext.to_vec();
+        let mut cipher = CipherStream::new(&[9u8; 16]).unwrap();
+        for byte in chunked.iter_mut() {
+            cipher.encrypt(std::slice::from_mut(byte)).unwrap();
+        }
+        assert_eq!(chunked, whole);
+
+        let mut restored = chunked.clone();
+        let mut cipher = CipherStream::new(&[9u8; 16]).unwrap();
+        for byte in restored.iter_mut() {
+            cipher.decrypt(std::slice::from_mut(byte)).unwrap();
+        }
+        assert_eq!(restored, plaintext);
+    }
+
+    #[test]
+    fn rsa_rejects_wrong_ciphertext_length() {
+        let key = RsaKeyPair::generate().unwrap();
+        assert!(key.decrypt(&[0u8; 64]).is_err());
+        assert!(key.encrypt_public(&[0u8; 200]).is_err());
+    }
+
+    #[test]
+    fn constant_time_comparison_rejects_length_and_content_mismatch() {
+        assert!(constant_time_eq(b"abcd", b"abcd"));
+        assert!(!constant_time_eq(b"abcd", b"abce"));
+        assert!(!constant_time_eq(b"abcd", b"abc"));
     }
 
     #[test]

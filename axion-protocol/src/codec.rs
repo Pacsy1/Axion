@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::compression::decode_compressed;
+use crate::compression::decode_compressed_limited;
 
 /// Maximum legal length of a protocol string (32767 UTF-8 bytes).
 pub const MAX_STRING_LEN: usize = 32767;
@@ -439,11 +439,34 @@ impl FrameDecoder {
         self.buf.len()
     }
 
+    /// Number of additional socket bytes needed before `next_frame` can make
+    /// progress. Always at least one so callers never spin on a stalled
+    /// connection, and never more than one frame so a reader cannot consume
+    /// bytes belonging to a frame encoded with a different cipher or
+    /// compression setting.
+    pub fn needed_bytes(&self) -> usize {
+        let mut cursor = Cursor::new(&self.buf);
+        match cursor.read_varint() {
+            Ok(len) if len > 0 => {
+                let header = cursor.position();
+                let target = header.saturating_add(len as usize);
+                target.saturating_sub(self.buf.len()).max(1)
+            }
+            // An incomplete header or an invalid length is reported by
+            // `next_frame`; read one more byte and let it handle the error.
+            _ => 1,
+        }
+    }
+
     /// Extracts the next `(packet_id, body)` pair, if one is complete.
     pub fn next_frame(&mut self) -> Result<Option<(u32, Vec<u8>)>> {
         let mut cursor = Cursor::new(&self.buf);
-        let Ok(len) = cursor.read_varint() else {
-            return Ok(None);
+        let len = match cursor.read_varint() {
+            Ok(len) => len,
+            // Only a genuinely truncated header means "wait for more bytes";
+            // malformed VarInts must disconnect instead of spinning forever.
+            Err(DecodeError::UnexpectedEof) => return Ok(None),
+            Err(error) => return Err(error),
         };
         if len <= 0 {
             return Err(DecodeError::InvalidValue("frame length"));
@@ -461,7 +484,8 @@ impl FrameDecoder {
         let frame = self.buf[header..header + len].to_vec();
         self.buf.drain(..header + len);
         if self.compression_threshold.is_some() {
-            let payload = decode_compressed(&frame, self.max_frame)?;
+            let payload =
+                decode_compressed_limited(&frame, self.max_frame, self.compression_threshold)?;
             let mut packet = Cursor::new(&payload);
             let id = packet.read_varint()?;
             Ok(Some((id as u32, packet.read_rest().to_vec())))
@@ -610,8 +634,27 @@ mod tests {
         let frame = frame_packet(0x42, &[1, 2, 3]);
         dec.push(&frame[..2]);
         assert!(dec.next_frame().unwrap().is_none());
+        assert_eq!(dec.needed_bytes(), frame.len() - 2);
         dec.push(&frame[2..]);
         assert_eq!(dec.next_frame().unwrap(), Some((0x42, vec![1, 2, 3])));
+        assert_eq!(dec.needed_bytes(), 1);
+    }
+
+    #[test]
+    fn frame_decoder_rejects_malformed_length_varint() {
+        // Five continuation bytes can never form a legal frame length.
+        let mut dec = FrameDecoder::new(1024);
+        dec.push(&[0x80, 0x80, 0x80, 0x80, 0x80]);
+        assert_eq!(dec.next_frame(), Err(DecodeError::VarIntTooLong));
+        let mut dec = FrameDecoder::new(1024);
+        dec.push(&[0]);
+        assert_eq!(
+            dec.next_frame(),
+            Err(DecodeError::InvalidValue("frame length"))
+        );
+        let mut dec = FrameDecoder::new(4);
+        dec.push(&frame_packet(0x01, &[1, 2, 3, 4]));
+        assert_eq!(dec.next_frame(), Err(DecodeError::TooLarge { limit: 4 }));
     }
 
     #[test]

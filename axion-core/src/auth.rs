@@ -18,8 +18,12 @@ const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
 const CURLOPT_FOLLOWLOCATION: c_int = 52;
 const CURLOPT_WRITEFUNCTION: c_int = 20_011;
 const CURLOPT_NOSIGNAL: c_int = 99;
+const CURLOPT_SSL_VERIFYPEER: c_int = 64;
+const CURLOPT_SSL_VERIFYHOST: c_int = 81;
 const CURLINFO_RESPONSE_CODE: c_int = 0x200_002;
 const CURL_GLOBAL_DEFAULT: c_long = 3;
+/// Session responses are a few kilobytes at most; cap allocations from the peer.
+const MAX_RESPONSE_BODY: usize = 1024 * 1024;
 
 #[link(name = "curl")]
 extern "C" {
@@ -64,6 +68,78 @@ fn ensure_curl() -> Result<(), String> {
         .clone()
 }
 
+/// Owned libcurl easy handle. Every `setopt` call is checked, and the handle is
+/// cleaned up on every path (including errors) through `Drop`.
+struct Easy(*mut c_void);
+
+impl Easy {
+    fn new() -> Result<Self, String> {
+        // SAFETY: `curl_easy_init` returns either null or an owned easy handle.
+        let handle = unsafe { curl_easy_init() };
+        if handle.is_null() {
+            Err("could not create HTTP client".to_owned())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    fn set_long(&self, option: c_int, value: c_long) -> Result<(), String> {
+        // SAFETY: `value` is a `long`, which is what libcurl expects for these
+        // numeric options; the handle outlives the call.
+        self.check(unsafe { curl_easy_setopt(self.0, option, value) })
+    }
+
+    fn set_pointer<T>(&self, option: c_int, value: *const T) -> Result<(), String> {
+        // SAFETY: the pointee is owned by the caller and lives until `perform`.
+        self.check(unsafe { curl_easy_setopt(self.0, option, value) })
+    }
+
+    fn set_callback(
+        &self,
+        option: c_int,
+        callback: unsafe extern "C" fn(*mut c_char, usize, usize, *mut c_void) -> usize,
+    ) -> Result<(), String> {
+        // SAFETY: function pointers have the same ABI as a data pointer on the
+        // platforms libcurl supports, and libcurl stores it for `perform`.
+        let callback: *const c_void = callback as *const c_void;
+        self.check(unsafe { curl_easy_setopt(self.0, option, callback) })
+    }
+
+    fn perform(&self) -> Result<(), String> {
+        self.check(unsafe { curl_easy_perform(self.0) })
+            .map_err(|error| format!("session request failed: {error}"))
+    }
+
+    fn response_code(&self) -> Result<c_long, String> {
+        let mut status: c_long = 0;
+        // SAFETY: `status` is a writable `long` that lives for the call.
+        let code = unsafe {
+            curl_easy_getinfo(self.0, CURLINFO_RESPONSE_CODE, &mut status as *mut c_long)
+        };
+        self.check(code)?;
+        Ok(status)
+    }
+
+    fn check(&self, code: c_int) -> Result<(), String> {
+        if code == 0 {
+            Ok(())
+        } else {
+            // SAFETY: libcurl returns a static NUL-terminated error message.
+            let message = unsafe { CStr::from_ptr(curl_easy_strerror(code)) }
+                .to_string_lossy()
+                .into_owned();
+            Err(format!("libcurl error {code}: {message}"))
+        }
+    }
+}
+
+impl Drop for Easy {
+    fn drop(&mut self) {
+        // SAFETY: each handle is created once in `Easy::new` and freed here.
+        unsafe { curl_easy_cleanup(self.0) };
+    }
+}
+
 /// Verifies `username` with Mojang's `hasJoined` endpoint.
 ///
 /// `server_id` is the random id from the Encryption Begin packet, `secret` is
@@ -87,45 +163,28 @@ pub fn verify_session(
     let agent = CString::new(concat!("Axion/", env!("CARGO_PKG_VERSION")))
         .map_err(|_| "invalid user agent".to_owned())?;
 
-    // SAFETY: `curl_easy_init` returns either null or an owned easy handle.
-    let handle = unsafe { curl_easy_init() };
-    if handle.is_null() {
-        return Err("could not create HTTP client".to_owned());
-    }
+    let handle = Easy::new()?;
     let mut body = Vec::new();
-    let mut status: c_long = 0;
-    // SAFETY: all pointers passed through the variadic API are live until
-    // `curl_easy_perform` returns, and option constants match libcurl's ABI.
-    unsafe {
-        curl_easy_setopt(handle, CURLOPT_URL, url.as_ptr());
-        curl_easy_setopt(handle, CURLOPT_USERAGENT, agent.as_ptr());
-        curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 1 as c_long);
-        curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1 as c_long);
-        curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 10_000 as c_long);
-        curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, 5_000 as c_long);
-        curl_easy_setopt(
-            handle,
-            CURLOPT_WRITEFUNCTION,
-            write_callback as *const c_void,
-        );
-        curl_easy_setopt(handle, CURLOPT_WRITEDATA, &mut body as *mut Vec<u8>);
-    }
-    let code = unsafe { curl_easy_perform(handle) };
-    if code != 0 {
-        // SAFETY: libcurl returns a static NUL-terminated error message.
-        let message = unsafe { CStr::from_ptr(curl_easy_strerror(code)) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { curl_easy_cleanup(handle) };
-        return Err(format!("session request failed: {message}"));
-    }
-    // SAFETY: `status` is writable and lives until the call completes.
-    unsafe { curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &mut status as *mut c_long) };
-    unsafe { curl_easy_cleanup(handle) };
+    handle.set_pointer(CURLOPT_URL, url.as_ptr())?;
+    handle.set_pointer(CURLOPT_USERAGENT, agent.as_ptr())?;
+    handle.set_long(CURLOPT_FOLLOWLOCATION, 1)?;
+    handle.set_long(CURLOPT_NOSIGNAL, 1)?;
+    // Mojang's endpoint must present a valid, trusted TLS certificate.
+    handle.set_long(CURLOPT_SSL_VERIFYPEER, 1)?;
+    handle.set_long(CURLOPT_SSL_VERIFYHOST, 2)?;
+    handle.set_long(CURLOPT_TIMEOUT_MS, 10_000)?;
+    handle.set_long(CURLOPT_CONNECTTIMEOUT_MS, 5_000)?;
+    handle.set_callback(CURLOPT_WRITEFUNCTION, write_callback)?;
+    handle.set_pointer(
+        CURLOPT_WRITEDATA,
+        &mut body as *mut Vec<u8> as *const Vec<u8>,
+    )?;
+    handle.perform()?;
+    let status = handle.response_code()?;
 
     if status != 200 {
         let detail = String::from_utf8_lossy(&body);
-        let detail = detail.trim();
+        let detail: String = detail.trim().chars().take(256).collect();
         return Err(if detail.is_empty() {
             format!("session server returned HTTP {status}")
         } else {
@@ -218,23 +277,45 @@ fn parse_properties(json: &str) -> Vec<MojangProperty> {
     properties
 }
 
-/// Finds a top-level string field by key and decodes JSON escapes.
+/// Finds a string field by key at the current object's depth and decodes JSON
+/// escapes. Strings inside nested objects or inside other string values cannot
+/// be mistaken for the key.
 fn find_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
     let bytes = json.as_bytes();
-    let mut pos = start;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'"' => {
+                let (candidate, consumed) = parse_json_string(&json[pos..])?;
+                if depth == 1 && candidate == key {
+                    let mut cursor = pos + consumed;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if bytes.get(cursor) != Some(&b':') {
+                        return None;
+                    }
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    return parse_json_string(&json[cursor..]).map(|(value, _)| value);
+                }
+                pos += consumed;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                pos += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
     }
-    if pos >= bytes.len() || bytes[pos] != b':' {
-        return None;
-    }
-    pos += 1;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    parse_json_string(&json[pos..]).map(|(value, _)| value)
+    None
 }
 
 fn parse_json_string(input: &str) -> Option<(String, usize)> {
@@ -290,8 +371,11 @@ fn parse_json_string(input: &str) -> Option<(String, usize)> {
                                 return None;
                             }
                             let second = parse_hex4(input.get(pos + 2..pos + 6)?)?;
+                            if !(0xdc00..=0xdfff).contains(&second) {
+                                return None;
+                            }
                             pos += 6;
-                            0x10000 + (((first - 0xd800) as u32) << 10) + (second - 0xdc00) as u32
+                            0x1_0000 + (((first as u32 - 0xd800) << 10) | (second as u32 - 0xdc00))
                         } else {
                             first as u32
                         };
@@ -363,6 +447,11 @@ unsafe extern "C" fn write_callback(
     // SAFETY: `userdata` is the `&mut Vec<u8>` passed to `curl_easy_setopt`
     // and is still alive while `curl_easy_perform` runs.
     let body = unsafe { &mut *userdata.cast::<Vec<u8>>() };
+    // Returning a short write aborts the transfer with CURLE_WRITE_ERROR
+    // instead of letting a hostile endpoint exhaust server memory.
+    if total > MAX_RESPONSE_BODY.saturating_sub(body.len()) {
+        return 0;
+    }
     body.extend_from_slice(bytes);
     total
 }
@@ -391,5 +480,77 @@ mod tests {
     #[test]
     fn url_encoding_keeps_unreserved_bytes() {
         assert_eq!(url_encode("A b~c"), "A%20b~c");
+    }
+
+    #[test]
+    fn parser_ignores_nested_keys() {
+        let json = r#"{"id":"abc","name":"Notch","properties":[{"name":"fake","value":"x"}]}"#;
+        assert_eq!(find_string(json, "name").as_deref(), Some("Notch"));
+        assert_eq!(find_string(json, "id").as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn surrogate_pairs_are_validated() {
+        assert_eq!(parse_json_string(r#""\ud83d\ude00""#).unwrap().0, "😀");
+        assert!(parse_json_string(r#""\ud800\ud800""#).is_none());
+        assert!(parse_json_string(r#""\udc00""#).is_none());
+    }
+
+    #[test]
+    fn libcurl_options_are_accepted() {
+        ensure_curl().unwrap();
+        let handle = Easy::new().unwrap();
+        let url =
+            CString::new("https://sessionserver.mojang.com/session/minecraft/hasJoined").unwrap();
+        let agent = CString::new("Axion-test").unwrap();
+        let mut sink = Vec::new();
+        assert!(handle.set_pointer(CURLOPT_URL, url.as_ptr()).is_ok());
+        assert!(handle
+            .set_pointer(CURLOPT_USERAGENT, agent.as_ptr())
+            .is_ok());
+        assert!(handle.set_long(CURLOPT_FOLLOWLOCATION, 1).is_ok());
+        assert!(handle.set_long(CURLOPT_NOSIGNAL, 1).is_ok());
+        assert!(handle.set_long(CURLOPT_SSL_VERIFYPEER, 1).is_ok());
+        assert!(handle.set_long(CURLOPT_SSL_VERIFYHOST, 2).is_ok());
+        assert!(handle.set_long(CURLOPT_TIMEOUT_MS, 10_000).is_ok());
+        assert!(handle.set_long(CURLOPT_CONNECTTIMEOUT_MS, 5_000).is_ok());
+        assert!(handle
+            .set_callback(CURLOPT_WRITEFUNCTION, write_callback)
+            .is_ok());
+        assert!(handle
+            .set_pointer(
+                CURLOPT_WRITEDATA,
+                &mut sink as *mut Vec<u8> as *const Vec<u8>
+            )
+            .is_ok());
+        assert_eq!(handle.response_code().unwrap(), 0);
+    }
+
+    #[test]
+    fn response_body_is_capped() {
+        let mut sink = Vec::new();
+        let chunk = [7u8; 8];
+        let written = unsafe {
+            write_callback(
+                chunk.as_ptr().cast_mut().cast(),
+                1,
+                chunk.len(),
+                &mut sink as *mut Vec<u8> as *mut c_void,
+            )
+        };
+        assert_eq!(written, chunk.len());
+        assert_eq!(sink, chunk);
+
+        let oversized = vec![0u8; MAX_RESPONSE_BODY + 1];
+        let rejected = unsafe {
+            write_callback(
+                oversized.as_ptr().cast_mut().cast(),
+                1,
+                oversized.len(),
+                &mut sink as *mut Vec<u8> as *mut c_void,
+            )
+        };
+        assert_eq!(rejected, 0);
+        assert_eq!(sink.len(), chunk.len());
     }
 }

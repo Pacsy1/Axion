@@ -75,8 +75,9 @@ pub struct Connection {
     last_pong: AtomicU64,
     pending_keepalive: AtomicI64,
     protocol_version: AtomicI32,
-    pending_server_id: RwLock<Option<String>>,
-    pending_verify_token: RwLock<Option<[u8; 4]>>,
+    /// Single lock so the server id and verify token cannot be observed or
+    /// consumed independently by concurrent tasks.
+    pending_login: RwLock<Option<(String, [u8; 4])>>,
     compression_threshold: AtomicI32,
     cipher: Mutex<Option<CipherStream>>,
     closed: AtomicBool,
@@ -100,8 +101,7 @@ impl Connection {
             last_pong: AtomicU64::new(0),
             pending_keepalive: AtomicI64::new(0),
             protocol_version: AtomicI32::new(0),
-            pending_server_id: RwLock::new(None),
-            pending_verify_token: RwLock::new(None),
+            pending_login: RwLock::new(None),
             compression_threshold: AtomicI32::new(-1),
             cipher: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -145,28 +145,17 @@ impl Connection {
     /// Records the server id and verify token for a pending encryption handshake.
     pub fn begin_login_verification(&self, server_id: String, token: [u8; 4]) {
         *self
-            .pending_server_id
+            .pending_login
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(server_id);
-        *self
-            .pending_verify_token
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(token);
+            .unwrap_or_else(|e| e.into_inner()) = Some((server_id, token));
     }
 
     /// Takes and clears the pending encryption verification challenge.
     pub fn take_login_verification(&self) -> Option<(String, [u8; 4])> {
-        let token = self
-            .pending_verify_token
+        self.pending_login
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let server_id = self
-            .pending_server_id
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        Some((server_id?, token?))
+            .take()
     }
 
     /// Protocol version sent in the handshake.
@@ -268,9 +257,19 @@ impl Connection {
                 Ok(None) => {}
                 Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
             }
+            // Read at most one frame's worth of bytes. Otherwise a single
+            // `read` could swallow bytes sent after Set Compression or
+            // Encryption Response and decrypt/decode them with the old
+            // settings, permanently desynchronising the connection.
+            let wanted = self
+                .decoder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .needed_bytes()
+                .clamp(1, buffer.len());
             let read = {
                 let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-                stream.read(&mut buffer)
+                stream.read(&mut buffer[..wanted])
             };
             match read {
                 Ok(0) => {
@@ -324,6 +323,18 @@ impl Connection {
                 Some(replaced) => body = replaced,
                 None => return Ok(()),
             }
+        }
+        self.write_frame(id, &body)
+    }
+
+    /// Sends a handshake-critical packet bypassing plugin events.
+    ///
+    /// Cancelling Encryption Begin, Set Compression or Login Success would
+    /// leave the client waiting forever on a protocol transition, so those
+    /// packets are written directly.
+    pub fn send_protocol(&self, id: u32, body: Vec<u8>) -> io::Result<()> {
+        if self.is_closed() {
+            return Ok(());
         }
         self.write_frame(id, &body)
     }
@@ -424,6 +435,7 @@ pub fn inbound_kind(state: ClientState, id: u32) -> u32 {
         (ClientState::Login, packets::login::ACKNOWLEDGED) => PK_LOGIN_ACK,
         (ClientState::Config, packets::config::FINISH) => PK_FINISH_CONFIG,
         (ClientState::Config, packets::config::KEEP_ALIVE) => PK_KEEP_ALIVE,
+        (ClientState::Config, packets::config::PING) => axion_api::PK_PING,
         (ClientState::Play, packets::play::CHAT_MESSAGE) => PK_CHAT,
         (ClientState::Play, packets::play::KEEP_ALIVE_IN) => PK_KEEP_ALIVE,
         (ClientState::Play, packets::play::POSITION_IN | packets::play::POSITION_LOOK_IN) => {
@@ -559,6 +571,18 @@ impl SharedState {
     /// Sends a packet to one connection.
     pub fn send(&self, connection: &Connection, id: u32, body: Vec<u8>) -> bool {
         match connection.send(self, id, body) {
+            Ok(()) => true,
+            Err(error) => {
+                self.log(0, &format!("write to {} failed: {error}", connection.addr));
+                connection.close();
+                false
+            }
+        }
+    }
+
+    /// Sends a handshake-critical packet without plugin interception.
+    pub fn send_protocol(&self, connection: &Connection, id: u32, body: Vec<u8>) -> bool {
+        match connection.send_protocol(id, body) {
             Ok(()) => true,
             Err(error) => {
                 self.log(0, &format!("write to {} failed: {error}", connection.addr));

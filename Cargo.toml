@@ -5,6 +5,7 @@ members = [
     "axion-protocol",
     "axion-core",
     "axion-server",
+    "axion-tools",
     "examples/hello-plugin",
     "examples/event-plugin",
 ]

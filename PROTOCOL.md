@@ -49,7 +49,7 @@ Encryption is skipped only when both `encryption = false` and `online-mode = fal
 
 ## Configuration registries
 
-`tools/gen_registries.py` converts the captured vanilla `data/26.3/loginPacket.json` into `axion-protocol/data/registries-26.3.bin`. The runtime embeds that blob with `include_bytes!`, parses it once, and sends the registries in captured vanilla order, which defines holder ids.
+The Rust `axion-tools gen-registries` binary converts the captured vanilla `data/26.3/loginPacket.json` into `axion-protocol/data/registries-26.3.bin`; run it with `--check` to verify the committed blob byte-for-byte. The runtime embeds that blob with `include_bytes!`, parses it once, and sends the registries in captured vanilla order, which defines holder ids.
 
 Blob format:
 

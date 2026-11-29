@@ -67,13 +67,14 @@ compression-threshold = 256
 | `axion-protocol` | VarInt framing, Java NBT, 26.3 packet ids/builders/parsers, vendored registry blob |
 | `axion-core` | Server runtime, TCP state machine, tick loop, shared state, plugin managers |
 | `axion-server` | Thin binary and CLI |
+| `axion-tools` | Rust registry generator and end-to-end smoke test binaries |
 | `examples/hello-plugin` | Minimal `cdylib` using `export_plugin!` |
 | `examples/event-plugin` | `cdylib` using the C ABI host table to subscribe to an event |
 
 Supporting files:
 
 - `data/26.3/` — snapshots of the protocol schema and a captured vanilla login packet.
-- Registry generation and end-to-end smoke testing are being ported to Rust targets; see `TODO.md` sections 4 and 13.
+- `axion-tools` owns registry generation and end-to-end smoke testing; see `TODO.md` sections 4 and 13.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [PLUGINS.md](PLUGINS.md), [PROTOCOL.md](PROTOCOL.md) and [NOTICE](NOTICE).
 
@@ -83,9 +84,11 @@ See [ARCHITECTURE.md](ARCHITECTURE.md), [PLUGINS.md](PLUGINS.md), [PROTOCOL.md](
 cargo test --workspace
 cargo build --release --workspace
 cargo doc --no-deps --workspace
+cargo run -p axion-tools --bin gen_registries -- --check
+cargo run --release -p axion-tools --bin smoke_test
 ```
 
-The public Rust API is documented with Rustdoc; use `cargo doc --no-deps --workspace --open` to browse it locally. Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. Registry regeneration and smoke tests are tracked as Rust targets in `TODO.md` sections 4 and 13.
+The public Rust API is documented with Rustdoc; use `cargo doc --no-deps --workspace --open` to browse it locally. Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers uncompressed, compressed, and encrypted+compressed login paths.
 
 ## Known limitations
 

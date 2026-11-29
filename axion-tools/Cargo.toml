@@ -1,0 +1,10 @@
+[package]
+name = "axion-tools"
+description = "Rust registry generator and end-to-end smoke test for Axion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axion-protocol = { path = "../axion-protocol" }

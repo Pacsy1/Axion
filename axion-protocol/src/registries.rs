@@ -1,8 +1,8 @@
 //! Pre-encoded vanilla 26.3 registry data, sent during configuration.
 //!
-//! The blob is produced by `tools/gen_registries.py` from the captured vanilla
-//! `loginPacket.json`. Keeping it as bytes avoids a JSON parser and an NBT encoder in
-//! the hot path, and lets the server send registries verbatim.
+//! The blob is produced by the Rust `axion-tools gen_registries` binary from the
+//! captured vanilla `loginPacket.json`. Keeping it as bytes avoids a JSON parser
+//! and an NBT encoder in the hot path, and lets the server send registries verbatim.
 
 use std::sync::OnceLock;
 

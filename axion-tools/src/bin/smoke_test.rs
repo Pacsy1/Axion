@@ -1,0 +1,613 @@
+//! End-to-end smoke test for the Axion server binary, written in Rust.
+//!
+//! Each scenario starts the release server with a temporary config, drives the
+//! real Minecraft 26.3 wire format as a client, then stops the server and
+//! checks its log. Scenarios cover uncompressed login, compressed login and
+//! encrypted + compressed login. No third-party crates or Python are needed.
+
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use axion_protocol::compression::decode_compressed;
+use axion_protocol::crypto::CipherStream;
+use axion_protocol::packets::{config, login, play, status};
+use axion_protocol::{
+    frame_packet_compressed, offline_uuid, Cursor, Writer, MAX_FRAME_LEN, PROTOCOL_VERSION,
+};
+use axion_tools::rsa::encrypt_public_der;
+
+const BASE_PORT: u16 = 25599;
+const COMPRESSION_THRESHOLD: i32 = 256;
+const REGISTRY_COUNT: usize = 32;
+const PLUGIN_NAMES: [&str; 2] = [
+    "libaxion_example_hello_plugin.so",
+    "libaxion_example_event_plugin.so",
+];
+
+/// One decoded clientbound frame.
+struct Frame {
+    id: u32,
+    body: Vec<u8>,
+    compressed: bool,
+}
+
+struct Scenario {
+    name: &'static str,
+    port: u16,
+    encryption: bool,
+    threshold: i32,
+    username: &'static str,
+}
+
+impl Scenario {
+    fn expect_compression(&self) -> bool {
+        self.threshold >= 0
+    }
+}
+
+struct TestClient {
+    stream: TcpStream,
+    buffer: Vec<u8>,
+    cipher: Option<CipherStream>,
+    threshold: i32,
+    deadline: Instant,
+    compressed_sent: usize,
+    compressed_received: usize,
+}
+
+impl TestClient {
+    fn connect(port: u16, server: &mut Child) -> Result<Self, String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(stream) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(100)))
+                        .map_err(|e| e.to_string())?;
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Self {
+                        stream,
+                        buffer: Vec::with_capacity(8 * 1024),
+                        cipher: None,
+                        threshold: -1,
+                        deadline: Instant::now() + Duration::from_secs(15),
+                        compressed_sent: 0,
+                        compressed_received: 0,
+                    });
+                }
+                Err(error) => {
+                    if server.try_wait().map_err(|e| e.to_string())?.is_some() {
+                        return Err("server exited before accepting connections".to_owned());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("could not connect to port {port}: {error}"));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, id: u32, body: &[u8]) -> Result<(), String> {
+        let payload_len = Writer::with_capacity(body.len() + 1)
+            .write_varint(id as i32)
+            .write_bytes(body)
+            .len();
+        let compressed = self.threshold >= 0 && payload_len >= self.threshold as usize;
+        let mut frame = frame_packet_compressed(id, body, self.threshold);
+        if let Some(cipher) = self.cipher.as_mut() {
+            cipher
+                .encrypt(&mut frame)
+                .map_err(|error| format!("AES encryption failed: {error}"))?;
+        }
+        self.stream.write_all(&frame).map_err(|e| e.to_string())?;
+        if compressed {
+            self.compressed_sent += 1;
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> Result<Frame, String> {
+        loop {
+            if let Some(frame) = self.take_frame()? {
+                return Ok(frame);
+            }
+            if Instant::now() >= self.deadline {
+                return Err("timed out waiting for a packet".to_owned());
+            }
+            let mut chunk = [0u8; 8 * 1024];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Err("server closed the connection".to_owned()),
+                Ok(count) => {
+                    if let Some(cipher) = self.cipher.as_mut() {
+                        cipher
+                            .decrypt(&mut chunk[..count])
+                            .map_err(|error| format!("AES decryption failed: {error}"))?;
+                    }
+                    self.buffer.extend_from_slice(&chunk[..count]);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+
+    fn take_frame(&mut self) -> Result<Option<Frame>, String> {
+        let Some((length, header)) = peek_varint(&self.buffer) else {
+            return Ok(None);
+        };
+        if length == 0 || length > MAX_FRAME_LEN {
+            return Err(format!("invalid frame length {length}"));
+        }
+        if self.buffer.len() < header + length {
+            return Ok(None);
+        }
+        // The length VarInt is framing overhead, not part of the frame body.
+        let frame: Vec<u8> = self.buffer[header..header + length].to_vec();
+        self.buffer.drain(..header + length);
+        let (payload, compressed) = if self.threshold >= 0 {
+            let mut wrapper = Cursor::new(&frame);
+            let uncompressed_len = wire(wrapper.read_varint())?;
+            if uncompressed_len < 0 {
+                return Err("negative uncompressed frame length".to_owned());
+            }
+            if uncompressed_len == 0 {
+                (wrapper.read_rest().to_vec(), false)
+            } else {
+                (
+                    decode_compressed(&frame, MAX_FRAME_LEN).map_err(|e| e.to_string())?,
+                    true,
+                )
+            }
+        } else {
+            (frame, false)
+        };
+        let mut packet = Cursor::new(&payload);
+        let id = wire(packet.read_varint())? as u32;
+        if compressed {
+            self.compressed_received += 1;
+        }
+        Ok(Some(Frame {
+            id,
+            body: packet.read_rest().to_vec(),
+            compressed,
+        }))
+    }
+
+    fn expect(&mut self, id: u32) -> Result<Vec<u8>, String> {
+        let frame = self.read_frame()?;
+        if frame.id != id {
+            return Err(format!(
+                "expected packet 0x{id:02x}, received 0x{:02x} ({} body bytes: {})",
+                frame.id,
+                frame.body.len(),
+                hex(&frame.body[..frame.body.len().min(16)])
+            ));
+        }
+        Ok(frame.body)
+    }
+
+    fn enable_encryption(&mut self, secret: &[u8]) -> Result<(), String> {
+        self.cipher = Some(CipherStream::new(secret)?);
+        Ok(())
+    }
+
+    fn set_compression(&mut self, threshold: i32) {
+        self.threshold = threshold;
+    }
+}
+
+fn peek_varint(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut value = 0usize;
+    for index in 0..5 {
+        let byte = *bytes.get(index)?;
+        value |= usize::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some((value, index + 1));
+        }
+    }
+    None
+}
+
+fn wire<T>(result: axion_protocol::Result<T>) -> Result<T, String> {
+    result.map_err(|error| error.to_string())
+}
+
+fn ensure(condition: bool, message: impl Into<String>) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.into())
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("axion-tools must live in the workspace root")
+        .to_path_buf()
+}
+
+fn wait_for_free_port(port: u16) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(_) => return Ok(()),
+            Err(error) if Instant::now() >= deadline => {
+                return Err(format!("port {port} is still in use: {error}"));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+fn stop_server(mut server: Child) -> Result<String, String> {
+    if let Some(stdin) = server.stdin.as_mut() {
+        let _ = writeln!(stdin, "stop");
+        let _ = stdin.flush();
+    }
+    // Closing stdin prevents the console watcher from blocking `wait`.
+    server.stdin.take();
+    let output = server.wait_with_output().map_err(|e| e.to_string())?;
+    let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok(log)
+}
+
+fn test_status(client: &mut TestClient, port: u16) -> Result<(), String> {
+    client.send(0x00, &handshake(port, 1))?;
+    client.send(status::REQUEST, &[])?;
+    let body = client.expect(status::SERVER_INFO)?;
+    let info = wire(Cursor::new(&body).read_string())?;
+    ensure(
+        info.contains("\"protocol\":777"),
+        format!("bad status JSON: {info}"),
+    )?;
+    ensure(
+        info.contains("\"name\":\"26.3\""),
+        format!("bad status JSON: {info}"),
+    )?;
+    client.send(status::PING, &123456789i64.to_be_bytes())?;
+    let body = client.expect(status::PONG)?;
+    ensure(
+        wire(Cursor::new(&body).read_i64())? == 123456789,
+        "pong did not echo the ping payload",
+    )
+}
+
+fn handshake(port: u16, next_state: i32) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.write_varint(PROTOCOL_VERSION)
+        .write_string("127.0.0.1")
+        .write_u16(port)
+        .write_varint(next_state);
+    out.into_inner()
+}
+
+fn login_start(name: &str) -> Vec<u8> {
+    // A deliberately wrong client UUID: offline mode must derive the identity
+    // from the username instead of trusting this value.
+    let mut out = Writer::new();
+    out.write_string(name).write_bytes(&[0xaa; 16]);
+    out.into_inner()
+}
+
+fn verify_login_success(body: &[u8], name: &str) -> Result<(), String> {
+    let mut cursor = Cursor::new(body);
+    let uuid = wire(cursor.read_uuid())?;
+    let expected = offline_uuid(name);
+    ensure(
+        uuid == expected,
+        format!(
+            "expected offline UUID {}, got {}",
+            hex(&expected),
+            hex(&uuid)
+        ),
+    )?;
+    ensure(
+        wire(cursor.read_string())? == name,
+        "login username mismatch",
+    )?;
+    ensure(
+        wire(cursor.read_varint())? == 0,
+        "unexpected profile properties",
+    )?;
+    let session = wire(cursor.read_uuid())?;
+    ensure(session[6] & 0xf0 == 0x40, "session UUID is not version 4")?;
+    ensure(session[8] & 0xc0 == 0x80, "session UUID has a bad variant")?;
+    ensure(cursor.is_empty(), "trailing login success bytes")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn encrypted_login(client: &mut TestClient) -> Result<(), String> {
+    let body = client.expect(login::ENCRYPTION_BEGIN)?;
+    let mut cursor = Cursor::new(&body);
+    let _server_id = wire(cursor.read_string())?;
+    let public_der = wire(cursor.read_byte_array())?;
+    let token = wire(cursor.read_byte_array())?;
+    let authenticate = wire(cursor.read_bool())?;
+    ensure(!authenticate, "offline mode must not request Mojang auth")?;
+    ensure(!token.is_empty(), "empty verify token")?;
+
+    let secret = [0x5au8; 16];
+    let mut response = Writer::new();
+    response
+        .write_byte_array(&encrypt_public_der(&public_der, &secret)?)
+        .write_byte_array(&encrypt_public_der(&public_der, &token)?);
+    // The response itself is sent in the clear; encryption starts afterwards.
+    client.send(login::ENCRYPTION_BEGIN, response.as_slice())?;
+    client.enable_encryption(&secret)
+}
+
+fn chat_body(message: &str) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.write_string(message)
+        .write_i64(0) // timestamp
+        .write_i64(0) // salt
+        .write_bool(false) // no signature
+        .write_varint(0) // message count
+        .write_bytes(&[0, 0, 0]) // acknowledged
+        .write_u8(0); // checksum
+    out.into_inner()
+}
+
+fn system_chat_text(body: &[u8]) -> Result<String, String> {
+    let mut cursor = Cursor::new(body);
+    let tag = wire(cursor.read_u8())?;
+    ensure(tag == 8, format!("expected NBT string tag, got {tag}"))?;
+    let length = wire(cursor.read_u16())? as usize;
+    let bytes = wire(cursor.read_bytes(length))?;
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|error| error.to_string())
+}
+
+fn finish_login_and_play(
+    client: &mut TestClient,
+    name: &str,
+    expect_compression: bool,
+) -> Result<(), String> {
+    client.send(login::ACKNOWLEDGED, &[])?;
+    let mut registries = 0usize;
+    let mut compressed_registries = 0usize;
+    let mut flags = false;
+    let mut packs = false;
+    loop {
+        let frame = client.read_frame()?;
+        match frame.id {
+            config::REGISTRY_DATA => {
+                registries += 1;
+                if frame.compressed {
+                    compressed_registries += 1;
+                }
+            }
+            config::FEATURE_FLAGS => flags = true,
+            config::KNOWN_PACKS => packs = true,
+            config::FINISH => break,
+            other => return Err(format!("unexpected configuration packet 0x{other:02x}")),
+        }
+    }
+    ensure(
+        registries == REGISTRY_COUNT && flags && packs,
+        format!("expected {REGISTRY_COUNT} registries, flags and packs; got {registries}/{flags}/{packs}"),
+    )?;
+    if expect_compression {
+        ensure(
+            compressed_registries > 0,
+            "registry frames should be zlib-compressed at threshold 256",
+        )?;
+    }
+
+    client.send(config::FINISH, &[])?;
+    let body = client.expect(play::LOGIN)?;
+    let mut login = Cursor::new(&body);
+    ensure(wire(login.read_i32())? > 0, "invalid entity id")?;
+    ensure(wire(login.read_u8())? == 0, "server reported hardcore mode")?;
+    ensure(wire(login.read_varint())? == 3, "unexpected world count")?;
+
+    // Long enough that the 256-byte threshold compresses the client's frame,
+    // proving the server accepts compressed serverbound packets after login.
+    let message = format!("hello from {name} Rust smoke test {}", "x".repeat(320));
+    let before = client.compressed_sent;
+    client.send(play::CHAT_MESSAGE, &chat_body(&message))?;
+    if expect_compression {
+        ensure(
+            client.compressed_sent > before,
+            "serverbound chat frame was not compressed",
+        )?;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if Instant::now() >= deadline {
+            return Err("chat broadcast was not received".to_owned());
+        }
+        let frame = client.read_frame()?;
+        if frame.id == play::SYSTEM_CHAT && system_chat_text(&frame.body)?.contains(&message) {
+            break;
+        }
+    }
+    if expect_compression {
+        ensure(
+            client.compressed_received > 0,
+            "no compressed clientbound frames were received",
+        )?;
+    }
+    Ok(())
+}
+
+fn test_login(client: &mut TestClient, scenario: &Scenario) -> Result<(), String> {
+    client.send(login::START, &login_start(scenario.username))?;
+    if scenario.encryption {
+        encrypted_login(client)?;
+    }
+    if scenario.expect_compression() {
+        let body = client.expect(login::COMPRESS)?;
+        let threshold = wire(Cursor::new(&body).read_varint())?;
+        ensure(
+            threshold == scenario.threshold,
+            format!(
+                "Set Compression advertised {threshold}, expected {}",
+                scenario.threshold
+            ),
+        )?;
+        client.set_compression(threshold);
+    }
+    let body = client.expect(login::SUCCESS)?;
+    verify_login_success(&body, scenario.username)?;
+    finish_login_and_play(client, scenario.username, scenario.expect_compression())
+}
+
+fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Result<(), String> {
+    let directory = env::temp_dir().join(format!(
+        "axion-smoke-{}-{}",
+        std::process::id(),
+        scenario.name
+    ));
+    if directory.exists() {
+        fs::remove_dir_all(&directory).map_err(|e| e.to_string())?;
+    }
+    let plugin_dir = directory.join("plugins");
+    fs::create_dir_all(&plugin_dir).map_err(|e| e.to_string())?;
+    for plugin in plugins {
+        let name = plugin.file_name().ok_or("plugin has no file name")?;
+        fs::copy(plugin, plugin_dir.join(name)).map_err(|e| e.to_string())?;
+    }
+    let config = directory.join("server.toml");
+    fs::write(
+        &config,
+        format!(
+            "port = {}\n\
+             motd = \"Axion Rust smoke test\"\n\
+             plugins-dir = \"{}\"\n\
+             online-mode = false\n\
+             encryption = {}\n\
+             compression-threshold = {}\n\
+             spawn-chunk-radius = 0\n",
+            scenario.port,
+            plugin_dir.display(),
+            scenario.encryption,
+            scenario.threshold
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    wait_for_free_port(scenario.port)?;
+    let mut server = Command::new(binary)
+        .arg("--config")
+        .arg(&config)
+        .current_dir(&directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not start {}: {error}", binary.display()))?;
+
+    let tests = (|| {
+        let mut status_client = TestClient::connect(scenario.port, &mut server)?;
+        test_status(&mut status_client, scenario.port)?;
+        drop(status_client);
+
+        let mut client = TestClient::connect(scenario.port, &mut server)?;
+        client.send(0x00, &handshake(scenario.port, 2))?;
+        test_login(&mut client, scenario)
+    })();
+
+    let log = stop_server(server)?;
+    let _ = fs::remove_dir_all(&directory);
+    if let Err(error) = tests {
+        return Err(format!(
+            "{} scenario failed: {error}\n--- server log ---\n{log}",
+            scenario.name
+        ));
+    }
+
+    for needle in [
+        "loaded plugin hello-plugin".to_owned(),
+        "loaded plugin event-plugin".to_owned(),
+        format!("event-plugin saw join: {}", scenario.username),
+        format!("listening on 0.0.0.0:{}", scenario.port),
+    ] {
+        ensure(
+            log.contains(&needle),
+            format!("server log is missing `{needle}`:\n{log}"),
+        )?;
+    }
+    println!("{} scenario OK", scenario.name);
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let root = workspace_root();
+    let binary = root.join("target/release/axion");
+    let plugins: Vec<PathBuf> = PLUGIN_NAMES
+        .iter()
+        .map(|name| root.join("target/release").join(name))
+        .collect();
+    for path in std::iter::once(&binary).chain(plugins.iter()) {
+        ensure(
+            path.is_file(),
+            format!(
+                "missing {}; run `cargo build --release --workspace` first",
+                path.display()
+            ),
+        )?;
+    }
+
+    let scenarios = [
+        Scenario {
+            name: "uncompressed",
+            port: BASE_PORT,
+            encryption: false,
+            threshold: -1,
+            username: "SmokeTest",
+        },
+        Scenario {
+            name: "compressed",
+            port: BASE_PORT + 1,
+            encryption: false,
+            threshold: COMPRESSION_THRESHOLD,
+            username: "CompressedTest",
+        },
+        Scenario {
+            name: "encrypted-compressed",
+            port: BASE_PORT + 2,
+            encryption: true,
+            threshold: COMPRESSION_THRESHOLD,
+            username: "EncryptedTest",
+        },
+    ];
+    for scenario in &scenarios {
+        run_scenario(&binary, &plugins, scenario)?;
+    }
+    println!("all Rust smoke tests passed");
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("smoke_test: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

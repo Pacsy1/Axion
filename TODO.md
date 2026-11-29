@@ -29,8 +29,8 @@ Owner: primary agent
 - [x] Wire zlib packet compression into runtime.
 - [x] Wire online-mode Mojang session verification.
 - [x] Rust integration test for encrypted + compressed offline login.
-- [~] Replace Python tooling with Rust binaries and delete `tools/*.py` / `__pycache__`.
-- [~] Run full `cargo fmt`, `cargo test --workspace`, `cargo build --release --workspace`, Rust smoke test.
+- [x] Replace Python tooling with Rust binaries and delete `tools/*.py` / `__pycache__`.
+- [x] Run full `cargo fmt`, `cargo test --workspace`, `cargo build --release --workspace`, Rust smoke test.
 - [x] Commit regularly and push to `origin/main` (baseline `0ea3800`).
 
 ---
@@ -63,23 +63,31 @@ MVP acceptance criteria: server starts, accepts clients, ticks at 20 TPS, and st
 
 Owner: audit agent
 
+Acceptance criteria for this section:
+- Frame layout: `Length = VarInt(len(data))`; with compression enabled `data = VarInt(uncompressedLength) + payload`, where `0` means the payload is uncompressed and shorter than the threshold. The payload is packet id + body. Length and declared uncompressed length are capped at `MAX_FRAME_LEN` (2 MiB).
+- `Set Compression` is written with the *old* framing; outbound/inbound switching happens only after that packet is on the wire. Threshold `>= 0` compresses payloads whose length is `>= threshold`, `-1` disables, `0` compresses every packet. The compression header must agree with the threshold.
+- AES-128-CFB8 uses a zero IV and independent inbound/outbound EVP contexts. Byte-at-a-time decrypt/encrypt must equal bulk updates; socket reads must never straddle a cipher or compression transition.
+- A malformed VarInt length, non-positive length, oversized frame, or inconsistent compression header disconnects the client rather than spinning in the read loop.
+- Every login/configuration packet id used by the server matches `data/26.3/protocol.json` for protocol 777, and an automated Rust test drives handshake → encryption → compression → Login Acknowledged → configuration → play.
+
 - [x] Handshake/status/login/configuration/play state machine.
 - [x] VarInt/Long/String/UUID/NBT codecs.
 - [x] Bundled 26.3 registry payloads.
 - [x] Status ping with 26.3 protocol number 777.
-- [~] Set Compression framing and threshold semantics.
-- [~] AES-128-CFB8 encrypted connection state.
+- [x] Set Compression framing and threshold semantics (boundary, `0`, `-1`, header validation; unit tests).
+- [x] AES-128-CFB8 encrypted connection state (bulk vs byte-at-a-time equivalence tested).
+- [x] `Login Acknowledged` → configuration → play transition verification (Rust integration test with encryption + compression).
+- [x] Packet size limits and malformed-packet hardening (VarInt errors disconnect; 2 MiB cap).
+- [x] Compression bomb protection and decompression memory caps (declared length checked before allocation).
+- [x] Socket reads limited to one frame so cipher/compression changes cannot desynchronise buffered bytes.
 - [ ] Verify every packet id against 26.3 protocol JSON after each upstream release.
 - [ ] Full serverbound packet dispatcher for all play-state packets.
 - [ ] Clientbound packet builders for chunks, entities, effects, sounds, particles.
 - [ ] Keepalive packets and timeout handling.
-- [ ] `Login Acknowledged` → configuration → play transition verification.
 - [ ] Configuration phase packet handling (registry ack, finish config).
 - [ ] Resource pack send/ack flow.
 - [ ] Transfer/reconnect packet support.
-- [ ] Packet size limits and malformed-packet hardening.
 - [ ] Frame decoder fuzz tests.
-- [ ] Compression bomb protection and decompression memory caps.
 - [ ] Per-state packet allowlist enforced centrally.
 - [ ] Protocol version rejection with friendly disconnect message.
 - [ ] IPv6 bind support and dual-stack configuration.
@@ -90,24 +98,31 @@ Owner: audit agent
 
 Owner: audit agent
 
-- [~] RSA 1024-bit encryption begin/response handshake.
-- [~] Verify-token comparison.
-- [~] AES shared-secret ciphers with separate inbound/outbound state.
-- [~] SHA-1 Mojang server hash using `serverId + secret + DER public key`.
-- [~] Mojang `hasJoined` verification via libcurl.
-- [~] Offline UUID derivation instead of trusting client UUID.
+Acceptance criteria for this section:
+- Encryption Begin carries the DER `SubjectPublicKeyInfo` and a random 4-byte token; both Encryption Response fields are RSA/PKCS#1 v1.5 decrypted, and the decrypted token must match the challenge using a constant-time comparison.
+- AES-128-CFB8 uses a fresh 16-byte shared secret, zero IV, and separate EVP contexts per direction; encryption is enabled before Mojang authentication so auth failures are still sent as a valid encrypted disconnect.
+- Online mode hashes `serverId + sharedSecret + DER public key` with SHA-1 and sends lowercase hex to `hasJoined`; offline mode derives the UUID from `OfflinePlayer:<name>` and never trusts the client-supplied UUID.
+- Every libcurl `setopt`/`getinfo` result is checked, TLS peer and hostname verification are explicit, transfer timeouts are bounded, response bodies are capped, and JSON field lookup is depth-aware with validated UTF-16 surrogate pairs.
+- Malformed encryption responses, wrong-length RSA ciphertexts, oversized frames and invalid compression headers must disconnect or error, never hang.
+
+- [x] RSA 1024-bit encryption begin/response handshake (round-trip and end-to-end tests).
+- [x] Verify-token comparison (both fields RSA-decrypted; constant-time comparison).
+- [x] AES shared-secret ciphers with separate inbound/outbound state.
+- [x] SHA-1 Mojang server hash using `serverId + secret + DER public key` (known-vector test).
+- [x] Mojang `hasJoined` verification via libcurl (FFI options, timeout, status and JSON parsing unit-tested; live endpoint needs credentials).
+- [x] Offline UUID derivation instead of trusting client UUID (known vector + integration login success).
 - [x] No remote code execution from untrusted config paths.
-- [ ] Constant-time verify-token and secret comparisons where relevant.
-- [ ] Session server timeouts, retries, and clear failure messages.
+- [x] Constant-time verify-token comparison where relevant.
+- [x] TLS/certificate verification hardening for libcurl (explicit peer/host verification).
+- [x] Security regression tests for malformed encryption responses and wrong-length RSA blocks.
+- [~] Session server timeouts and clear failure messages (retries still planned).
 - [ ] Profile property validation (textures signature checks where applicable).
 - [ ] Per-IP login throttling and failed-auth backoff.
 - [ ] Maximum simultaneous connections per IP.
 - [ ] Optional allowlist / denylist with UUID support.
 - [ ] Operator permission storage with secure file permissions.
 - [ ] Disconnect reason sanitization.
-- [ ] TLS/certificate verification hardening for libcurl.
 - [ ] Log redaction for tokens, secrets, and auth URLs.
-- [ ] Security regression tests for malformed encryption responses.
 
 ---
 
@@ -115,23 +130,22 @@ Owner: audit agent
 
 Owner: rust-tools agent
 
-- [x] Registry data committed under `data/26.3/`.
-- [~] Python smoke test exists and currently passes.
-- [ ] Port `tools/smoke_test.py` to a Rust binary in a Cargo target.
-- [ ] Port `tools/gen_registries.py` to a Rust binary in a Cargo target.
-- [ ] Delete all Python sources and `__pycache__` from the repository.
-- [ ] Rust smoke test scenarios: status, offline login, configuration, play login, chat broadcast, plugin load.
-- [ ] Rust smoke test scenario: compressed login.
-- [ ] Rust smoke test scenario: encrypted + compressed login.
-- [ ] Optional Rust smoke test scenario: online-mode auth with explicit opt-in credentials.
-- [ ] Unit tests for varint edge cases and malformed frames.
-- [ ] Unit tests for compression round-trips and threshold boundaries.
-- [ ] Unit tests for RSA/AES/SHA-1 primitives.
-- [ ] Unit tests for auth JSON parsing and URL encoding.
+Acceptance criteria (all commands run from the workspace root):
+
+- [x] Registry fixtures are committed: `data/26.3/*.json` and `axion-protocol/data/registries-26.3.bin` (159,541 bytes, 32 registries, 432 entries).
+- [x] New dependency-free `axion-tools` crate supplies `gen_registries` and `smoke_test` binaries; both have crate-level `//!` docs and public items have `///` docs. `cargo doc --no-deps --workspace` succeeds (two pre-existing `axion-api` intra-doc-link warnings).
+- [x] `find tools -name '*.py' -o -name '__pycache__'` returns nothing: `tools/gen_registries.py`, `tools/smoke_test.py` and `tools/__pycache__` are deleted.
+- [x] `cargo run -p axion-tools --bin gen_registries -- --check` regenerates the blob into a temporary file and compares bytes with the committed blob: byte-for-byte match, exit 0. `--source PATH` / `--output PATH` override the defaults.
+- [x] `cargo run --release -p axion-tools --bin smoke_test` starts temporary servers on ports 25599–25601 with `encryption = false`, `compression-threshold = -1` / `256` and `online-mode = false`, and passes the baseline scenario: status ping/pong, offline login (client sends a deliberately wrong UUID; Login Success must carry the offline UUID derived from the username), 32 registry packets plus feature flags/known packs/finish, play login, chat broadcast, and `loaded plugin` / `event-plugin saw join` log checks.
+- [x] Compressed smoke scenario: `Set Compression` advertises 256, Login Success/config/play frames use compressed framing, registry frames are genuinely zlib-compressed, the client sends compressed frames after Set Compression (long chat frame), and the server accepts them.
+- [x] Encrypted + compressed smoke scenario: `encryption = true`, threshold 256; Encryption Begin DER public key is parsed with libcrypto FFI, shared secret and verify token are RSA/PKCS#1-v1.5 encrypted, AES-128-CFB8 starts before Set Compression, and encryption + compression stay active through Login Success, config, play and chat. This exposed and fixed RSA verify-token decryption in `axion-core/src/server.rs`.
+- [x] `cargo fmt --all` is clean; `cargo test --workspace` passes 55 unit/integration tests (1 pre-existing ignored doctest), including 7 new `axion-tools` tests for ordered JSON, long pairs and NBT encoding.
+- [x] `cargo build --release --workspace` succeeds; the Rust smoke binary prints `uncompressed scenario OK`, `compressed scenario OK`, `encrypted-compressed scenario OK`, `all Rust smoke tests passed`.
+- [~] Primitive unit tests exist in their owning crates (varint round-trip, partial frames, compression thresholds, RSA/AES/SHA-1, auth JSON/URL encoding); malformed-frame fuzz coverage is still missing.
+- [ ] Optional online-mode auth scenario with explicit opt-in Mojang credentials.
 - [ ] Integration tests for disconnect paths.
 - [ ] CI workflow using only Cargo commands.
 - [ ] Benchmark harness for tick time, packet throughput, and memory use.
-- [ ] Test fixtures checked into Rust constants or committed data files.
 
 ---
 
@@ -576,7 +590,7 @@ Policy: Rust and low-level C only. Docs must not present Python or other interpr
 
 Owner: primary agent
 
-Baseline: the workspace version is `0.1.0`; `--version` and the auth user agent use `CARGO_PKG_VERSION`, but status ping and server logs carry no version; there is no CI/tag/archive/checksum flow, and `tools/smoke_test.py` is still Python. Artifacts are produced with Cargo and Rust-native helpers only (system `git`/`tar` are native binaries, not project tooling).
+Baseline: the workspace version is `0.1.0`; `--version` and the auth user agent use `CARGO_PKG_VERSION`, but status ping and server logs carry no version; there is no CI/tag/archive/checksum flow. The Rust `axion-tools gen_registries` and `smoke_test` binaries replace the old Python scripts. Artifacts are produced with Cargo and Rust-native helpers only (system `git`/`tar` are native binaries, not project tooling).
 
 **MVP / P0 — first publishable 0.1 artifact:**
 

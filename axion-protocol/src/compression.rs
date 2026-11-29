@@ -127,7 +127,25 @@ fn uncompressed_frame(payload: &[u8]) -> Vec<u8> {
 }
 
 /// Decompresses the data section of a framed packet.
+///
+/// This is the unconstrained form used by tools and tests; live connections
+/// should use [`decode_compressed_limited`] so the compression header is
+/// checked against the negotiated threshold.
 pub fn decode_compressed(data: &[u8], max_frame: usize) -> Result<Vec<u8>> {
+    decode_compressed_limited(data, max_frame, None)
+}
+
+/// Decompresses a framed packet's data section and validates its header
+/// against the active compression threshold.
+///
+/// A zero uncompressed-length marker means the payload was *not* compressed
+/// and must be shorter than the threshold; a positive marker means the payload
+/// was compressed and its original length must be at least the threshold.
+pub fn decode_compressed_limited(
+    data: &[u8],
+    max_frame: usize,
+    threshold: Option<i32>,
+) -> Result<Vec<u8>> {
     let mut cursor = crate::codec::Cursor::new(data);
     let uncompressed_len = cursor.read_varint()?;
     if uncompressed_len < 0 {
@@ -138,6 +156,16 @@ pub fn decode_compressed(data: &[u8], max_frame: usize) -> Result<Vec<u8>> {
         return Err(DecodeError::TooLarge { limit: max_frame });
     }
     let compressed = cursor.read_rest();
+    if let Some(threshold) = threshold {
+        if threshold >= 0 {
+            let limit = threshold as usize;
+            if (uncompressed_len == 0 && compressed.len() >= limit)
+                || (uncompressed_len > 0 && uncompressed_len < limit)
+            {
+                return Err(DecodeError::InvalidValue("compression header"));
+            }
+        }
+    }
     if uncompressed_len == 0 {
         Ok(compressed.to_vec())
     } else {
@@ -191,5 +219,39 @@ mod tests {
         let mut payload = Cursor::new(data);
         assert_eq!(payload.read_varint().unwrap(), 0);
         assert!(payload.read_rest().starts_with(&[0x01]));
+    }
+
+    #[test]
+    fn threshold_boundary_compresses_equal_lengths() {
+        // Packet id (1 byte) + 255 body bytes reaches the 256-byte threshold.
+        let body = vec![3u8; 255];
+        let frame = frame_packet_compressed(0x42, &body, 256);
+        let mut cursor = Cursor::new(&frame);
+        let len = cursor.read_varint().unwrap() as usize;
+        let data = cursor.read_bytes(len).unwrap();
+        assert_eq!(Cursor::new(data).read_varint().unwrap(), 256);
+        assert_eq!(
+            decode_compressed_limited(data, MAX_FRAME_LEN, Some(256)).unwrap(),
+            {
+                let mut expected = Writer::new();
+                expected.write_varint(0x42).write_bytes(&body);
+                expected.into_inner()
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_compression_headers() {
+        let mut wrong_marker = Writer::new();
+        wrong_marker.write_varint(0).write_bytes(&[7u8; 256]);
+        assert!(
+            decode_compressed_limited(wrong_marker.as_slice(), MAX_FRAME_LEN, Some(256)).is_err()
+        );
+
+        let mut undersized = Writer::new();
+        undersized.write_varint(16).write_bytes(&[0u8; 2]);
+        assert!(
+            decode_compressed_limited(undersized.as_slice(), MAX_FRAME_LEN, Some(256)).is_err()
+        );
     }
 }

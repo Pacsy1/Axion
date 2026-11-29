@@ -761,6 +761,30 @@ mod tests {
     }
 
     #[test]
+    fn encryption_response_rejects_malformed_bodies() {
+        assert!(parse_encryption_response(&[]).is_none());
+        let mut missing_token = Writer::new();
+        missing_token.write_byte_array(&[1, 2, 3]);
+        assert!(parse_encryption_response(missing_token.as_slice()).is_none());
+
+        let mut trailing = Writer::new();
+        trailing
+            .write_byte_array(&[1, 2, 3])
+            .write_byte_array(&[4, 5, 6])
+            .write_u8(0);
+        assert!(parse_encryption_response(trailing.as_slice()).is_none());
+
+        let mut valid = Writer::new();
+        valid
+            .write_byte_array(&[1, 2, 3])
+            .write_byte_array(&[4, 5, 6]);
+        assert_eq!(
+            parse_encryption_response(valid.as_slice()),
+            Some((vec![1, 2, 3], vec![4, 5, 6]))
+        );
+    }
+
+    #[test]
     fn teleport_confirm_parser_reads_accepted_position() {
         let mut body = Writer::new();
         body.write_varint(42)

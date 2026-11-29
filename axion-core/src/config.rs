@@ -176,4 +176,16 @@ mod tests {
         let (_, warnings) = ServerConfig::parse("nonsense = 1\n");
         assert_eq!(warnings.len(), 1);
     }
+
+    #[test]
+    fn parses_security_options() {
+        assert_eq!(ServerConfig::default().compression_threshold, 256);
+        let (config, warnings) = ServerConfig::parse(
+            "online-mode = true\nencryption = false\ncompression-threshold = -1\n",
+        );
+        assert!(warnings.is_empty());
+        assert!(config.online_mode);
+        assert!(!config.encryption);
+        assert_eq!(config.compression_threshold, -1);
+    }
 }

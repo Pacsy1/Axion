@@ -12,6 +12,7 @@ use axion_api::{
     EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING, EVENT_TICK_END,
     EVENT_TICK_START,
 };
+use axion_protocol::crypto::constant_time_eq;
 use axion_protocol::nbt::text;
 use axion_protocol::packets::{self, LoginProperty, TabEntry};
 use axion_protocol::registries::registries;
@@ -207,17 +208,21 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>) {
                 let state = connection.state();
                 let kind = inbound_kind(state, id);
                 let player = connection.player_handle();
-                let body = match shared.events().emit_packet(
+                let replacement = shared.events().emit_packet(
                     EVENT_PACKET_INBOUND,
                     connection.id,
                     player,
                     kind,
                     0,
                     state.as_u8(),
-                    body,
-                ) {
+                    body.clone(),
+                );
+                let body = match replacement {
                     Some(body) => body,
-                    None => continue,
+                    // Plugins may cancel gameplay packets, but cancelling a
+                    // handshake/login packet would strand the client.
+                    None if state == ClientState::Play => continue,
+                    None => body,
                 };
                 if let Err(reason) = handle_packet(&shared, &connection, id, &body) {
                     shared.log(1, &format!("{}: {reason}", connection.addr));
@@ -260,6 +265,9 @@ fn handle_packet(
 ) -> Result<(), String> {
     match connection.state() {
         ClientState::Handshake => {
+            if id != 0x00 {
+                return Err(format!("unexpected handshake packet 0x{id:02x}"));
+            }
             let (version, host, port, next) =
                 packets::parse_handshake(body).ok_or_else(|| "invalid handshake".to_owned())?;
             connection.set_protocol_version(version);
@@ -413,7 +421,7 @@ fn begin_encryption(shared: &SharedState, connection: &Arc<Connection>) -> Resul
         .collect();
     let token = random_bytes::<4>();
     connection.begin_login_verification(server_id.clone(), token);
-    send(
+    send_protocol(
         shared,
         connection,
         packets::login::ENCRYPTION_BEGIN,
@@ -438,11 +446,13 @@ fn finish_encryption(
         .take_login_verification()
         .ok_or_else(|| "unexpected encryption response".to_owned())?;
     let key = shared.rsa_key()?;
+    // Both fields of the Encryption Response are RSA-encrypted with the
+    // public key sent in Encryption Begin.
+    let secret = key.decrypt(&encrypted_secret)?;
     let token = key.decrypt(&encrypted_token)?;
-    if token != expected_token {
+    if !constant_time_eq(&token, &expected_token) {
         return Err("invalid verify token".to_owned());
     }
-    let secret = key.decrypt(&encrypted_secret)?;
     if secret.len() != 16 {
         return Err("invalid shared secret length".to_owned());
     }
@@ -480,7 +490,7 @@ fn finish_login(
 ) -> Result<(), String> {
     let threshold = shared.config().compression_threshold;
     if threshold >= 0 {
-        send(
+        send_protocol(
             shared,
             connection,
             packets::login::COMPRESS,
@@ -493,7 +503,7 @@ fn finish_login(
         .ok_or_else(|| "login profile missing".to_owned())?;
     let seed = u64::from_be_bytes(random_bytes::<8>());
     let session_id = pseudo_uuid_v4(seed);
-    send(
+    send_protocol(
         shared,
         connection,
         packets::login::SUCCESS,
@@ -509,6 +519,11 @@ fn finish_login(
 
 fn send(shared: &SharedState, connection: &Connection, id: u32, body: Vec<u8>) {
     shared.send(connection, id, body);
+}
+
+/// Sends a packet that the client requires to complete a protocol transition.
+fn send_protocol(shared: &SharedState, connection: &Connection, id: u32, body: Vec<u8>) {
+    shared.send_protocol(connection, id, body);
 }
 
 fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), String> {
@@ -546,7 +561,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
             PREVIOUS_GAMEMODE,
             false,
             OVERWORLD_SEA_LEVEL,
-            false,
+            shared.config().online_mode,
         ),
     );
     send(
@@ -762,7 +777,8 @@ fn handle_play(
 }
 
 fn disconnect(connection: &Connection, shared: &SharedState, reason: &str) {
-    let (id, body) = match connection.state() {
+    let state = connection.state();
+    let (id, body) = match state {
         ClientState::Login => (
             packets::login::DISCONNECT,
             packets::login_disconnect(reason),
@@ -771,13 +787,18 @@ fn disconnect(connection: &Connection, shared: &SharedState, reason: &str) {
         ClientState::Play => (packets::play::DISCONNECT, packets::play_disconnect(reason)),
         ClientState::Status | ClientState::Handshake => return,
     };
-    shared.send(connection, id, body);
+    if state == ClientState::Login {
+        shared.send_protocol(connection, id, body);
+    } else {
+        shared.send(connection, id, body);
+    }
     connection.close();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn server_starts_with_no_plugins() {
@@ -792,5 +813,185 @@ mod tests {
     #[test]
     fn teleport_and_position_ids_are_distinct() {
         assert_ne!(packets::play::TELEPORT_CONFIRM, packets::play::POSITION_IN);
+    }
+
+    struct ServerThread(Server);
+
+    // Test-only: the server stays on a single thread; the wrapper simply lets
+    // it be moved into a spawned thread for the integration handshake below.
+    unsafe impl Send for ServerThread {}
+
+    impl ServerThread {
+        fn run(&mut self) {
+            self.0.run().unwrap();
+        }
+    }
+
+    struct TestClient {
+        stream: std::net::TcpStream,
+        cipher: Option<axion_protocol::crypto::CipherStream>,
+        threshold: i32,
+    }
+
+    impl TestClient {
+        fn connect(port: u16) -> Self {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    return Self {
+                        stream,
+                        cipher: None,
+                        threshold: -1,
+                    };
+                }
+                assert!(Instant::now() < deadline, "server did not start listening");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn read_byte(&mut self) -> u8 {
+            let mut byte = [0u8];
+            self.stream.read_exact(&mut byte).unwrap();
+            if let Some(cipher) = self.cipher.as_mut() {
+                cipher.decrypt(&mut byte).unwrap();
+            }
+            byte[0]
+        }
+
+        fn read_varint(&mut self) -> i32 {
+            let mut value = 0u32;
+            for index in 0..5 {
+                let byte = self.read_byte();
+                value |= u32::from(byte & 0x7f) << (7 * index);
+                if byte & 0x80 == 0 {
+                    return value as i32;
+                }
+            }
+            panic!("malformed frame length");
+        }
+
+        fn read_frame(&mut self) -> (u32, Vec<u8>) {
+            let len = self.read_varint();
+            assert!(len > 0);
+            let mut data = vec![0u8; len as usize];
+            self.stream.read_exact(&mut data).unwrap();
+            if let Some(cipher) = self.cipher.as_mut() {
+                cipher.decrypt(&mut data).unwrap();
+            }
+            let payload = if self.threshold >= 0 {
+                axion_protocol::compression::decode_compressed(&data, axion_protocol::MAX_FRAME_LEN)
+                    .unwrap()
+            } else {
+                data
+            };
+            let mut cursor = axion_protocol::Cursor::new(&payload);
+            let id = cursor.read_varint().unwrap() as u32;
+            (id, cursor.read_rest().to_vec())
+        }
+
+        fn send(&mut self, id: u32, body: Vec<u8>) {
+            let mut frame =
+                axion_protocol::compression::frame_packet_compressed(id, &body, self.threshold);
+            if let Some(cipher) = self.cipher.as_mut() {
+                cipher.encrypt(&mut frame).unwrap();
+            }
+            self.stream.write_all(&frame).unwrap();
+        }
+    }
+
+    #[test]
+    fn encrypted_and_compressed_login_reaches_play() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let plugins_dir = std::env::temp_dir().join(format!("axion-audit-login-{port}"));
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let config = ServerConfig {
+            bind: "127.0.0.1".parse().unwrap(),
+            port,
+            plugins_dir: plugins_dir.clone(),
+            encryption: true,
+            compression_threshold: 256,
+            spawn_chunk_radius: 0,
+            ..ServerConfig::default()
+        };
+        let server = Server::new(config);
+        let key = server.shared().rsa_key().unwrap();
+        let shared = server.shared().clone();
+        let mut server_thread = ServerThread(server);
+        let handle = thread::spawn(move || server_thread.run());
+
+        let mut client = TestClient::connect(port);
+        let mut handshake = axion_protocol::Writer::new();
+        handshake
+            .write_varint(packets::PROTOCOL_VERSION)
+            .write_string("127.0.0.1")
+            .write_u16(port)
+            .write_varint(2);
+        client.send(0x00, handshake.into_inner());
+
+        let mut login_start = axion_protocol::Writer::new();
+        login_start
+            .write_string("AuditClient")
+            .write_bytes(&[0u8; 16]);
+        client.send(0x00, login_start.into_inner());
+
+        let (id, body) = client.read_frame();
+        assert_eq!(id, 0x01, "expected Encryption Begin");
+        let mut cursor = axion_protocol::Cursor::new(&body);
+        cursor.read_string().unwrap();
+        assert_eq!(cursor.read_byte_array().unwrap(), key.public_der);
+        let token = cursor.read_byte_array().unwrap();
+        assert!(!cursor.read_bool().unwrap());
+
+        let secret = [0x5au8; 16];
+        let mut response = axion_protocol::Writer::new();
+        response
+            .write_byte_array(&key.encrypt_public(&secret).unwrap())
+            .write_byte_array(&key.encrypt_public(&token).unwrap());
+        client.send(0x01, response.into_inner());
+        client.cipher = Some(axion_protocol::crypto::CipherStream::new(&secret).unwrap());
+
+        let (id, body) = client.read_frame();
+        assert_eq!(id, 0x03, "expected Set Compression");
+        let threshold = axion_protocol::Cursor::new(&body).read_varint().unwrap();
+        assert_eq!(threshold, 256);
+        client.threshold = threshold;
+
+        let (id, body) = client.read_frame();
+        assert_eq!(id, 0x02, "expected Login Success");
+        let mut success = axion_protocol::Cursor::new(&body);
+        assert_eq!(success.read_uuid().unwrap(), offline_uuid("AuditClient"));
+        assert_eq!(success.read_string().unwrap(), "AuditClient");
+        assert_eq!(success.read_varint().unwrap(), 0);
+
+        client.send(0x03, Vec::new());
+        let mut registry_count = 0;
+        loop {
+            let (id, _) = client.read_frame();
+            if id == packets::config::REGISTRY_DATA {
+                registry_count += 1;
+            }
+            if id == packets::config::FINISH {
+                break;
+            }
+        }
+        assert_eq!(registry_count, registries().len());
+
+        client.send(packets::config::FINISH, Vec::new());
+        let (id, _) = client.read_frame();
+        assert_eq!(
+            id,
+            packets::play::LOGIN,
+            "expected Join Game after config finish"
+        );
+
+        shared.stop();
+        handle.join().unwrap();
+        std::fs::remove_dir_all(&plugins_dir).unwrap();
     }
 }
