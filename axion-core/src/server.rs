@@ -20,7 +20,10 @@ use crate::state::{inbound_kind, ClientState, Connection, ReadOutcome, SharedSta
 use crate::ServerConfig;
 
 const TICK_DURATION: Duration = Duration::from_millis(50);
-const OVERWORLD_SEA_LEVEL: i32 = -63;
+const OVERWORLD_SEA_LEVEL: i32 = 63;
+const VANILLA_HASHED_SEED: i64 = -2_885_373_439_924_820_622;
+const SURVIVAL_GAMEMODE: i8 = 0;
+const PREVIOUS_GAMEMODE: u8 = 0;
 
 /// An Axion server instance.
 pub struct Server {
@@ -59,8 +62,17 @@ impl Server {
             self.shared.log(1, &error);
         }
 
-        let listener = TcpListener::bind(address)?;
-        listener.set_nonblocking(true)?;
+        let listener = match TcpListener::bind(address) {
+            Ok(listener) => listener,
+            Err(error) => {
+                self.shutdown();
+                return Err(error);
+            }
+        };
+        if let Err(error) = listener.set_nonblocking(true) {
+            self.shutdown();
+            return Err(error);
+        }
         self.shared.log(2, &format!("listening on {address}"));
 
         spawn_stdin_watcher(self.shared.clone());
@@ -86,9 +98,10 @@ impl Server {
                 }
             }
 
-            if last_tick.elapsed() >= TICK_DURATION {
+            let elapsed = last_tick.elapsed();
+            if elapsed >= TICK_DURATION {
                 last_tick = Instant::now();
-                self.tick();
+                self.tick(elapsed.as_nanos() as u64);
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -98,11 +111,11 @@ impl Server {
     }
 
     /// Performs one server tick.
-    fn tick(&mut self) {
+    fn tick(&mut self, delta_ns: u64) {
         let tick = self.shared.advance_tick();
         self.shared
             .events()
-            .emit_tick(EVENT_TICK_START, tick, TICK_DURATION.as_nanos() as u64);
+            .emit_tick(EVENT_TICK_START, tick, delta_ns);
         self.plugins.tick(tick);
 
         if tick % 20 == 0 {
@@ -127,7 +140,7 @@ impl Server {
 
         self.shared
             .events()
-            .emit_tick(EVENT_TICK_END, tick, TICK_DURATION.as_nanos() as u64);
+            .emit_tick(EVENT_TICK_END, tick, delta_ns);
     }
 
     /// Disconnects players, stops plugins and emits shutdown events.
@@ -137,8 +150,8 @@ impl Server {
         for connection in self.shared.players() {
             disconnect(&connection, &self.shared, "Server stopping");
         }
-        self.plugins.shutdown();
         self.shared.events().emit_server(EVENT_SERVER_STOPPED, tick);
+        self.plugins.shutdown();
         self.shared.log(2, "Axion stopped");
     }
 }
@@ -162,7 +175,7 @@ fn spawn_stdin_watcher(shared: Arc<SharedState>) {
                 }
             }
         }
-        shared.stop();
+        // EOF (for example a redirected stdin) is not a shutdown request.
     });
 }
 
@@ -303,13 +316,13 @@ fn handle_packet(
                     );
                 }
                 let mut flags = axion_protocol::Writer::new();
-                flags.write_varint(0);
+                flags.write_varint(1).write_string("minecraft:vanilla");
                 send(shared, connection, packets::config::FEATURE_FLAGS, flags.into_inner());
                 send(
                     shared,
                     connection,
                     packets::config::KNOWN_PACKS,
-                    packets::config_known_packs(),
+                    packets::config_select_known_packs(),
                 );
                 send(shared, connection, packets::config::FINISH, Vec::new());
             }
@@ -340,17 +353,18 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     let Some(profile) = connection.profile() else {
         return Err("login profile missing".to_owned());
     };
+    connection.set_state(ClientState::Play);
+    shared.add_player(connection.clone());
     if shared
         .events()
         .emit_player(EVENT_PLAYER_JOIN, connection.id, &profile.username, profile.uuid)
     {
+        shared.remove_player(connection.id);
+        connection.set_state(ClientState::Config);
         return Err("connection rejected by a plugin".to_owned());
     }
-    connection.set_state(ClientState::Play);
-    shared.add_player(connection.clone());
 
     let config = shared.config();
-    let hashed_seed = ((-517_260_770i64) << 32) | ((-1_150_015_120i32) as u32 as i64);
     send(
         shared,
         connection,
@@ -363,9 +377,10 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
             config.simulation_distance,
             0,
             "minecraft:overworld",
-            hashed_seed,
-            0,
-            true,
+            VANILLA_HASHED_SEED,
+            SURVIVAL_GAMEMODE,
+            PREVIOUS_GAMEMODE,
+            false,
             OVERWORLD_SEA_LEVEL,
             false,
         ),
@@ -420,6 +435,12 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
                 connection,
                 packets::play::MAP_CHUNK,
                 packets::play_map_chunk(cx, cz, &chunk_data),
+            );
+            send(
+                shared,
+                connection,
+                packets::play::UPDATE_LIGHT,
+                packets::play_update_light(cx, cz, sections),
             );
             chunks += 1;
         }
@@ -508,7 +529,12 @@ fn handle_play(
     body: &[u8],
 ) -> Result<(), String> {
     match id {
-        packets::play::TELEPORT_CONFIRM => {}
+        packets::play::TELEPORT_CONFIRM => {
+            let Some((_, x, y, z, y_rot, x_rot)) = packets::parse_teleport_confirm(body) else {
+                return Err("invalid teleport confirmation".to_owned());
+            };
+            connection.set_position(x, y, z, y_rot, x_rot);
+        }
         packets::play::CHAT_MESSAGE => {
             let message = packets::parse_chat_message(body)
                 .ok_or_else(|| "invalid chat message".to_owned())?;

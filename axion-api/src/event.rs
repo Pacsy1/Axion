@@ -247,8 +247,11 @@ impl EventRegistry {
     }
 
     fn dispatch(&self, event_type: u32, payload: &EventPayload, control: &mut EventControl) {
+        let mut payload = payload.clone();
         for handler in self.handlers_for(event_type) {
-            handler(payload, control);
+            // Field replacements become visible to every later handler.
+            apply_control_fields(&mut payload, control);
+            handler(&payload, control);
         }
     }
 
@@ -358,6 +361,34 @@ impl EventRegistry {
     }
 }
 
+/// Applies accumulated field replacements to a mutable copy of an event payload.
+fn apply_control_fields(payload: &mut EventPayload, control: &EventControl) {
+    for (field, value) in &control.field_changes {
+        let text = std::str::from_utf8(value).ok();
+        match (&mut *payload, *field) {
+            (EventPayload::Player { name, .. }, FIELD_PLAYER_NAME) => {
+                if let Some(text) = text {
+                    *name = text.to_owned();
+                }
+            }
+            (EventPayload::PlayerChat { name, .. }, FIELD_PLAYER_NAME) => {
+                if let Some(text) = text {
+                    *name = text.to_owned();
+                }
+            }
+            (EventPayload::PlayerChat { message, .. }, FIELD_CHAT_MESSAGE) => {
+                if let Some(text) = text {
+                    *message = text.to_owned();
+                }
+            }
+            (EventPayload::Packet { payload: bytes, .. }, FIELD_PACKET_PAYLOAD) => {
+                *bytes = value.clone();
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +418,29 @@ mod tests {
         let message = events.emit_chat(1, "Alex", uuid(), "original");
         assert_eq!(message.as_deref(), Some("changed"));
         assert_eq!(*order.lock().unwrap(), vec![-10, 0, 20]);
+    }
+
+    #[test]
+    fn field_replacements_are_visible_to_later_handlers() {
+        let events = Arc::new(EventRegistry::new());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+
+        let first = Arc::clone(&observed);
+        let _first = events.subscribe(EVENT_PLAYER_JOIN, 0, move |payload, control| {
+            if let EventPayload::Player { name, .. } = payload {
+                first.lock().unwrap().push(name.clone());
+            }
+            control.replace_field_str(FIELD_PLAYER_NAME, "Renamed");
+        });
+        let second = Arc::clone(&observed);
+        let _second = events.subscribe(EVENT_PLAYER_JOIN, 1, move |payload, _| {
+            if let EventPayload::Player { name, .. } = payload {
+                second.lock().unwrap().push(name.clone());
+            }
+        });
+
+        events.emit_player(EVENT_PLAYER_JOIN, 1, "Alex", uuid());
+        assert_eq!(*observed.lock().unwrap(), vec!["Alex", "Renamed"]);
     }
 
     #[test]

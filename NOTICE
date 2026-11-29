@@ -1,0 +1,17 @@
+Axion Protocol Data Notice
+==========================
+
+The directory `data/26.3/` contains reference snapshots used to implement and
+verify Minecraft Java 26.3 (protocol 777) networking:
+
+- `protocol.json` — ProtoDef-style schema for packet field names and types.
+- `loginPacket.json` — a captured vanilla 26.3 login/join configuration payload.
+
+These files are included as development data so the wire format can be audited
+and regenerated offline. `tools/gen_registries.py` derives
+`axion-protocol/data/registries-26.3.bin` from `loginPacket.json`; no Mojang
+code, assets, textures, sounds or client binaries are redistributed.
+
+Minecraft is a trademark of Mojang Studios. Axion is an independent,
+non-official server implementation and is not affiliated with or endorsed by
+Mojang Studios.

@@ -77,6 +77,8 @@ pub mod play {
     pub const KEEP_ALIVE: u32 = 0x2d;
     /// Chunk data and update light.
     pub const MAP_CHUNK: u32 = 0x2e;
+    /// Update light.
+    pub const UPDATE_LIGHT: u32 = 0x31;
     /// Join game.
     pub const LOGIN: u32 = 0x32;
     /// Player chat (not used by Axion's simple broadcast).
@@ -194,8 +196,8 @@ pub fn config_registry_data(registry: &Registry) -> Vec<u8> {
     out.into_inner()
 }
 
-/// Configuration known-packs body (empty list).
-pub fn config_known_packs() -> Vec<u8> {
+/// Builds an empty `select_known_packs` body (26.3 packet `0x0f`).
+pub fn config_select_known_packs() -> Vec<u8> {
     let mut out = Writer::with_capacity(1);
     out.write_varint(0);
     out.into_inner()
@@ -227,6 +229,7 @@ pub fn play_login(
     dimension_name: &str,
     hashed_seed: i64,
     gamemode: i8,
+    previous_gamemode: u8,
     is_flat: bool,
     sea_level: i32,
     online_mode: bool,
@@ -248,7 +251,7 @@ pub fn play_login(
         .write_string(dimension_name)
         .write_i64(hashed_seed)
         .write_u8(gamemode as u8)
-        .write_u8(255)
+        .write_u8(previous_gamemode)
         .write_bool(false)
         .write_bool(is_flat)
         .write_bool(false) // death location: absent
@@ -294,7 +297,7 @@ pub fn play_player_info_add(entries: &[TabEntry<'_>]) -> Vec<u8> {
         out.write_uuid(entry.uuid);
         out.write_string(entry.name).write_varint(0); // profile properties
         out.write_varint(entry.gamemode);
-        out.write_bool(true); // listed
+        out.write_varint(1); // listed (varint in 26.3)
         out.write_varint(entry.latency);
     }
     out.into_inner()
@@ -360,7 +363,7 @@ pub fn play_position(
         .write_f64(0.0)
         .write_f32(yaw)
         .write_f32(pitch)
-        .write_varuint(flags);
+        .write_u32(flags);
     out.into_inner()
 }
 
@@ -468,6 +471,47 @@ pub fn empty_chunk_data(sections: usize, biome: i32) -> Vec<u8> {
     section_data.into_inner()
 }
 
+/// Builds a per-chunk `update_light` body with all generated sections lit.
+///
+/// 26.3 light masks are `ByteArray` bitsets covering sections `-1..=sections`.
+/// Bit `n` maps to section `n - 1`, so generated sections `0..sections` occupy
+/// bits `1..=sections`. Each flagged section needs one packed 4-bit-per-block
+/// array of 2048 bytes.
+pub fn play_update_light(cx: i32, cz: i32, sections: usize) -> Vec<u8> {
+    let mask_len = (sections + 2).div_ceil(8).max(1);
+    let mut sky_mask = vec![0u8; mask_len];
+    let mut block_mask = vec![0u8; mask_len];
+    let mut empty_sky = vec![0u8; mask_len];
+    let mut empty_block = vec![0u8; mask_len];
+    empty_sky[0] |= 1; // section -1
+    empty_block[0] |= 1; // section -1
+    for section in 0..sections {
+        let bit = section + 1;
+        sky_mask[bit / 8] |= 1 << (bit % 8);
+        block_mask[bit / 8] |= 1 << (bit % 8);
+    }
+    let last_bit = sections + 1;
+    empty_sky[last_bit / 8] |= 1 << (last_bit % 8);
+    empty_block[last_bit / 8] |= 1 << (last_bit % 8);
+
+    let mut out = Writer::with_capacity(sections * 4096 + mask_len * 4 + 64);
+    out.write_varint(cx)
+        .write_varint(cz)
+        .write_byte_array(&sky_mask)
+        .write_byte_array(&block_mask)
+        .write_byte_array(&empty_sky)
+        .write_byte_array(&empty_block);
+    out.write_varint(sections as i32);
+    for _ in 0..sections {
+        out.write_byte_array(&[0xff; 2048]);
+    }
+    out.write_varint(sections as i32);
+    for _ in 0..sections {
+        out.write_byte_array(&[0x00; 2048]);
+    }
+    out.into_inner()
+}
+
 /// Builds a `map_chunk` body with no block entities and no light data.
 pub fn play_map_chunk(cx: i32, cz: i32, chunk_data: &[u8]) -> Vec<u8> {
     let mut out = Writer::with_capacity(chunk_data.len() + 32);
@@ -484,9 +528,22 @@ pub fn play_map_chunk(cx: i32, cz: i32, chunk_data: &[u8]) -> Vec<u8> {
     out.into_inner()
 }
 
-/// Parses a serverbound chat message body and returns the message text.
+/// Parses a 26.3 serverbound chat body and returns the message text.
+///
+/// Signature, offset, acknowledgement and checksum fields are validated but
+/// ignored; Axion does not implement signed chat in 0.1.
 pub fn parse_chat_message(body: &[u8]) -> Option<String> {
-    crate::codec::Cursor::new(body).read_string().ok()
+    let mut cursor = crate::codec::Cursor::new(body);
+    let message = cursor.read_string().ok()?.to_owned();
+    cursor.read_i64().ok()?; // timestamp
+    cursor.read_i64().ok()?; // salt
+    if cursor.read_bool().ok()? {
+        cursor.read_bytes(256).ok()?; // signature
+    }
+    cursor.read_varint().ok()?; // offset
+    cursor.read_bytes(3).ok()?; // acknowledged
+    cursor.read_u8().ok()?; // checksum
+    Some(message)
 }
 
 /// Parses a serverbound keep-alive body.
@@ -523,7 +580,20 @@ pub fn parse_position(body: &[u8], look: bool) -> Option<(f64, f64, f64, f32, f3
     } else {
         (0.0, 0.0)
     };
+    cursor.read_u8().ok()?; // movement flags
     Some((x, y, z, yaw, pitch))
+}
+
+/// Parses a 26.3 teleport confirmation, including the accepted position.
+pub fn parse_teleport_confirm(body: &[u8]) -> Option<(i32, f64, f64, f64, f32, f32)> {
+    let mut cursor = crate::codec::Cursor::new(body);
+    let id = cursor.read_varint().ok()?;
+    let x = cursor.read_f64().ok()?;
+    let y = cursor.read_f64().ok()?;
+    let z = cursor.read_f64().ok()?;
+    let y_rot = cursor.read_f32().ok()?;
+    let x_rot = cursor.read_f32().ok()?;
+    Some((id, x, y, z, y_rot, x_rot))
 }
 
 #[cfg(test)]
@@ -569,5 +639,54 @@ mod tests {
         assert_eq!(cursor.read_varint().unwrap(), 4);
         assert_eq!(cursor.read_varint().unwrap(), 0x2d);
         assert_eq!(cursor.read_bytes(3).unwrap(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn position_flags_are_fixed_u32() {
+        let body = play_position(1, 1.0, 2.0, 3.0, 0.0, 0.0, 0x0102_0304);
+        assert_eq!(&body[body.len() - 4..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn update_light_has_chunk_coordinates_and_four_byte_masks() {
+        let body = play_update_light(-3, 7, 24);
+        let mut cursor = Cursor::new(&body);
+        assert_eq!(cursor.read_varint().unwrap(), -3);
+        assert_eq!(cursor.read_varint().unwrap(), 7);
+        assert_eq!(cursor.read_byte_array().unwrap().len(), 4);
+        assert_eq!(cursor.read_byte_array().unwrap().len(), 4);
+        assert_eq!(cursor.read_byte_array().unwrap().len(), 4);
+        assert_eq!(cursor.read_byte_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn chat_parser_consumes_all_fields() {
+        let mut body = Writer::new();
+        body.write_string("hello")
+            .write_i64(1)
+            .write_i64(2)
+            .write_bool(false)
+            .write_varint(0)
+            .write_bytes(&[0, 0, 0])
+            .write_u8(9);
+        assert_eq!(
+            parse_chat_message(&body.into_inner()).as_deref(),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn teleport_confirm_parser_reads_accepted_position() {
+        let mut body = Writer::new();
+        body.write_varint(42)
+            .write_f64(1.5)
+            .write_f64(64.0)
+            .write_f64(-2.5)
+            .write_f32(90.0)
+            .write_f32(-10.0);
+        let parsed = parse_teleport_confirm(&body.into_inner()).unwrap();
+        assert_eq!(parsed.0, 42);
+        assert_eq!(parsed.1, 1.5);
+        assert_eq!(parsed.4, 90.0);
     }
 }

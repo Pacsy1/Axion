@@ -6,6 +6,7 @@ members = [
     "axion-core",
     "axion-server",
     "examples/hello-plugin",
+    "examples/event-plugin",
 ]
 
 [workspace.package]

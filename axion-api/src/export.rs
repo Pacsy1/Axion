@@ -3,7 +3,7 @@
 //! This module is public so the generated code can refer to it; plugin authors
 //! normally only use the macro.
 
-use crate::abi::{AxionHostApiV1, AXION_ERR, AXION_OK};
+use crate::abi::{AxionHostApiV1, AXION_ERR, AXION_OK, AXION_VERSION_MISMATCH};
 use crate::event::EventRegistry;
 use crate::plugin::{NoopServices, Plugin, PluginContext, PluginServices};
 use core::ptr::NonNull;
@@ -42,26 +42,37 @@ impl<T: Default + Plugin> PluginSlot<T> {
     /// `host` must be null or point at a live, valid [`AxionHostApiV1`] table
     /// that remains valid for as long as the plugin is loaded.
     pub unsafe fn load(&self, host: *const AxionHostApiV1, _plugin: u64) -> u32 {
-        let plugin = Arc::new(T::default());
+        if self.instance().is_some() {
+            return AXION_OK;
+        }
         let services: Arc<dyn PluginServices> = if host.is_null() {
             Arc::new(NoopServices)
         } else {
-            // SAFETY: caller guarantees a live, valid host table.
+            // SAFETY: caller guarantees a live host table; header fields are
+            // checked below before any pointer is dereferenced.
+            let host_ref = unsafe { &*host };
+            if host_ref.struct_size as usize != core::mem::size_of::<AxionHostApiV1>()
+                || host_ref.version != 1
+                || host_ref.abi_version != crate::abi::AXION_ABI_VERSION
+            {
+                return AXION_VERSION_MISMATCH;
+            }
             Arc::new(HostServices {
                 host: NonNull::new(host as *mut AxionHostApiV1).expect("non-null host"),
             })
         };
 
+        let plugin = Arc::new(T::default());
         let ctx = PluginContext::new(Arc::new(EventRegistry::new()), services);
         if plugin.on_load(&ctx).is_err() {
             return AXION_ERR;
         }
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(Arc::new(PluginInstance { plugin, ctx }));
+        if guard.is_some() {
+            return AXION_OK;
         }
-        drop(guard);
+        *guard = Some(Arc::new(PluginInstance { plugin, ctx }));
         AXION_OK
     }
 

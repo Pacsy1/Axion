@@ -242,13 +242,12 @@ impl Connection {
             return Ok(());
         }
         let mut body = body;
-        {
-            let _guard = OutboundEventGuard::enter();
+        if let Some(_guard) = OutboundEventGuard::enter() {
             let replacement = shared.events().emit_packet(
                 EVENT_PACKET_OUTBOUND,
                 self.id,
                 self.player_handle(),
-                outbound_kind(id),
+                outbound_kind(self.state(), id),
                 1,
                 self.state().as_u8(),
                 body.clone(),
@@ -258,7 +257,11 @@ impl Connection {
                 None => return Ok(()),
             }
         }
-        let frame = frame_packet(id, &body);
+        self.write_frame(id, &body)
+    }
+
+    fn write_frame(&self, id: u32, body: &[u8]) -> io::Result<()> {
+        let frame = frame_packet(id, body);
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         stream.write_all(&frame)?;
         stream.flush()
@@ -267,9 +270,8 @@ impl Connection {
     /// Closes the underlying socket.
     pub fn close(&self) {
         self.mark_closed();
-        if let Ok(stream) = self.stream.lock() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
+        let stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -308,16 +310,26 @@ impl Drop for OutboundEventGuard {
     }
 }
 
-fn outbound_kind(id: u32) -> u32 {
-    // Packet ids overlap between protocol states, so map by numeric id here.
-    match id {
-        0x00 => PK_STATUS_REQUEST,
-        0x01 => PK_PING,
-        0x02 => PK_LOGIN_START,
-        0x03 => PK_FINISH_CONFIG,
-        0x04 => PK_KEEP_ALIVE,
-        0x09 | 0x42 | 0x7c => PK_CHAT,
-        0x23 | 0x49 => PK_MOVEMENT,
+fn outbound_kind(state: ClientState, id: u32) -> u32 {
+    // Packet ids overlap between states, so classification must be state-aware.
+    match (state, id) {
+        (ClientState::Status, packets::status::SERVER_INFO) => PK_STATUS_REQUEST,
+        (ClientState::Status, packets::status::PONG) => PK_PING,
+        (ClientState::Login, packets::login::SUCCESS | packets::login::DISCONNECT) => {
+            PK_LOGIN_START
+        }
+        (ClientState::Config, packets::config::FINISH | packets::config::DISCONNECT) => {
+            PK_FINISH_CONFIG
+        }
+        (ClientState::Config, packets::config::KEEP_ALIVE | packets::config::PING) => {
+            PK_KEEP_ALIVE
+        }
+        (ClientState::Play, packets::play::KEEP_ALIVE) => PK_KEEP_ALIVE,
+        (ClientState::Play, packets::play::PLAYER_CHAT | packets::play::SYSTEM_CHAT) => PK_CHAT,
+        (
+            ClientState::Play,
+            packets::play::POSITION | packets::play::SYNC_ENTITY_POSITION,
+        ) => PK_MOVEMENT,
         _ => PK_UNKNOWN,
     }
 }
@@ -325,6 +337,8 @@ fn outbound_kind(id: u32) -> u32 {
 /// Map an inbound packet id to a plugin packet kind.
 pub fn inbound_kind(state: ClientState, id: u32) -> u32 {
     match (state, id) {
+        (ClientState::Handshake, _) => axion_api::PK_HANDSHAKE,
+        (ClientState::Status, packets::status::REQUEST) => PK_STATUS_REQUEST,
         (ClientState::Status, packets::status::PING) => PK_PING,
         (ClientState::Login, packets::login::START) => PK_LOGIN_START,
         (ClientState::Login, packets::login::ACKNOWLEDGED) => PK_LOGIN_ACK,

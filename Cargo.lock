@@ -15,6 +15,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-example-event-plugin"
+version = "0.1.0"
+dependencies = [
+ "axion-api",
+]
+
+[[package]]
 name = "axion-example-hello-plugin"
 version = "0.1.0"
 dependencies = [
