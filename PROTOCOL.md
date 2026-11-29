@@ -10,6 +10,14 @@ All packets are length-prefixed VarInt frames:
 VarInt(total_length) = VarInt(packet_id) + packet_body
 ```
 
+With compression enabled, the data section gains an uncompressed-length marker:
+
+```
+VarInt(data_length) = VarInt(uncompressed_length) + [zlib-compressed payload]
+```
+
+A marker of `0` means the payload (packet id + body) follows uncompressed; a positive marker is its uncompressed size. A negative threshold disables this header entirely. Encryption, when enabled, is applied to the final framed bytes in either form.
+
 VarInts use unsigned LEB128, are at most 5 bytes, and are sign-extended when read as `i32`. Strings are VarInt-length-prefixed UTF-8. UUIDs are 16 raw bytes in big-endian order.
 
 ## State flow
@@ -18,22 +26,26 @@ VarInts use unsigned LEB128, are at most 5 bytes, and are sign-extended when rea
 | --- | --- | --- |
 | Handshake | Status or Login | serverbound `0x00` handshake: protocol varint, host string, `u16` port, next-state varint |
 | Status | closed | serverbound `0x00` request, `0x01` ping; clientbound `0x00` server info, `0x01` pong |
-| Login | Config | `0x00` login start, `0x02` login success, `0x03` login acknowledged |
+| Login | Config | `0x00` login start, `0x01` encryption begin/response, `0x03` set compression (clientbound), `0x02` login success, `0x03` login acknowledged (serverbound) |
 | Config | Play | `0x07` registry data, `0x0d` feature flags, `0x0f` known packs, `0x03` finish |
 | Play | Play | join game, chunks, chat, movement, keep-alive, time, disconnect |
 
 Axion rejects login handshakes whose protocol is not `777`. Status pings are answered for any protocol so server-list tools can still identify the version.
 
-### Offline login
+In Login, ids `0x01` and `0x03` are direction-specific: `0x01` is Encryption Begin in both directions, while `0x03` is Set Compression when sent by the server and Login Acknowledged when sent by the client.
 
-`Login Success` contains:
+### Login sequence
 
-- 16-byte player UUID (the UUID supplied by the client in offline mode),
-- username string,
-- VarInt property count (`0`),
-- a generated session UUID.
+`Login Start` (`0x00`) supplies a username and a client UUID. Axion validates the name, then follows:
 
-Encryption and compression are skipped. `online-mode = true` is not implemented and is forced to `false` at startup with a warning.
+`Encryption Begin` -> `Encryption Response` -> enable AES-128-CFB8 -> `Set Compression` -> `Login Success` -> `Login Acknowledged`.
+
+1. **Encryption Begin** (`0x01`, clientbound) carries a random server id, a 1024-bit RSA public key in DER form, a 4-byte verify token and a `shouldAuthenticate` flag set in online mode. The client answers with Encryption Response (serverbound `0x01`) carrying the RSA-encrypted 16-byte shared secret and echoed token. Axion checks the token, decrypts the secret, then enables AES-128-CFB8 with a zero IV and separate inbound/outbound states. All later bytes on the connection are encrypted.
+2. **Set Compression** (`0x03`, clientbound) is sent when `compression-threshold >= 0`; both directions then use compressed framing. The packet itself is uncompressed (but encrypted if step 1 ran). The default threshold is `256` bytes; `-1` skips this step entirely.
+3. **Login Success** (`0x02`) carries the player UUID, username, profile properties and a locally generated v4-looking session UUID.
+4. **Login Acknowledged** (`0x03`, serverbound) moves the connection to Config.
+
+Encryption is skipped only when both `encryption = false` and `online-mode = false`; online mode forces it on. In offline mode Axion ignores the client UUID and derives the player UUID from the name as MD5 of `OfflinePlayer:<username>` with version/variant bits set; Login Success carries zero properties. In online mode Axion calls Mojang's `hasJoined` endpoint with lowercase hex SHA-1 of the server id, shared secret and DER public key, then uses the verified username/UUID and forwards the Mojang profile properties (name, value, optional signature) in Login Success. Failed verification disconnects the client.
 
 ## Configuration registries
 
@@ -125,19 +137,8 @@ Unknown play packets are logged and ignored instead of disconnecting the client,
 
 ## Validation
 
-`tools/smoke_test.py` exercises the real wire format against a built release binary:
+`cargo test --workspace` covers VarInt framing, Java NBT, zlib round-trips and threshold boundaries, RSA/AES/SHA-1 primitives, auth parsing and offline UUIDs.
 
-- status ping and pong,
-- login success and session UUID,
-- all 32 registry packets,
-- play login,
-- chat broadcast,
-- dynamic plugin load and C ABI event bridge.
-
-Run it after `cargo build --release --workspace`:
-
-```sh
-python3 tools/smoke_test.py
-```
+End-to-end scenarios (status ping/pong, login success and session UUID, all 32 registry packets, play login, chat broadcast, and dynamic plugin load with the C ABI event bridge) are tracked for a Rust-only smoke-test target; interpreted tooling is not part of the supported workflow.
 
 The vendored schema snapshots live in `data/26.3/`; see [NOTICE](NOTICE) for provenance.

@@ -23,13 +23,13 @@ Owner: primary agent
 - [x] ABI/runtime hardening and confirmed 26.3 wire-format fixes.
 - [x] Signed 64-bit pair handling in registry data generation.
 - [x] `cargo fmt --all` clean across workspace.
-- [~] Wire encrypted login handshake into runtime.
-- [~] Wire zlib packet compression into runtime.
-- [~] Wire online-mode Mojang session verification.
-- [~] Rust integration test for encrypted + compressed offline login.
-- [ ] Replace Python tooling with Rust binaries and delete `tools/*.py` / `__pycache__`.
-- [ ] Run full `cargo fmt`, `cargo test --workspace`, `cargo build --release --workspace`, Rust smoke test.
-- [ ] Commit regularly and push to `origin/main`.
+- [x] Wire encrypted login handshake into runtime.
+- [x] Wire zlib packet compression into runtime.
+- [x] Wire online-mode Mojang session verification.
+- [x] Rust integration test for encrypted + compressed offline login.
+- [~] Replace Python tooling with Rust binaries and delete `tools/*.py` / `__pycache__`.
+- [~] Run full `cargo fmt`, `cargo test --workspace`, `cargo build --release --workspace`, Rust smoke test.
+- [x] Commit regularly and push to `origin/main` (baseline `0ea3800`).
 
 ---
 
@@ -37,21 +37,23 @@ Owner: primary agent
 
 Owner: primary agent
 
+MVP acceptance criteria: server starts, accepts clients, ticks at 20 TPS, and stops cleanly without leaking tasks.
+
 - [x] TCP accept loop with non-blocking listener.
 - [x] Per-client connection tasks.
 - [x] Fixed tick loop with start/end events.
 - [x] Graceful stop via stdin/console and shared stop flag.
 - [x] Shared player registry and per-connection state.
-- [ ] Console command loop separated from stdin watcher.
-- [ ] Signal handling (`SIGINT`, `SIGTERM`) with graceful save-and-stop.
-- [ ] Server lifecycle state machine: loading → starting → running → stopping → stopped.
-- [ ] Startup diagnostics: bind errors, plugin load errors, missing data files.
-- [ ] Watchdog for stalled ticks and stuck client tasks.
-- [ ] Clean shutdown of client tasks and plugin callbacks.
-- [ ] Backpressure and per-client write queues.
-- [ ] Connection rate limiting and accept-loop fairness.
-- [ ] Thread naming and stable thread pools for client work.
-- [ ] Deterministic tick timing and tick lag warnings.
+- [ ] Console command loop separated from stdin watcher. Criteria: console commands dispatch through the same registry as chat commands and work when stdin is a pipe.
+- [ ] Signal handling (`SIGINT`, `SIGTERM`) with graceful save-and-stop. Criteria: one signal saves and closes listeners; a second signal force-exits.
+- [ ] Server lifecycle state machine: loading → starting → running → stopping → stopped. Criteria: invalid transitions are rejected and observable via events.
+- [ ] Startup diagnostics: bind errors, plugin load errors, missing data files. Criteria: each failure has a stable error code and actionable message.
+- [ ] Watchdog for stalled ticks and stuck client tasks. Criteria: tick stalls beyond a configurable threshold are logged with a sampled reason.
+- [ ] Clean shutdown of client tasks and plugin callbacks. Criteria: no client/plugin thread remains 5 seconds after stop.
+- [ ] Backpressure and per-client write queues. Criteria: a slow client cannot block the tick loop or other clients.
+- [ ] Connection rate limiting and accept-loop fairness. Criteria: burst floods are rejected without starving normal accepts.
+- [ ] Thread naming and stable thread pools for client work. Criteria: all runtime threads have stable `axion-*` names.
+- [ ] Deterministic tick timing and tick lag warnings. Criteria: tick backlog is reported and caught up without drift.
 
 ---
 
@@ -310,18 +312,33 @@ Owner: primary agent
 
 Owner: docs agent
 
+Policy: Rust and low-level C only. Docs must not present Python or other interpreted tooling as supported; system C libraries used through Rust FFI (zlib, OpenSSL `libcrypto`, libcurl) are supported and documented as link dependencies.
+
 - [x] README, PROTOCOL, ARCHITECTURE, PLUGINS docs exist.
-- [~] Document encryption, compression, and online-mode authentication.
+- [x] Document encryption, compression, and online-mode authentication.
+  - Accept: README lists `encryption`, `compression-threshold` (`-1` disables, default `256`) and `online-mode` (forces encryption), plus system library requirements.
+  - Accept: PROTOCOL specifies the login wire order, encrypted/compressed framing, offline UUID derivation, and Mojang profile properties in Login Success.
+  - Accept: ARCHITECTURE describes the per-connection cipher, compression threshold, Mojang auth module, and lazily generated shared RSA key.
 - [ ] Contributor guide.
+  - Accept: explains the crate layout, `cargo test --workspace`, `cargo build --release --workspace`, and the Rust/C-only tooling policy with no interpreted commands.
 - [ ] Build instructions with no crates.io dependency.
+  - Accept: documents the Rust 1.100+ MSRV and that `cargo build --release --workspace` succeeds offline with only path dependencies and system FFI libraries.
 - [ ] System library requirements.
+  - Accept: names zlib (`libz`), OpenSSL (`libcrypto`) and libcurl, their link names, and development packages/headers (for example `zlib1g-dev`, `libssl-dev`, `libcurl4-openssl-dev`).
 - [ ] Config reference.
+  - Accept: table of every `ServerConfig` key with defaults, types, and ranges: `bind`/`address`, `port`, `motd`, `max-players`, `view-distance`, `simulation-distance`, `plugins-dir`, `online-mode`, `encryption`, `compression-threshold`, `spawn-chunk-radius`; notes that online mode forces encryption.
 - [ ] Command reference.
+  - Accept: documents `axion --help`, `axion --version`, `-c`/`--config <PATH>`, positional config path, and console `stop`/`tps`.
 - [ ] Plugin author guide with ABI rules.
+  - Accept: covers frozen C ABI v1, Linux `cdylib`/`dlopen`, no Rust types across the ABI boundary, event priority/cancellation, and host-table handle ownership.
 - [ ] Troubleshooting guide.
+  - Accept: covers missing system libraries, bind failures, malformed frames, compression threshold mismatch, failed Mojang verification, and plugin load errors.
 - [ ] Security policy.
+  - Accept: states supported versions and reporting channel, and summarizes the 1024-bit RSA handshake, AES-128-CFB8 session ciphers, SHA-1 server hash, and that online mode contacts Mojang.
 - [ ] Release notes template.
+  - Accept: sections for protocol version, security/auth changes, config changes, breaking ABI changes, and system library requirements.
 - [ ] Example configs for offline, online, and dev modes.
+  - Accept: offline uses `online-mode = false`; online uses `online-mode = true` and notes encryption is forced; dev uses `compression-threshold = -1`. Examples use only Rust/C tooling commands.
 
 ---
 

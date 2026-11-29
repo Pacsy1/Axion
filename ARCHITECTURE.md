@@ -12,6 +12,8 @@ axion-core  -----> axion-api (native Plugin trait / event registry)
         +-> axion-protocol
 ```
 
+System zlib, OpenSSL `libcrypto` and libcurl are linked directly through FFI; no crates.io dependencies are used. Runtime and tooling follow a Rust/low-level C-only policy; no Python or other interpreted tooling.
+
 ## Crates
 
 ### `axion-protocol`
@@ -19,6 +21,8 @@ axion-core  -----> axion-api (native Plugin trait / event registry)
 Pure encoding and packet construction. It owns:
 
 - `codec.rs`: VarInt/VarLong framing, UUID helpers, bounded cursors and writers.
+- `compression.rs`: zlib packet framing via system `libz`; a negative threshold disables it.
+- `crypto.rs`: OpenSSL `libcrypto` FFI for RSA, AES-128-CFB8 and SHA-1.
 - `nbt.rs`: Java network NBT (unnamed root, `u16` string lengths, big-endian payloads).
 - `packets.rs`: 26.3 packet ids plus builders and parsers used by the runtime.
 - `registries.rs`: parses the checked-in `registries-26.3.bin` into 32 registries once via `OnceLock`.
@@ -30,9 +34,10 @@ This crate has no sockets, threads or global server state.
 The runtime:
 
 - `config.rs`: small `key = value` parser producing `ServerConfig`.
-- `state.rs`: `Connection`, `ClientState`, `PlayerProfile`, `SharedState`, and the `PluginServices` implementation.
+- `auth.rs`: Mojang session verification through libcurl and a minimal profile JSON parser.
+- `state.rs`: `Connection`, `ClientState`, `PlayerProfile`, `SharedState`, per-connection cipher/compression state, the lazily generated RSA key, and the `PluginServices` implementation.
 - `plugins.rs`: native plugin manager, `dlopen` loader for v1 `cdylib` plugins, C ABI host table, event bridge and scheduler.
-- `server.rs`: accept loop, protocol state machine, tick loop, shutdown and console commands.
+- `server.rs`: accept loop, encrypted/compressed login state machine, tick loop, shutdown and console commands.
 
 ### `axion-api`
 
@@ -62,7 +67,7 @@ Handshake --next=1--> Status --ping--> (closed)
 Any protocol error sends a state-appropriate disconnect packet and closes the connection.
 
 - **Handshake**: validates protocol `777` only for login; status accepts the handshake and responds with server info and pong.
-- **Login**: offline mode accepts the username/UUID supplied by the client and replies with `Login Success` plus a generated session UUID.
+- **Login**: optionally completes Encryption Begin/Response and enables AES-128-CFB8, sends Set Compression when enabled, then replies with `Login Success` and a generated session UUID. Offline identity is derived from the username; online mode verifies the session with Mojang before success. Login Acknowledged enters Config.
 - **Config**: sends all 32 registries, the `minecraft:vanilla` feature flag and known packs, then finishes configuration.
 - **Play**: sends join game, spawn position, position, health, ticking state, header, welcome message, a chunk batch and light data, then player info and entity positions. Chat, movement, keep-alive and tick-end packets are handled.
 
@@ -73,9 +78,9 @@ Any protocol error sends a state-appropriate disconnect packet and closes the co
 - `Mutex` maps of active connections and player handles.
 - Atomic tick, uptime, connection/entity id counters, and the running flag.
 - `Arc<EventRegistry>`, which dispatches native handlers and C ABI bridges.
-- The parsed `ServerConfig`.
+- The parsed `ServerConfig` and a `OnceLock` holding one 1024-bit RSA key pair, generated on the first encrypted login.
 
-`Connection` owns the `TcpStream`, frame decoder, current state, profile, pending keep-alive id, last pong tick, view position and latest player position. Writes are serialized with a `Mutex` so broadcast and plugin-triggered sends cannot interleave bytes.
+`Connection` owns the `TcpStream`, frame decoder, current state, profile, pending encryption challenge (server id and verify token), an optional per-connection `CipherStream`, compression threshold, pending keep-alive id, last pong tick, view position and latest player position. Inbound reads are decrypted before they reach the frame decoder; outbound frames are compressed then encrypted. Writes are serialized with a `Mutex` so broadcast and plugin-triggered sends cannot interleave bytes.
 
 ## Tick loop
 
