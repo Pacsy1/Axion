@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
-use axion_core::{Server, ServerConfig, StartupError, EXIT_IO};
+use axion_core::{atomic_write, Server, ServerConfig, StartupError, EXIT_CONFIG, EXIT_IO};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -26,7 +26,10 @@ fn run() -> ExitCode {
         Err(action) => return action,
     };
 
-    let (mut config, warnings) = ServerConfig::load(&options.config);
+    let (mut config, warnings) = match load_config(&options.config) {
+        Ok(config) => config,
+        Err(exit_code) => return exit_code,
+    };
     if !options.config.exists() {
         if let Err(error) = write_default_config(&options.config) {
             eprintln!(
@@ -49,6 +52,26 @@ fn run() -> ExitCode {
         Err(error) => {
             eprintln!("fatal: {error}");
             startup_exit_code(&error)
+        }
+    }
+}
+
+/// Loads and strictly validates the configuration file.
+///
+/// Invalid values are printed with actionable context and mapped to the
+/// stable config exit code instead of starting a server with partial defaults.
+fn load_config(path: &PathBuf) -> Result<(ServerConfig, Vec<String>), ExitCode> {
+    match ServerConfig::load_strict(path) {
+        Ok(config) => Ok(config),
+        Err(errors) => {
+            for error in &errors {
+                eprintln!("error: {error}");
+            }
+            eprintln!(
+                "fatal: invalid configuration in {}; fix the values above or delete the file to regenerate defaults",
+                path.display()
+            );
+            Err(ExitCode::from(EXIT_CONFIG))
         }
     }
 }
@@ -112,25 +135,27 @@ fn print_help() {
     );
 }
 
-fn write_default_config(path: &PathBuf) -> std::io::Result<()> {
-    std::fs::write(
-        path,
-        concat!(
-            "# Axion server configuration\n",
-            "# key = value (strings may be quoted)\n",
-            "bind = 0.0.0.0\n",
-            "port = 25565\n",
-            "motd = \"Axion 26.3 - fast, lightweight, extensible\"\n",
-            "max-players = 20\n",
-            "view-distance = 8\n",
-            "simulation-distance = 8\n",
-            "spawn-chunk-radius = 2\n",
-            "plugins-dir = plugins\n",
-            "online-mode = false\n",
-            "encryption = false\n",
-            "compression-threshold = 256\n",
-        ),
+fn default_config_text() -> &'static str {
+    concat!(
+        "# Axion server configuration\n",
+        "# key = value (strings may be quoted)\n",
+        "config-version = 1\n",
+        "bind = 0.0.0.0\n",
+        "port = 25565\n",
+        "motd = \"Axion 26.3 - fast, lightweight, extensible\"\n",
+        "max-players = 20\n",
+        "view-distance = 8\n",
+        "simulation-distance = 8\n",
+        "spawn-chunk-radius = 2\n",
+        "plugins-dir = plugins\n",
+        "online-mode = false\n",
+        "encryption = false\n",
+        "compression-threshold = 256\n",
     )
+}
+
+fn write_default_config(path: &PathBuf) -> std::io::Result<()> {
+    atomic_write(path, default_config_text().as_bytes())
 }
 
 #[cfg(test)]
@@ -158,5 +183,36 @@ mod tests {
         let error = StartupError::plugin(&["plugins/bad.so: incompatible".to_owned()]);
         assert_eq!(error.code, axion_core::EXIT_PLUGIN);
         let _ = startup_exit_code(&error);
+    }
+
+    #[test]
+    fn default_config_is_strictly_valid() {
+        let (config, warnings) = ServerConfig::parse_strict(default_config_text())
+            .expect("generated config must pass strict validation");
+        assert!(warnings.is_empty());
+        assert_eq!(config.config_version, 1);
+        assert_eq!(config.compression_threshold, 256);
+    }
+
+    #[test]
+    fn invalid_config_uses_the_config_exit_code() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "axion-invalid-config-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.toml");
+        std::fs::write(&path, "config-version = 1\nport = 0\n").unwrap();
+
+        let exit = load_config(&path).unwrap_err();
+        assert_eq!(exit, ExitCode::from(EXIT_CONFIG));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

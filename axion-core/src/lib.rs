@@ -13,7 +13,7 @@ pub mod server;
 pub mod state;
 pub mod world;
 
-pub use config::ServerConfig;
+pub use config::{atomic_write, ServerConfig};
 pub use console::{
     install_signal_handlers, CommandContext, CommandDispatcher, CommandOutcome, CommandSink,
     CommandSource,
