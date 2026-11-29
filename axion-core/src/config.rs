@@ -1,12 +1,62 @@
-//! Minimal hand-written configuration parser (no TOML dependency).
+//! Minimal hand-written configuration parser and atomic file writer (no TOML dependency).
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
+const MAX_COMPRESSION_THRESHOLD: i32 = 1024 * 1024;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes bytes to `path` atomically with mode `0600` on Unix.
+///
+/// The temp file is created in the same directory, flushed with `sync_all`,
+/// renamed over the destination, and the parent directory is flushed so the
+/// rename survives a crash. On any error the temp file is removed.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "config".into());
+    temp_name.push(format!(".tmp-{}-{nonce}", std::process::id()));
+    let temp_path = parent.join(temp_name);
+
+    let write_result = (|| -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, path)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
 
 /// Runtime configuration for an Axion server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Configuration schema version; version-less files are treated as `1`.
+    pub config_version: u32,
     /// Address the listener binds to.
     pub bind: IpAddr,
     /// Listening port.
@@ -36,6 +86,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            config_version: 1,
             bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 25565,
             motd: "Axion 26.3 — fast, lightweight, extensible".to_owned(),
@@ -57,17 +108,90 @@ impl ServerConfig {
         SocketAddr::new(self.bind, self.port)
     }
 
-    /// Parses a `key = value` file. Unknown keys are ignored with a warning.
+    /// Parses a `key = value` file. Unknown keys and invalid values are warnings.
     pub fn parse(text: &str) -> (Self, Vec<String>) {
+        let (config, mut warnings, errors) = Self::parse_inner(text);
+        warnings.extend(errors.into_iter().map(|error| format!("error: {error}")));
+        (config, warnings)
+    }
+
+    /// Parses and validates a file, failing on any invalid value or unknown schema version.
+    pub fn parse_strict(text: &str) -> Result<(Self, Vec<String>), Vec<String>> {
+        let (config, warnings, mut errors) = Self::parse_inner(text);
+        errors.extend(config.validate());
+        if errors.is_empty() {
+            Ok((config, warnings))
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Returns validation errors for out-of-range values or unsafe paths.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.config_version > 1 {
+            errors.push(format!(
+                "unsupported config-version {}; expected 1",
+                self.config_version
+            ));
+        }
+        if self.port == 0 {
+            errors.push("port must be 1..=65535".to_owned());
+        }
+        if !(1..=32).contains(&self.view_distance) {
+            errors.push(format!(
+                "view-distance {} is outside 1..=32",
+                self.view_distance
+            ));
+        }
+        if !(1..=32).contains(&self.simulation_distance) {
+            errors.push(format!(
+                "simulation-distance {} is outside 1..=32",
+                self.simulation_distance
+            ));
+        }
+        if !(1..=1000).contains(&self.max_players) {
+            errors.push(format!(
+                "max-players {} is outside 1..=1000",
+                self.max_players
+            ));
+        }
+        if self.compression_threshold < -1 || self.compression_threshold > MAX_COMPRESSION_THRESHOLD
+        {
+            errors.push(format!(
+                "compression-threshold {} is outside -1..={}",
+                self.compression_threshold, MAX_COMPRESSION_THRESHOLD
+            ));
+        }
+        if !(0..=8).contains(&self.spawn_chunk_radius) {
+            errors.push(format!(
+                "spawn-chunk-radius {} is outside 0..=8",
+                self.spawn_chunk_radius
+            ));
+        }
+        if self.plugins_dir.is_absolute()
+            || self
+                .plugins_dir
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            errors.push("plugins-dir must be relative and stay inside the data root".to_owned());
+        }
+        errors
+    }
+
+    fn parse_inner(text: &str) -> (Self, Vec<String>, Vec<String>) {
         let mut config = Self::default();
         let mut warnings = Vec::new();
+        let mut errors = Vec::new();
         for (index, raw_line) in text.lines().enumerate() {
+            let line_number = index + 1;
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                warnings.push(format!("server.toml:{}: expected key = value", index + 1));
+                errors.push(format!("server.toml:{line_number}: expected key = value"));
                 continue;
             };
             let key = key.trim();
@@ -76,67 +200,71 @@ impl ServerConfig {
                 .trim_matches(|c| c == '"' || c == '\'')
                 .to_owned();
             match key {
+                "config-version" => match value.parse::<u32>() {
+                    Ok(0) => warnings.push(format!(
+                        "server.toml:{line_number}: migrating version-less config to version 1"
+                    )),
+                    Ok(version) => config.config_version = version,
+                    Err(_) => {
+                        errors.push(format!("server.toml:{line_number}: invalid config-version"))
+                    }
+                },
                 "bind" | "address" => match value.parse() {
                     Ok(bind) => config.bind = bind,
                     Err(_) => {
-                        warnings.push(format!("server.toml:{}: invalid bind address", index + 1))
+                        errors.push(format!("server.toml:{line_number}: invalid bind address"))
                     }
                 },
                 "port" => match value.parse() {
                     Ok(port) => config.port = port,
-                    Err(_) => warnings.push(format!("server.toml:{}: invalid port", index + 1)),
+                    Err(_) => errors.push(format!("server.toml:{line_number}: invalid port")),
                 },
                 "motd" => config.motd = value,
                 "max-players" => match value.parse() {
                     Ok(max) => config.max_players = max,
                     Err(_) => {
-                        warnings.push(format!("server.toml:{}: invalid max-players", index + 1))
+                        errors.push(format!("server.toml:{line_number}: invalid max-players"))
                     }
                 },
                 "view-distance" => match value.parse() {
                     Ok(distance) => config.view_distance = distance,
                     Err(_) => {
-                        warnings.push(format!("server.toml:{}: invalid view-distance", index + 1))
+                        errors.push(format!("server.toml:{line_number}: invalid view-distance"))
                     }
                 },
                 "simulation-distance" => match value.parse() {
                     Ok(distance) => config.simulation_distance = distance,
-                    Err(_) => warnings.push(format!(
-                        "server.toml:{}: invalid simulation-distance",
-                        index + 1
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid simulation-distance"
                     )),
                 },
                 "plugins-dir" => config.plugins_dir = PathBuf::from(value),
                 "online-mode" => match value.parse() {
                     Ok(online) => config.online_mode = online,
                     Err(_) => {
-                        warnings.push(format!("server.toml:{}: invalid online-mode", index + 1))
+                        errors.push(format!("server.toml:{line_number}: invalid online-mode"))
                     }
                 },
                 "encryption" => match value.parse() {
                     Ok(enabled) => config.encryption = enabled,
-                    Err(_) => {
-                        warnings.push(format!("server.toml:{}: invalid encryption", index + 1))
-                    }
+                    Err(_) => errors.push(format!("server.toml:{line_number}: invalid encryption")),
                 },
                 "compression-threshold" => match value.parse() {
                     Ok(threshold) => config.compression_threshold = threshold,
-                    Err(_) => warnings.push(format!(
-                        "server.toml:{}: invalid compression-threshold",
-                        index + 1
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid compression-threshold"
                     )),
                 },
                 "spawn-chunk-radius" => match value.parse::<i32>() {
-                    Ok(radius) => config.spawn_chunk_radius = radius.clamp(0, 8),
-                    Err(_) => warnings.push(format!(
-                        "server.toml:{}: invalid spawn-chunk-radius",
-                        index + 1
+                    Ok(radius) => config.spawn_chunk_radius = radius,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid spawn-chunk-radius"
                     )),
                 },
-                other => warnings.push(format!("server.toml:{}: unknown key `{other}`", index + 1)),
+                other => warnings.push(format!("server.toml:{line_number}: unknown key `{other}`")),
             }
         }
-        (config, warnings)
+        (config, warnings, errors)
     }
 
     /// Loads a configuration file, returning defaults and a warning if it does not exist.
@@ -151,6 +279,18 @@ impl ServerConfig {
                 Self::default(),
                 vec![format!("could not read {}: {error}", path.display())],
             ),
+        }
+    }
+
+    /// Loads and strictly validates a configuration file.
+    pub fn load_strict(path: &Path) -> Result<(Self, Vec<String>), Vec<String>> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse_strict(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((
+                Self::default(),
+                vec![format!("{} not found, using defaults", path.display())],
+            )),
+            Err(error) => Err(vec![format!("could not read {}: {error}", path.display())]),
         }
     }
 }
@@ -187,5 +327,51 @@ mod tests {
         assert!(config.online_mode);
         assert!(!config.encryption);
         assert_eq!(config.compression_threshold, -1);
+    }
+
+    #[test]
+    fn strict_parse_accepts_migrated_version_and_rejects_bad_ranges() {
+        let (config, _) = ServerConfig::parse_strict("config-version = 0\nport = 25570\n")
+            .expect("version-less config should migrate");
+        assert_eq!(config.config_version, 1);
+        assert_eq!(config.port, 25570);
+
+        let errors = ServerConfig::parse_strict(
+            "config-version = 2\nport = 0\nview-distance = 33\nmax-players = 0\n\
+             compression-threshold = -2\nspawn-chunk-radius = 9\nplugins-dir = ../escape\n",
+        )
+        .expect_err("invalid values must fail strict parsing");
+        assert!(errors.iter().any(|e| e.contains("config-version")));
+        assert!(errors.iter().any(|e| e.contains("port")));
+        assert!(errors.iter().any(|e| e.contains("view-distance")));
+        assert!(errors.iter().any(|e| e.contains("max-players")));
+        assert!(errors.iter().any(|e| e.contains("compression-threshold")));
+        assert!(errors.iter().any(|e| e.contains("spawn-chunk-radius")));
+        assert!(errors.iter().any(|e| e.contains("plugins-dir")));
+    }
+
+    #[test]
+    fn atomic_write_replaces_file_without_leaving_temp_files() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("axion-atomic-write-{}-{nonce}", std::process::id()));
+        let path = dir.join("server.toml");
+        fs::create_dir_all(&dir).unwrap();
+        atomic_write(&path, b"first\n").unwrap();
+        atomic_write(&path, b"second\n").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"second\n");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
