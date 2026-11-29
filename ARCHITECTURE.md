@@ -12,7 +12,7 @@ axion-core  -----> axion-api (native Plugin trait / event registry)
         +-> axion-protocol
 ```
 
-System zlib, OpenSSL `libcrypto` and libcurl are linked directly through FFI; no crates.io dependencies are used. Runtime and tooling follow a Rust/low-level C-only policy; no Python or other interpreted tooling.
+System zlib (`libz`), OpenSSL `libcrypto`, libcurl and libdl are linked directly through FFI; no crates.io dependencies are used. Runtime and tooling follow a Rust/low-level C-only policy; no Python or other interpreted tooling. Build commands and system library link names are in [CONTRIBUTING.md](CONTRIBUTING.md); the supported client version is in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Crates
 

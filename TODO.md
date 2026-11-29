@@ -538,18 +538,18 @@ Baseline: the workspace is dependency-free, and `[profile.release]` already sets
 
 Owner: primary agent
 
-Compatibility rule: protocol 777 / 26.3 is the only supported version until a versioned codec is added.
+Compatibility rule: protocol 777 / 26.3 is the only supported version until a versioned codec is added. Policy, data provenance and verification commands are in [COMPATIBILITY.md](COMPATIBILITY.md).
 
-- [x] 26.3 protocol constant and vendored data.
-- [ ] Version manifest checker using Rust/libcurl. Criteria: checks Mojang's manifest over HTTPS and reports available latest release/snapshot without adding crates.
-- [ ] Upgrade checklist for new Minecraft versions. Criteria: lists protocol JSON capture, generator run, packet-id diff, registry diff, NBT diff, and smoke test.
-- [ ] Generator update workflow for new protocol JSON. Criteria: Rust generator is deterministic and byte-identical on repeat runs.
-- [ ] Backward-compatible config migrations. Criteria: unknown old keys are migrated or rejected with an actionable error.
-- [ ] Plugin ABI compatibility policy. Criteria: ABI v1 remains frozen; breaking changes require a new ABI header/version.
-- [ ] Data format versioning. Criteria: registry blobs and world saves carry a format version.
-- [ ] Client protocol mismatch messaging. Criteria: unsupported versions get a readable disconnect reason.
-- [ ] Optional multi-version support research. Criteria: design document explains codec selection and registry loading per version.
-- [ ] Java edition feature parity matrix. Criteria: tracks implemented features against vanilla 26.3.
+- [x] 26.3 protocol constant and vendored data. `PROTOCOL_VERSION = 777`, `VERSION_NAME = "26.3"`, `data/26.3/` snapshots and the 159,541-byte registry blob.
+- [ ] Version manifest checker using Rust/libcurl. Criteria: checks Mojang's manifest over HTTPS and reports available latest release/snapshot without adding crates. Still absent.
+- [x] Upgrade checklist for new Minecraft versions. Documented in [COMPATIBILITY.md](COMPATIBILITY.md): protocol JSON capture, generator run, packet-id diff, registry diff, NBT/wire diff and smoke test. Not exercised against a future version yet.
+- [x] Generator update workflow for new protocol JSON. `gen_registries --source PATH --output PATH` plus `--check` is deterministic; the committed blob verifies byte-for-byte (32 registries, 432 entries).
+- [~] Backward-compatible config migrations. `config-version = 0` migrates to 1 with a warning and `parse_strict`/`load_strict` reject out-of-range values; unknown keys only warn and the binary still uses the warning-only loader.
+- [x] Plugin ABI compatibility policy. C ABI v1 is frozen; layout/constants are pinned by `abi.rs` tests, additions require `get_api` or a new ABI version. See [PLUGINS.md](PLUGINS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+- [~] Data format versioning. Registry blob magic is `AXRG\x01`; no world save format exists yet, so world-save version guards remain unimplemented.
+- [x] Client protocol mismatch messaging. Non-777 login handshakes get `unsupported protocol <n> (expected 777)` as a Login Disconnect; the Rust smoke test asserts the 778 case.
+- [?] Optional multi-version support research. Criteria: design document explains codec selection and registry loading per version; research note in [RESEARCH.md](RESEARCH.md).
+- [~] Java edition feature parity matrix. [RESEARCH.md](RESEARCH.md) has a coarse 26.3 status table for implemented, planned and research-only areas; a complete vanilla feature inventory is still absent.
 
 ---
 
@@ -557,27 +557,20 @@ Compatibility rule: protocol 777 / 26.3 is the only supported version until a ve
 
 Owner: docs agent
 
-Policy: Rust and low-level C only. Docs must not present Python or other interpreted tooling as supported; system C libraries used through Rust FFI (zlib, OpenSSL `libcrypto`, libcurl) are supported and documented as link dependencies. Public Rust APIs are documented with Rustdoc and validated with `cargo doc --no-deps --workspace`.
+Policy: Rust and low-level C only. Docs must not present Python or other interpreted tooling as supported; system C libraries used through Rust FFI (zlib, OpenSSL `libcrypto`, libcurl, libdl) are supported and documented as link dependencies in [CONTRIBUTING.md](CONTRIBUTING.md). Public Rust APIs are documented with Rustdoc and validated with `cargo doc --no-deps --workspace`; Markdown links to generated API pages rather than duplicating signatures.
 
 - [x] README, PROTOCOL, ARCHITECTURE, PLUGINS docs exist.
 - [x] Document encryption, compression, and online-mode authentication.
   - Accept: README lists `encryption`, `compression-threshold` (`-1` disables, default `256`) and `online-mode` (forces encryption), plus system library requirements.
   - Accept: PROTOCOL specifies the login wire order, encrypted/compressed framing, offline UUID derivation, and Mojang profile properties in Login Success.
   - Accept: ARCHITECTURE describes the per-connection cipher, compression threshold, Mojang auth module, and lazily generated shared RSA key.
-- [ ] Rustdoc API reference.
-  - Accept: `cargo doc --no-deps --workspace` succeeds, public API items carry `///` docs, and the docs index is linked from the README/PLUGINS guide.
-- [ ] Contributor guide.
-  - Accept: explains the crate layout, `cargo test --workspace`, `cargo build --release --workspace`, and the Rust/C-only tooling policy with no interpreted commands.
-- [ ] Build instructions with no crates.io dependency.
-  - Accept: documents the Rust 1.100+ MSRV and that `cargo build --release --workspace` succeeds offline with only path dependencies and system FFI libraries.
-- [ ] System library requirements.
-  - Accept: names zlib (`libz`), OpenSSL (`libcrypto`) and libcurl, their link names, and development packages/headers (for example `zlib1g-dev`, `libssl-dev`, `libcurl4-openssl-dev`).
-- [ ] Config reference.
-  - Accept: table of every `ServerConfig` key with defaults, types, and ranges: `bind`/`address`, `port`, `motd`, `max-players`, `view-distance`, `simulation-distance`, `plugins-dir`, `online-mode`, `encryption`, `compression-threshold`, `spawn-chunk-radius`; notes that online mode forces encryption.
-- [ ] Command reference.
-  - Accept: documents `axion --help`, `axion --version`, `-c`/`--config <PATH>`, positional config path, and console `stop`/`tps`.
-- [ ] Plugin author guide with ABI rules.
-  - Accept: covers frozen C ABI v1, Linux `cdylib`/`dlopen`, no Rust types across the ABI boundary, event priority/cancellation, and host-table handle ownership.
+- [~] Rustdoc API reference. `cargo doc --no-deps --workspace` succeeds and README/PLUGINS now link the generated crate indexes without duplicating signatures. Not all public items carry `///` docs yet: a `cargo rustdoc -p <crate> --lib -- -D missing_docs` probe reports public ABI struct fields in `axion_api::abi`, `axion_protocol::kinds` constants, `DecodeError::TooLarge.limit`, `MojangProperty` / `MojangProfile` fields, `axion_tools::json::Json` variants, and generated example-plugin exports. Those source doc comments remain follow-up work; no separate API reference is maintained in Markdown.
+- [x] Contributor guide. [CONTRIBUTING.md](CONTRIBUTING.md) covers crate layout, `cargo fmt --all`, `cargo test --workspace`, `cargo build --release --workspace`, `cargo doc --no-deps --workspace`, both Rust verifier binaries, the Rust smoke test, Rust/C-only policy and ABI v1 freeze rules; it is linked from README.
+- [x] Build instructions with no crates.io dependency. CONTRIBUTING documents Rust 1.100+ and verifies `cargo build --release --workspace --locked --offline`; `Cargo.lock` contains only local path crates.
+- [x] System library requirements. CONTRIBUTING names link names `z`, `crypto`, `curl`, `dl` and example dev packages (`zlib1g-dev`, `libssl-dev`, `libcurl4-openssl-dev`, `libc6-dev`).
+- [x] Config reference. README has a table of every `ServerConfig` key with defaults, types and strict ranges, including `bind`/`address`, `data-root`, `config-version`, and the note that online mode forces encryption. It also states that the binary's loader warns instead of rejecting invalid values.
+- [x] Command reference. README documents `axion --help`, `--version`, `-c`/`--config <PATH>`, positional config path, and console `stop`/`tps`.
+- [x] Plugin author guide with ABI rules. PLUGINS covers frozen C ABI v1, Linux `cdylib`/`dlopen`, no Rust types across the ABI boundary, event priority/cancellation, host-table handle ownership and status codes.
 - [ ] Troubleshooting guide.
   - Accept: covers missing system libraries, bind failures, malformed frames, compression threshold mismatch, failed Mojang verification, and plugin load errors.
 - [ ] Security policy.
@@ -632,13 +625,16 @@ Baseline: the workspace version is `0.1.0`; `--version` and the auth user agent 
 
 Owner: all agents may add concise research items to their own sections
 
-- [ ] Native async runtime written in Rust without external crates.
-- [ ] Pure-Rust compression alternative to zlib.
-- [ ] Pure-Rust cryptography alternative to OpenSSL.
-- [ ] Pure-Rust HTTP client alternative to libcurl.
-- [ ] Vanilla world-generation compatibility.
-- [ ] Redstone simulation.
-- [ ] Mob AI.
-- [ ] Proxy/velocity-style backend support.
-- [ ] Multi-world support.
-- [ ] Hot-swappable protocol codecs.
+Everything here is `[?]` research/design only, **not implemented**. Scope, dependencies and decision gates are in [RESEARCH.md](RESEARCH.md).
+
+- [?] Native async runtime written in Rust without external crates — assess whether the current thread-per-connection model is sufficient.
+- [?] Pure-Rust compression alternative to zlib — must emit identical zlib frames and pass threshold tests.
+- [?] Pure-Rust cryptography alternative to OpenSSL — RSA PKCS#1 v1.5, AES-128-CFB8 and SHA-1 are required.
+- [?] Pure-Rust HTTP client alternative to libcurl — only Mojang `hasJoined` and bounded response parsing are needed.
+- [?] Vanilla world-generation compatibility — dependency-free noise/climate data and parity scope; see TODO §6.19.
+- [?] Redstone simulation — bounded block-update subset, scheduler and block-entity NBT; see TODO §7.21.
+- [?] Mob AI — entity registry/metadata, tickable chunks and a capped pathfinder; see TODO §7.18.
+- [?] Persistence formats — versioned player/world records, optional Anvil compatibility and migration; see TODO §5.
+- [?] Proxy/velocity-style backend support — forwarding protocol and per-backend registries.
+- [?] Multi-world support — per-world chunk caches and save namespace under `data-root`.
+- [?] Hot-swappable protocol codecs — per-version codec and registry selection; see [COMPATIBILITY.md](COMPATIBILITY.md).

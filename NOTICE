@@ -8,9 +8,13 @@ verify Minecraft Java 26.3 (protocol 777) networking:
 - `loginPacket.json` — a captured vanilla 26.3 login/join configuration payload.
 
 These files are included as development data so the wire format can be audited
-and regenerated offline. The Rust `axion-tools gen_registries` binary derives
-`axion-protocol/data/registries-26.3.bin` from `loginPacket.json`; no Mojang
-code, assets, textures, sounds or client binaries are redistributed.
+and regenerated offline. The Rust `axion-tools` `gen_registries` binary derives
+`axion-protocol/data/registries-26.3.bin` from `loginPacket.json`; the `packet_ids`
+binary checks compiled packet ids against `protocol.json`. Neither JSON file is
+parsed by the running server. No Mojang code, assets, textures, sounds or client
+binaries are redistributed. The repository does not record an upstream URL or
+capture hash for these snapshots; see COMPATIBILITY.md for verification commands
+and the upgrade checklist.
 
 Minecraft is a trademark of Mojang Studios. Axion is an independent,
 non-official server implementation and is not affiliated with or endorsed by

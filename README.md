@@ -1,6 +1,6 @@
 # Axion
 
-Axion is an experimental Minecraft Java **26.3** (protocol **777**) server written in Rust. It is designed to be small, fast to start, and extensible from day one through a stable plugin API.
+Axion is an experimental Minecraft Java **26.3** (protocol **777**) server written in Rust. It is designed to be small, fast to start, and extensible from day one through a stable plugin API. See [COMPATIBILITY.md](COMPATIBILITY.md) for the supported-version policy and data provenance.
 
 > **Status: 0.1 / playable skeleton.** Axion implements the networking handshake, status ping, offline and Mojang-authenticated online login, AES-128-CFB8 encryption, zlib packet compression, configuration/registries, spawn chunks, player list, chat broadcast, keep-alive, tick loop, and plugin loading. It does **not** yet implement world generation/persistence, inventories, survival mechanics or dimensions.
 
@@ -17,8 +17,10 @@ Axion is an experimental Minecraft Java **26.3** (protocol **777**) server writt
 
 - Rust **1.100+** (`rustc`, `cargo`)
 - Rust and low-level C only; no Python or other interpreted tooling in the supported workflow
-- System libraries zlib (`libz`), OpenSSL (`libcrypto`) and libcurl, with development headers for linking
+- System libraries zlib (`libz`), OpenSSL (`libcrypto`) and libcurl, with development headers for linking; dynamic plugin loading also links libdl
 - Linux for dynamic plugin loading via `dlopen` (the test suite itself is portable)
+
+Exact link names, example development packages and verification commands are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Quick start
 
@@ -59,6 +61,28 @@ compression-threshold = 256
 
 `encryption = true` enables AES-128-CFB8 for the login session. `online-mode = true` forces encryption on and verifies the session with Mojang; login is offline otherwise. `compression-threshold` defaults to `256` bytes; `-1` disables compression and omits the `Set Compression` packet. See [PROTOCOL.md](PROTOCOL.md) for the wire order.
 
+The `axion` binary uses `ServerConfig::load`, which warns on unknown keys and invalid values; the stricter `load_strict`/`parse_strict` APIs available to embedders reject invalid values and ranges. Field types and semantics are also in Rustdoc (`axion_core::ServerConfig`).
+
+| Key | Type | Default | Valid range / notes |
+| --- | --- | --- | --- |
+| `config-version` | `u32` | `1` | `0` migrates to `1` with a warning; strict parsing rejects `> 1` |
+| `data-root` | path | `.` | Relative, no `..`; root for other mutable paths |
+| `bind` / `address` | IP address | `0.0.0.0` | `address` is an accepted alias |
+| `port` | `u16` | `25565` | Strict range `1..=65535` |
+| `motd` | string | `Axion 26.3 — fast, lightweight, extensible` | Generated `server.toml` writes the ASCII-hyphen variant shown above |
+| `max-players` | `usize` | `20` | Strict range `1..=1000` |
+| `view-distance` | `i32` | `8` | Strict range `1..=32` |
+| `simulation-distance` | `i32` | `8` | Strict range `1..=32` |
+| `plugins-dir` | path | `plugins` | Relative to `data-root`, no `..`; one level of `.so` files is loaded |
+| `online-mode` | bool | `false` | Forces encryption when `true` |
+| `encryption` | bool | `false` | AES-128-CFB8; forced on by online mode |
+| `compression-threshold` | `i32` | `256` | Strict range `-1..=1048576`; `-1` disables compression |
+| `spawn-chunk-radius` | `i32` | `2` | Strict range `0..=8` |
+
+### CLI and console commands
+
+`axion [OPTIONS] [CONFIG]` accepts `-h`/`--help`, `-V`/`--version` (prints `Axion 0.1.0 (Minecraft Java 26.3, protocol 777)`) and `-c`/`--config <PATH>` or a positional config path. The default config path is `server.toml`. On the server console, `stop` (case-insensitive) shuts down gracefully and `tps` logs the current tick; EOF on stdin does not stop the server.
+
 ## Repository layout
 
 | Crate | Purpose |
@@ -74,21 +98,33 @@ compression-threshold = 256
 Supporting files:
 
 - `data/26.3/` — snapshots of the protocol schema and a captured vanilla login packet.
-- `axion-tools` owns registry generation and end-to-end smoke testing; see `TODO.md` sections 4 and 13.
+- `axion-tools` owns registry generation, packet-id verification and end-to-end smoke testing; see [TODO.md](TODO.md) §§4 and 13.
+- `CONTRIBUTING.md` — local verification commands and the frozen ABI v1 rules.
+- `COMPATIBILITY.md` — supported client version, data provenance and upgrade checklist.
+- `RESEARCH.md` — `[?]` research items, not implemented features.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [PLUGINS.md](PLUGINS.md), [PROTOCOL.md](PROTOCOL.md) and [NOTICE](NOTICE).
 
 ## Development
+
+The full contributor workflow, including `cargo fmt --all`, system library link names and ABI v1 freeze rules, is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```sh
 cargo test --workspace
 cargo build --release --workspace
 cargo doc --no-deps --workspace
 cargo run -p axion-tools --bin gen_registries -- --check
+cargo run -p axion-tools --bin packet_ids --
 cargo run --release -p axion-tools --bin smoke_test
 ```
 
-The public Rust API is documented with Rustdoc; use `cargo doc --no-deps --workspace --open` to browse it locally. Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers uncompressed, compressed, and encrypted+compressed login paths.
+`gen_registries --check` compares the regenerated registry blob byte-for-byte (159,541 bytes, 32 registries, 432 entries); `packet_ids` verifies all 48 compiled packet ids against `data/26.3/protocol.json`. Run the smoke test only after the release build: it starts `target/release/axion` and the two release `cdylib`s on ports 25596–25601.
+
+### Rustdoc API reference
+
+The public Rust API reference is generated from `///` docs in the source; this README and [PLUGINS.md](PLUGINS.md) intentionally do not duplicate signatures. Generate and browse it with `cargo doc --no-deps --workspace --open`, or open `target/doc/axion_api/index.html` for the plugin API, `target/doc/axion_core/index.html` for the runtime, `target/doc/axion_protocol/index.html` for the codec and `target/doc/axion_tools/index.html` for the Rust tooling. C ABI layout and lifecycle rules, which Rustdoc cannot express as Rust signatures, are in [PLUGINS.md](PLUGINS.md); long-tail `[?]` work is in [RESEARCH.md](RESEARCH.md).
+
+Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers status ping/pong, uncompressed, compressed and encrypted+compressed logins, all 32 registry packets, play join and chat broadcast, dynamic plugin loading, and protocol/state/crypto disconnect paths.
 
 ## Known limitations
 

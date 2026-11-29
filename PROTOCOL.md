@@ -49,7 +49,7 @@ Encryption is skipped only when both `encryption = false` and `online-mode = fal
 
 ## Configuration registries
 
-The Rust `axion-tools gen-registries` binary converts the captured vanilla `data/26.3/loginPacket.json` into `axion-protocol/data/registries-26.3.bin`; run it with `--check` to verify the committed blob byte-for-byte. The runtime embeds that blob with `include_bytes!`, parses it once, and sends the registries in captured vanilla order, which defines holder ids.
+The Rust `axion-tools` `gen_registries` binary converts the captured vanilla `data/26.3/loginPacket.json` into `axion-protocol/data/registries-26.3.bin`; run `cargo run -p axion-tools --bin gen_registries -- --check` to verify the committed blob byte-for-byte. The runtime embeds that blob with `include_bytes!`, parses it once, and sends the registries in captured vanilla order, which defines holder ids. See [COMPATIBILITY.md](COMPATIBILITY.md) for provenance and the upgrade checklist.
 
 Blob format:
 
@@ -137,8 +137,8 @@ Unknown play packets are logged and ignored instead of disconnecting the client,
 
 ## Validation
 
-`cargo test --workspace` covers VarInt framing, Java NBT, zlib round-trips and threshold boundaries, RSA/AES/SHA-1 primitives, auth parsing and offline UUIDs.
+`cargo test --workspace` covers VarInt framing, Java NBT, zlib round-trips and threshold boundaries, RSA/AES/SHA-1 primitives, auth parsing, offline UUIDs, registry blob/NBT validity and ABI layout. `cargo run -p axion-tools --bin packet_ids --` verifies all 48 compiled packet-id constants against `data/26.3/protocol.json`, and `cargo run -p axion-tools --bin gen_registries -- --check` verifies the 159,541-byte registry blob byte-for-byte (32 registries, 432 entries).
 
-End-to-end scenarios (status ping/pong, login success and session UUID, all 32 registry packets, play login, chat broadcast, and dynamic plugin load with the C ABI event bridge) are tracked for a Rust-only smoke-test target; interpreted tooling is not part of the supported workflow.
+The Rust-only smoke test is implemented in `axion-tools/src/bin/smoke_test.rs`. After `cargo build --release --workspace`, run `cargo run --release -p axion-tools --bin smoke_test`: it checks status ping/pong, offline uncompressed/compressed/encrypted+compressed logins, login success and session UUID, all 32 registry packets plus flags/known packs, play join and chat broadcast, dynamic plugin load with the C ABI event bridge, and the protocol/state/crypto disconnect paths. Interpreters and crates.io dependencies are not part of the supported workflow.
 
-The vendored schema snapshots live in `data/26.3/`; see [NOTICE](NOTICE) for provenance.
+The vendored schema snapshots live in `data/26.3/`; see [NOTICE](NOTICE) for provenance and [COMPATIBILITY.md](COMPATIBILITY.md) for verification and versioning rules.

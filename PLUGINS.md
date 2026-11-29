@@ -1,6 +1,6 @@
 # Plugin API
 
-The Rust-facing plugin and embedding API is documented with Rustdoc. Generate and open it with `cargo doc --no-deps --workspace --open`; this file covers the stable C ABI contract that Rustdoc cannot express as Rust signatures.
+The Rust-facing plugin and embedding API is documented with Rustdoc. Generate it with `cargo doc --no-deps --workspace` and open `target/doc/axion_api/index.html` (plugin API), `target/doc/axion_core/index.html` (runtime services) or `target/doc/axion_protocol/index.html` (packet builders); `cargo doc --no-deps --workspace --open` opens the generated docs locally. This file covers the stable C ABI contract and dispatch rules that Rustdoc cannot express as Rust signatures; it does not restate Rust signatures. Build and verification commands are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Axion exposes two plugin paths:
 
@@ -30,7 +30,9 @@ Both receive the same server lifecycle, player, tick and packet events. Dynamic 
 - `FIELD_CHAT_MESSAGE` / `FIELD_PLAYER_NAME` are UTF-8 byte strings.
 - `FIELD_PACKET_PAYLOAD` is the raw packet body (without packet id and length prefix).
 
-Cancellation of `EVENT_PLAYER_JOIN` rejects the connection. Cancellation of `EVENT_PLAYER_CHAT` suppresses the broadcast. The last field replacement wins.
+Handlers run in ascending priority order, then registration order; the registry releases its lock before calling them, so a handler may subscribe, unsubscribe or emit another event. Cancellation and field replacements are visible to later handlers; the last field replacement wins. Cancellation of `EVENT_PLAYER_JOIN` rejects the connection, and cancellation of `EVENT_PLAYER_CHAT` suppresses the broadcast. In play state, a cancelled inbound packet is dropped rather than processed.
+
+Keep each Rust `Subscription` alive for as long as the handler should run; dropping it unsubscribes. C subscriptions and scheduled tasks are owned through their opaque `u64` handles until `unsubscribe` / `cancel_task`; handle `0` is never valid.
 
 ## Native Rust plugins
 
@@ -61,9 +63,7 @@ impl Plugin for Greeter {
 }
 ```
 
-Register it before `Server::run` using `Server::add_plugin(Arc::new(Greeter))`, or build a binary that depends on `axion-core` and embed it directly. `PluginContext` exposes `events()`, `log(level, msg)`, `tick()` and `services()`. `PluginServices` currently provides logging, tick lookup, player name lookup, messaging and disconnect; unimplemented parts return conservative defaults until richer APIs are added.
-
-Keep the returned `Subscription` alive for as long as the handler should run; dropping it unsubscribes.
+Register it before `Server::run` using `Server::add_plugin(Arc::new(Greeter))`, or build a binary that depends on `axion-core` and embed it directly. `PluginContext` exposes `events()`, `log(level, msg)`, `tick()` and `services()`. In-process plugins receive `axion-core`'s `PluginServices` implementation, which provides logging, tick lookup, player-name lookup, messaging and disconnect. The `export_plugin!` adapter for `cdylib`s only has v1 host calls for logging and tick lookup; its player-name, message and disconnect methods return conservative defaults (`None`/`false`) until a new extension API is defined.
 
 ## C ABI v1 plugins
 
@@ -115,7 +115,7 @@ Only one `export_plugin!` invocation is allowed per crate because these symbol n
 | `tick` | Current server tick. |
 | `alloc` / `free` | Host allocator for ABI-owned buffers. |
 
-`HostApi::subscribe` takes a plain `unsafe extern "C" fn(*const AxionEventContext, *const c_void)`, not an `Option`. Descriptor lifecycle fields, by contrast, are `Option<fn>`. The host advertises packet interception, scheduling and multi-thread dispatch capabilities; the player extension API is not implemented in 0.1.
+The raw v1 host-table fields are `Option<fn>`: check for `None` before calling them. The Rust wrapper method `AxionHostApiV1::subscribe` takes a plain `unsafe extern "C" fn(*const AxionEventContext, *const c_void)` handler (`AxionEventHandler`) and returns `AXION_UNSUPPORTED` if the table slot is absent; descriptor lifecycle fields are also `Option<fn>`. The host advertises packet interception and scheduling; multi-thread dispatch means your callbacks may run concurrently. The player extension API (`get_api`) and the `AXION_CAP_PLAYER_API` capability are not implemented in 0.1.
 
 `examples/event-plugin` subscribes to `EVENT_PLAYER_JOIN` through this table and logs the joining player's name. Its handler receives an `AxionPlayerEvent` whose first field is the common `AxionEventHeader`. Every v1 event struct follows that layout, so flags/event type can be inspected uniformly.
 
@@ -129,11 +129,11 @@ Inside a handler, call `host.replace_field(ctx, field, bytes)`. Axion copies the
 
 ## ABI stability rules
 
-- `AXION_ABI_VERSION` is `1`. Struct sizes, field order and alignment are frozen; `abi.rs` contains tests pinning them.
+- `AXION_ABI_VERSION` is `1`. Every ABI type is `#[repr(C)]`; struct sizes, field order and alignment are frozen. `axion-api/src/abi.rs` pins them with tests (`AxionStr` 16, `AxionBytes` 16, `AxionHostApiV1` 104, `AxionPluginV1` 80, `AxionServerEvent` 32, `AxionPlayerEvent` 72, `AxionPlayerChatEvent` 88, `AxionTickEvent` 40, `AxionPacketEvent` 64 bytes). New features go through `get_api` or a new ABI version; never resize, reorder or remove a v1 field. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - ABI strings are borrowed `*const u8` + `u32` length; ABI bytes are borrowed `*const u8` + `u32` length. Pointers are valid only for the call unless documented otherwise.
-- Results are `u32` status codes (`AXION_OK`, `AXION_ERR`, `AXION_INVALID_ARG`, `AXION_UNSUPPORTED`). No Rust `Result`, `String`, `Vec` or trait object crosses the boundary.
-- Handles are opaque `u64`; `0` means no handle.
-- Dynamic plugins are loaded with `RTLD_NOW | RTLD_LOCAL`. Axion 0.1 intentionally does not call `dlclose`, so libraries stay resident until process exit. Hot reload will require a future ABI version with explicit teardown guarantees.
+- Results are `u32` status codes: `AXION_OK` 0, `AXION_ERR` 1, `AXION_UNSUPPORTED` 2, `AXION_INVALID_ARG` 3, `AXION_VERSION_MISMATCH` 4 and `AXION_BUFFER_TOO_SMALL` 7. No Rust `Result`, `String`, `Vec` or trait object crosses the boundary.
+- Handles are opaque `u64`; `0` means no handle. Descriptor lifecycle callbacks are optional function pointers; `export_plugin!` supplies all four.
+- Dynamic plugins are loaded with `RTLD_NOW | RTLD_LOCAL`. A failed load is closed with `dlclose`; after a successful load Axion 0.1 keeps the library resident until process exit and calls `on_disable`/`on_unload` only at shutdown. Hot reload will require a future ABI version with explicit teardown guarantees.
 
 ## Safety notes for plugin authors
 
