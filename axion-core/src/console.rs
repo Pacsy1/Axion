@@ -15,7 +15,9 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
+use crate::auth::sanitize_disconnect_reason;
 use crate::observability::LogLevel;
+use crate::permissions::{format_uuid, AuditEntry, PermissionDecision};
 use crate::state::{LifecycleState, SharedState};
 
 #[cfg(unix)]
@@ -82,6 +84,17 @@ impl CommandOutcome {
         Self {
             handled: true,
             stop: true,
+        }
+    }
+
+    /// Stable label used in audit records.
+    pub const fn result_label(self) -> &'static str {
+        if self.stop {
+            "stop"
+        } else if self.handled {
+            "ok"
+        } else {
+            "unhandled"
         }
     }
 }
@@ -191,6 +204,7 @@ type CommandHandler = Arc<dyn Fn(&CommandContext<'_>) -> CommandOutcome + Send +
 
 struct CommandEntry {
     help: String,
+    permission: String,
     handler: CommandHandler,
 }
 
@@ -215,94 +229,119 @@ impl CommandDispatcher {
             commands: BTreeMap::new(),
         };
         dispatcher
-            .register(
+            .register_permission(
                 "help",
                 "help [command] - list commands or describe one",
+                "axion.command.help",
                 |ctx| {
                     let args = ctx.args();
                     if args.is_empty() {
-                        ctx.reply(&format!(
-                            "Commands: {}",
-                            ctx.dispatcher().names().join(", ")
-                        ));
+                        let visible = ctx.dispatcher().visible_names(ctx.shared(), ctx.source());
+                        ctx.reply(&format!("Commands: {}", visible.join(", ")));
                         ctx.reply("Use help <command> for details.");
+                    } else if ctx
+                        .dispatcher()
+                        .visible_names(ctx.shared(), ctx.source())
+                        .contains(&normalize_name(args).as_str())
+                    {
+                        ctx.reply(ctx.dispatcher().help(args).unwrap_or("No help available"));
                     } else {
-                        match ctx.dispatcher().help(args) {
-                            Some(help) => ctx.reply(help),
-                            None => ctx.reply(&format!("No help for `{args}`")),
-                        }
+                        ctx.reply(&format!("No help for `{args}`"));
                     }
                     CommandOutcome::handled()
                 },
             )
             .expect("help is a built-in command");
         dispatcher
-            .register("health", "health - report health and core metrics", |ctx| {
-                let snapshot = ctx.shared().health().snapshot();
-                ctx.reply(&format!(
-                    "health {} | tick {} | {:.1} TPS | {} players | uptime {} ms",
-                    snapshot.health_line(),
-                    snapshot.tick,
-                    snapshot.tick_rate,
-                    snapshot.connected_players,
-                    snapshot.uptime_ms
-                ));
-                CommandOutcome::handled()
-            })
+            .register_permission(
+                "health",
+                "health - report health and core metrics",
+                "axion.command.health",
+                |ctx| {
+                    let snapshot = ctx.shared().health().snapshot();
+                    ctx.reply(&format!(
+                        "health {} | tick {} | {:.1} TPS | {} players | uptime {} ms",
+                        snapshot.health_line(),
+                        snapshot.tick,
+                        snapshot.tick_rate,
+                        snapshot.connected_players,
+                        snapshot.uptime_ms
+                    ));
+                    CommandOutcome::handled()
+                },
+            )
             .expect("health is a built-in command");
         dispatcher
-            .register("log", "log [level] - show or change the log level", |ctx| {
-                let args = ctx.args();
-                if args.is_empty() {
-                    ctx.reply(&format!(
-                        "log level is {}",
-                        ctx.shared().log_sink().min_level()
-                    ));
-                } else if let Some(level) = LogLevel::parse(args) {
-                    ctx.shared().log_sink().set_min_level(level);
-                    ctx.reply(&format!("log level set to {level}"));
-                } else {
-                    ctx.reply("Usage: log <error|warn|info|debug|trace>");
-                }
-                CommandOutcome::handled()
-            })
+            .register_permission(
+                "log",
+                "log [level] - show or change the log level",
+                "axion.command.log",
+                |ctx| {
+                    let args = ctx.args();
+                    if args.is_empty() {
+                        ctx.reply(&format!(
+                            "log level is {}",
+                            ctx.shared().log_sink().min_level()
+                        ));
+                    } else if let Some(level) = LogLevel::parse(args) {
+                        ctx.shared().log_sink().set_min_level(level);
+                        ctx.reply(&format!("log level set to {level}"));
+                    } else {
+                        ctx.reply("Usage: log <error|warn|info|debug|trace>");
+                    }
+                    CommandOutcome::handled()
+                },
+            )
             .expect("log is a built-in command");
         dispatcher
-            .register("list", "list - show online players", |ctx| {
-                let players = ctx.shared().players();
-                let mut names: Vec<String> = players
-                    .iter()
-                    .filter_map(|connection| connection.profile().map(|profile| profile.username))
-                    .collect();
-                names.sort();
-                let suffix = if names.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", names.join(", "))
-                };
-                ctx.reply(&format!(
-                    "There are {}/{} players online{}",
-                    names.len(),
-                    ctx.shared().config().max_players,
-                    suffix
-                ));
-                CommandOutcome::handled()
-            })
+            .register_permission(
+                "list",
+                "list - show online players",
+                "axion.command.list",
+                |ctx| {
+                    let players = ctx.shared().players();
+                    let mut names: Vec<String> = players
+                        .iter()
+                        .filter_map(|connection| {
+                            connection.profile().map(|profile| profile.username)
+                        })
+                        .collect();
+                    names.sort();
+                    let suffix = if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", names.join(", "))
+                    };
+                    ctx.reply(&format!(
+                        "There are {}/{} players online{}",
+                        names.len(),
+                        ctx.shared().config().max_players,
+                        suffix
+                    ));
+                    CommandOutcome::handled()
+                },
+            )
             .expect("list is a built-in command");
         dispatcher
-            .register("say", "say <message> - broadcast a message", |ctx| {
-                if ctx.args().is_empty() {
-                    ctx.reply("Usage: say <message>");
-                } else {
-                    ctx.broadcast(&format!("[{}] {}", ctx.source().label(), ctx.args()));
-                }
-                CommandOutcome::handled()
-            })
+            .register_permission(
+                "say",
+                "say <message> - broadcast a message",
+                "axion.command.say",
+                |ctx| {
+                    if ctx.args().is_empty() {
+                        ctx.reply("Usage: say <message>");
+                    } else {
+                        ctx.broadcast(&format!("[{}] {}", ctx.source().label(), ctx.args()));
+                    }
+                    CommandOutcome::handled()
+                },
+            )
             .expect("say is a built-in command");
         dispatcher
-            .register(
+            .register_permission(
                 "stop",
                 "stop - save and stop the server gracefully",
+                "axion.command.stop",
                 |ctx| {
                     ctx.reply("Stopping server");
                     ctx.shared().stop();
@@ -311,31 +350,134 @@ impl CommandDispatcher {
             )
             .expect("stop is a built-in command");
         dispatcher
-            .register("tps", "tps - report tick and uptime", |ctx| {
-                let tick = ctx.shared().tick();
-                let uptime = ctx.shared().uptime_ms();
-                let rate = if uptime == 0 {
-                    0.0
-                } else {
-                    tick as f64 * 1000.0 / uptime as f64
-                };
-                ctx.reply(&format!(
-                    "tick {tick} | {rate:.1} TPS (target 20) | uptime {uptime} ms"
-                ));
-                CommandOutcome::handled()
-            })
+            .register_permission(
+                "tps",
+                "tps - report tick and uptime",
+                "axion.command.tps",
+                |ctx| {
+                    let tick = ctx.shared().tick();
+                    let uptime = ctx.shared().uptime_ms();
+                    let rate = if uptime == 0 {
+                        0.0
+                    } else {
+                        tick as f64 * 1000.0 / uptime as f64
+                    };
+                    ctx.reply(&format!(
+                        "tick {tick} | {rate:.1} TPS (target 20) | uptime {uptime} ms"
+                    ));
+                    CommandOutcome::handled()
+                },
+            )
             .expect("tps is a built-in command");
+        dispatcher
+            .register_permission(
+                "kick",
+                "kick <target> [reason] - disconnect a player",
+                "axion.command.kick",
+                |ctx| {
+                    let mut parts = ctx.args().splitn(2, char::is_whitespace);
+                    let Some(target) = parts.next().filter(|value| !value.is_empty()) else {
+                        ctx.reply("Usage: kick <target> [reason]");
+                        return CommandOutcome::handled();
+                    };
+                    let Some(connection) = ctx.shared().resolve_player(target) else {
+                        ctx.reply(&format!("No player matching `{target}`"));
+                        return CommandOutcome::handled();
+                    };
+                    let reason = parts.next().unwrap_or("").trim();
+                    let reason = if reason.is_empty() {
+                        format!("Kicked by {}", ctx.source().label())
+                    } else {
+                        sanitize_disconnect_reason(reason)
+                    };
+                    if ctx.shared().disconnect_player(connection.id, &reason) {
+                        ctx.reply(&format!("Kicked {}", connection.id));
+                    } else {
+                        ctx.reply("Player disconnected before the kick was delivered");
+                    }
+                    CommandOutcome::handled()
+                },
+            )
+            .expect("kick is a built-in command");
+        dispatcher
+            .register_permission(
+                "op",
+                "op <uuid> [level] - grant an operator level (1..=4)",
+                "axion.command.op",
+                |ctx| {
+                    let mut parts = ctx.args().splitn(3, char::is_whitespace);
+                    let Some(uuid_text) = parts.next().filter(|value| !value.is_empty()) else {
+                        ctx.reply("Usage: op <uuid> [level]");
+                        return CommandOutcome::handled();
+                    };
+                    let Some(uuid) = crate::auth::parse_player_uuid(uuid_text) else {
+                        ctx.reply("Operator target must be a UUID");
+                        return CommandOutcome::handled();
+                    };
+                    let level = match parts
+                        .next()
+                        .unwrap_or("2")
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|level| (1..=4).contains(level))
+                    {
+                        Some(level) => level,
+                        None => {
+                            ctx.reply("Operator level must be in 1..=4");
+                            return CommandOutcome::handled();
+                        }
+                    };
+                    let name = player_name_by_uuid(ctx.shared(), uuid)
+                        .unwrap_or_else(|| format_uuid(uuid));
+                    let result = ctx.shared().with_permissions(|permissions| {
+                        permissions.set_operator(uuid, &name, level)
+                    });
+                    match result {
+                        Ok(()) => ctx.reply(&format!("Opped {name} at level {level}")),
+                        Err(error) => ctx.reply(&format!("Could not save operator: {error}")),
+                    }
+                    CommandOutcome::handled()
+                },
+            )
+            .expect("op is a built-in command");
+        dispatcher
+            .register_permission(
+                "deop",
+                "deop <uuid> - remove operator status",
+                "axion.command.deop",
+                |ctx| {
+                    let Some(uuid_text) = ctx.args().split_whitespace().next() else {
+                        ctx.reply("Usage: deop <uuid>");
+                        return CommandOutcome::handled();
+                    };
+                    let Some(uuid) = crate::auth::parse_player_uuid(uuid_text) else {
+                        ctx.reply("Operator target must be a UUID");
+                        return CommandOutcome::handled();
+                    };
+                    let result = ctx
+                        .shared()
+                        .with_permissions(|permissions| permissions.remove_operator(uuid));
+                    match result {
+                        Ok(true) => ctx.reply(&format!("Deopped {}", format_uuid(uuid))),
+                        Ok(false) => {
+                            ctx.reply(&format!("{} was not an operator", format_uuid(uuid)))
+                        }
+                        Err(error) => ctx.reply(&format!("Could not save operator store: {error}")),
+                    }
+                    CommandOutcome::handled()
+                },
+            )
+            .expect("deop is a built-in command");
         dispatcher
     }
 
-    /// Registers a new command; empty or duplicate names are rejected.
-    ///
-    /// Handlers may be registered by embedders after construction. The name is
-    /// normalised to lowercase and a leading `/` is ignored.
-    pub fn register<F>(
+    /// Registers a command with an explicit permission node.
+    pub fn register_permission<F>(
         &mut self,
         name: impl Into<String>,
         help: impl Into<String>,
+        permission: impl Into<String>,
         handler: F,
     ) -> Result<(), String>
     where
@@ -352,15 +494,47 @@ impl CommandDispatcher {
             name,
             CommandEntry {
                 help: help.into(),
+                permission: permission.into(),
                 handler: Arc::new(handler),
             },
         );
         Ok(())
     }
 
+    /// Registers a new command; empty or duplicate names are rejected.
+    ///
+    /// Handlers may be registered by embedders after construction. The name is
+    /// normalised to lowercase and a leading `/` is ignored.
+    pub fn register<F>(
+        &mut self,
+        name: impl Into<String>,
+        help: impl Into<String>,
+        handler: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(&CommandContext<'_>) -> CommandOutcome + Send + Sync + 'static,
+    {
+        let name = name.into();
+        let permission = format!("axion.command.{}", normalize_name(&name));
+        self.register_permission(name, help, permission, handler)
+    }
+
     /// Sorted command names.
     pub fn names(&self) -> Vec<&str> {
         self.commands.keys().map(String::as_str).collect()
+    }
+
+    /// Sorted command names visible to `source`.
+    pub fn visible_names(&self, shared: &SharedState, source: &CommandSource) -> Vec<&str> {
+        self.commands
+            .iter()
+            .filter(|(_, entry)| {
+                shared
+                    .has_permission(source, &entry.permission)
+                    .is_allowed()
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
     }
 
     /// Help text for one command, if registered.
@@ -410,11 +584,78 @@ impl CommandDispatcher {
             context.reply(&format!(
                 "Unknown command `{name}`. Type `help` for available commands."
             ));
+            audit_command(
+                shared,
+                source,
+                &name,
+                args,
+                PermissionDecision::MissingNode,
+                "unknown-command",
+            );
             return CommandOutcome::unhandled();
         };
+        let decision = shared.has_permission(source, &entry.permission);
         let context = CommandContext::new(self, shared, source, args, sink);
-        (entry.handler)(&context)
+        if !decision.is_allowed() {
+            context.reply(&format!(
+                "You do not have permission to use `{name}`: {}",
+                decision.message()
+            ));
+            audit_command(shared, source, &name, args, decision, "denied");
+            return CommandOutcome::unhandled();
+        }
+        let outcome = (entry.handler)(&context);
+        audit_command(
+            shared,
+            source,
+            &name,
+            args,
+            decision,
+            outcome.result_label(),
+        );
+        outcome
     }
+}
+
+fn audit_command(
+    shared: &SharedState,
+    source: &CommandSource,
+    command: &str,
+    args: &str,
+    decision: PermissionDecision,
+    result: &str,
+) {
+    let (uuid, name) = match source {
+        CommandSource::Console => (None, "CONSOLE".to_owned()),
+        CommandSource::Player { player, name } => {
+            (shared.player_uuid(*player).map(format_uuid), name.clone())
+        }
+    };
+    let entry = AuditEntry::new(
+        &name_of_source(source),
+        uuid,
+        &name,
+        command,
+        args,
+        decision,
+        result,
+    );
+    shared.audit_action(&entry);
+}
+
+fn name_of_source(source: &CommandSource) -> &'static str {
+    match source {
+        CommandSource::Console => "console",
+        CommandSource::Player { .. } => "player",
+    }
+}
+
+fn player_name_by_uuid(shared: &SharedState, uuid: [u8; 16]) -> Option<String> {
+    shared.players().into_iter().find_map(|connection| {
+        connection
+            .profile()
+            .and_then(|profile| (profile.uuid == uuid).then_some(profile.username))
+    })
 }
 
 fn normalize_name(name: &str) -> String {
@@ -601,7 +842,15 @@ mod tests {
     }
 
     fn shared() -> Arc<SharedState> {
-        SharedState::new(crate::ServerConfig::default())
+        let mut config = crate::ServerConfig::default();
+        config.audit_log = false;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        config.data_root =
+            std::env::temp_dir().join(format!("axion-console-test-{}-{nonce}", std::process::id()));
+        SharedState::new(config)
     }
 
     fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -617,14 +866,16 @@ mod tests {
         let dispatcher = CommandDispatcher::new();
         assert_eq!(
             dispatcher.names(),
-            vec!["health", "help", "list", "log", "say", "stop", "tps"]
+            vec!["deop", "health", "help", "kick", "list", "log", "op", "say", "stop", "tps",]
         );
         let shared = shared();
         let sink = RecordingSink::new();
         let source = CommandSource::Console;
         let outcome = dispatcher.execute_with_sink(&shared, "help", &source, &sink);
         assert_eq!(outcome, CommandOutcome::handled());
-        assert!(sink.replies()[0].contains("health, help, list, log, say, stop, tps"));
+        assert!(
+            sink.replies()[0].contains("deop, health, help, kick, list, log, op, say, stop, tps")
+        );
         assert!(sink.replies()[1].contains("help <command>"));
     }
 
@@ -679,14 +930,78 @@ mod tests {
         let dispatcher = CommandDispatcher::new();
         let shared = shared();
         let sink = RecordingSink::new();
+        let source = CommandSource::Console;
+        let outcome = dispatcher.execute_with_sink(&shared, "/say hello world", &source, &sink);
+        assert_eq!(outcome, CommandOutcome::handled());
+        assert_eq!(sink.broadcasts(), vec!["[CONSOLE] hello world".to_owned()]);
+        assert!(sink.replies().is_empty());
+    }
+
+    #[test]
+    fn player_commands_are_permission_filtered_before_side_effects() {
+        let dispatcher = CommandDispatcher::new();
+        let shared = shared();
+        let sink = RecordingSink::new();
         let source = CommandSource::Player {
             player: 7,
             name: "Alex".to_owned(),
         };
-        let outcome = dispatcher.execute_with_sink(&shared, "/say hello world", &source, &sink);
+        let outcome = dispatcher.execute_with_sink(&shared, "say hello", &source, &sink);
+        assert_eq!(outcome, CommandOutcome::unhandled());
+        assert!(sink.broadcasts().is_empty());
+        assert!(sink.replies()[0].contains("do not have permission"));
+
+        sink.clear_replies();
+        let outcome = dispatcher.execute_with_sink(&shared, "tps", &source, &sink);
         assert_eq!(outcome, CommandOutcome::handled());
-        assert_eq!(sink.broadcasts(), vec!["[Alex] hello world".to_owned()]);
-        assert!(sink.replies().is_empty());
+        assert!(sink.replies()[0].contains("TPS (target 20)"));
+        assert_eq!(
+            dispatcher.visible_names(&shared, &source),
+            vec!["health", "help", "list", "tps"]
+        );
+    }
+
+    #[test]
+    fn op_grants_nodes_and_deop_revokes_them() {
+        let dispatcher = CommandDispatcher::new();
+        let shared = shared();
+        let sink = RecordingSink::new();
+        let source = CommandSource::Console;
+        let uuid = "f84c6a79-5795-4618-b8a5-c6f838b1f0d8";
+        let parsed_uuid = crate::auth::parse_player_uuid(uuid).unwrap();
+        let (socket, peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:2".parse().unwrap(), 1).unwrap());
+        connection.set_state(ClientState::Play);
+        connection.set_profile(PlayerProfile {
+            username: "Alex".to_owned(),
+            uuid: parsed_uuid,
+            entity_id: 1,
+        });
+        shared.add_player(Arc::clone(&connection));
+        let player = CommandSource::Player {
+            player: 1,
+            name: "Alex".to_owned(),
+        };
+        assert_eq!(
+            shared.has_permission(&player, "axion.command.say"),
+            crate::permissions::PermissionDecision::MissingNode
+        );
+        dispatcher.execute_with_sink(&shared, &format!("op {uuid} 1"), &source, &sink);
+        assert_eq!(
+            shared.has_permission(&player, "axion.command.say"),
+            crate::permissions::PermissionDecision::Allowed
+        );
+        let outcome = dispatcher.execute_with_sink(&shared, "say hello", &player, &sink);
+        assert_eq!(outcome, CommandOutcome::handled());
+        dispatcher.execute_with_sink(&shared, &format!("deop {uuid}"), &source, &sink);
+        assert_eq!(
+            shared.has_permission(&player, "axion.command.say"),
+            crate::permissions::PermissionDecision::MissingNode
+        );
+        shared.remove_player(1);
+        connection.close();
+        drop(peer);
     }
 
     #[test]

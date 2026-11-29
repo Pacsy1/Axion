@@ -1293,7 +1293,7 @@ mod tests {
         shared.add_player(Arc::clone(&connection));
 
         let mut chat = Writer::new();
-        chat.write_string("/say hello from chat")
+        chat.write_string("/tps")
             .write_i64(0)
             .write_i64(0)
             .write_bool(false)
@@ -1319,9 +1319,10 @@ mod tests {
             decoder.push(&buffer[..count]);
         };
         assert_eq!(frame.0, packets::play::SYSTEM_CHAT);
-        assert_eq!(
-            frame.1,
-            packets::play_system_chat("[Alex] hello from chat", false)
+        assert!(
+            String::from_utf8_lossy(&frame.1).contains("TPS (target 20)"),
+            "unexpected reply: {:?}",
+            String::from_utf8_lossy(&frame.1)
         );
 
         shared.remove_player(1);

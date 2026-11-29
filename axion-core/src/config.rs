@@ -120,6 +120,8 @@ pub struct ServerConfig {
     pub denylist_uuids: String,
     /// Comma-separated denied usernames.
     pub denylist_usernames: String,
+    /// Whether privileged actions are appended to `logs/audit.jsonl`.
+    pub audit_log: bool,
 }
 
 impl Default for ServerConfig {
@@ -155,6 +157,7 @@ impl Default for ServerConfig {
             allowlist_usernames: String::new(),
             denylist_uuids: String::new(),
             denylist_usernames: String::new(),
+            audit_log: true,
         }
     }
 }
@@ -497,6 +500,10 @@ impl ServerConfig {
                 "allowlist-usernames" => config.allowlist_usernames = value,
                 "denylist-uuids" => config.denylist_uuids = value,
                 "denylist-usernames" => config.denylist_usernames = value,
+                "audit-log" => match value.parse() {
+                    Ok(enabled) => config.audit_log = enabled,
+                    Err(_) => errors.push(format!("server.toml:{line_number}: invalid audit-log")),
+                },
                 other => warnings.push(format!("server.toml:{line_number}: unknown key `{other}`")),
             }
         }
@@ -605,6 +612,15 @@ mod tests {
         assert_eq!(config.max_connections_per_ip, 3);
         assert_eq!(config.allowlist_uuids, "f84c6a7957954618b8a5c6f838b1f0d8");
         assert_eq!(config.allowlist_usernames, "Notch");
+    }
+
+    #[test]
+    fn parses_audit_switch() {
+        let (config, warnings) = ServerConfig::parse("audit-log = false\n");
+        assert!(warnings.is_empty());
+        assert!(!config.audit_log);
+        let errors = ServerConfig::parse_strict("audit-log = maybe\n").unwrap_err();
+        assert!(errors.iter().any(|error| error.contains("audit-log")));
     }
 
     #[test]

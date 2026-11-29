@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -18,8 +19,10 @@ use axion_protocol::{
     frame_packet_compressed, packets, Cursor, DecodeError, FrameDecoder, MAX_FRAME_LEN,
 };
 
+use crate::auth::parse_player_uuid;
 use crate::console::{CommandDispatcher, CommandOutcome, CommandSource};
 use crate::observability::{HealthMonitor, LogLevel, LogSink, StdoutWriter};
+use crate::permissions::{AuditEntry, AuditLog, PermissionDecision, PermissionState};
 use crate::security::{ConnectionLimiter, IdentityGate, LoginThrottle, ThrottleDecision};
 use crate::ServerConfig;
 
@@ -610,6 +613,8 @@ pub struct SharedState {
     login_throttle: Mutex<LoginThrottle>,
     connection_limiter: ConnectionLimiter,
     identity_gate: IdentityGate,
+    permissions: Mutex<PermissionState>,
+    audit: Arc<AuditLog>,
 }
 
 impl SharedState {
@@ -644,6 +649,18 @@ impl SharedState {
         for value in config.denylist_usernames.split(',') {
             identity_gate.deny_username(value.trim());
         }
+        let data_root = config
+            .resolve_data_path(Path::new("."))
+            .unwrap_or_else(|_| config.data_root.clone());
+        let (permissions, warnings) = PermissionState::load(&data_root);
+        for warning in warnings {
+            log_sink.warn("permissions", &warning);
+        }
+        let audit_path = config
+            .resolve_data_path(Path::new("logs/audit.jsonl"))
+            .ok()
+            .filter(|_| config.audit_log);
+        let audit = Arc::new(AuditLog::new(audit_path));
         Arc::new(Self {
             config,
             events: Arc::new(EventRegistry::new()),
@@ -659,6 +676,8 @@ impl SharedState {
             login_throttle,
             connection_limiter,
             identity_gate,
+            permissions: Mutex::new(permissions),
+            audit,
         })
     }
 
@@ -702,6 +721,48 @@ impl SharedState {
     /// Identity allowlist/denylist gate.
     pub fn identity_gate(&self) -> &IdentityGate {
         &self.identity_gate
+    }
+
+    /// Shared permission graph and operator store.
+    pub fn permissions(&self) -> &Mutex<PermissionState> {
+        &self.permissions
+    }
+
+    /// Shared privileged-action audit log.
+    pub fn audit(&self) -> &Arc<AuditLog> {
+        &self.audit
+    }
+
+    /// Runs a mutation against the permission state under one lock.
+    pub fn with_permissions<T>(&self, action: impl FnOnce(&mut PermissionState) -> T) -> T {
+        let mut permissions = self
+            .permissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        action(&mut permissions)
+    }
+
+    /// Checks whether a command source may execute `node`.
+    pub fn has_permission(&self, source: &CommandSource, node: &str) -> PermissionDecision {
+        let uuid = match source {
+            CommandSource::Console => None,
+            CommandSource::Player { player, .. } => self.player_uuid(*player),
+        };
+        let permissions = self
+            .permissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        permissions.check(source, node, uuid)
+    }
+
+    /// Appends one privileged-action record and reports write failures.
+    pub fn audit_action(&self, entry: &AuditEntry) {
+        if let Err(error) = self.audit().append(entry) {
+            self.log(
+                LogLevel::Warn.as_u8() as u32,
+                &format!("audit write failed: {error}"),
+            );
+        }
     }
 
     /// Admits one login attempt from `ip`, returning a kick reason on rejection.
@@ -936,6 +997,39 @@ impl SharedState {
             .find(|connection| connection.id == player)
             .and_then(|connection| connection.profile())
             .map(|profile| profile.username)
+    }
+
+    /// Canonical UUID of an online player.
+    pub fn player_uuid(&self, player: u64) -> Option<[u8; 16]> {
+        self.players()
+            .iter()
+            .find(|connection| connection.id == player)
+            .and_then(|connection| connection.profile())
+            .map(|profile| profile.uuid)
+    }
+
+    /// Finds an online player by UUID, connection id, exact name or name prefix.
+    pub fn resolve_player(&self, query: &str) -> Option<Arc<Connection>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        let uuid = parse_player_uuid(query);
+        let lowered = query.to_ascii_lowercase();
+        self.players().into_iter().find(|connection| {
+            if uuid.is_some_and(|uuid| {
+                connection
+                    .profile()
+                    .is_some_and(|profile| profile.uuid == uuid)
+            }) {
+                return true;
+            }
+            connection.id.to_string() == query
+                || connection.profile().is_some_and(|profile| {
+                    let name = profile.username.to_ascii_lowercase();
+                    name == lowered || name.starts_with(&lowered)
+                })
+        })
     }
 
     /// Sends a system chat message to one player.

@@ -8,6 +8,7 @@ pub mod auth;
 pub mod config;
 pub mod console;
 pub mod observability;
+pub mod permissions;
 pub mod persistence;
 pub mod player;
 pub mod plugins;
@@ -23,6 +24,10 @@ pub use console::{
 };
 pub use observability::{
     HealthMonitor, HealthSnapshot, HealthStatus, LogFormat, LogLevel, LogSink, Metrics,
+};
+pub use permissions::{
+    AuditEntry, AuditLog, JsonValue, OperatorEntry, OperatorStore, PermissionDecision,
+    PermissionGraph, PermissionState,
 };
 pub use persistence::{PlayerRecord, PlayerStore};
 pub use plugins::{LoadedPlugin, PluginManager};

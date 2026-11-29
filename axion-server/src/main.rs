@@ -140,7 +140,7 @@ fn print_help() {
            -h, --help           Print this help\n\
            -V, --version        Print version information\n\
          \n\
-         Commands: health, help, list, log, say, stop, tps (also as chat slash-commands).\n\
+         Commands: deop, health, help, kick, list, log, op, say, stop, tps (also as chat slash-commands).\n\
           SIGINT/SIGTERM stop gracefully; a second signal forces exit."
     );
 }
@@ -259,6 +259,7 @@ fn default_config_text() -> &'static str {
         "allowlist-usernames = \"\"\n",
         "denylist-uuids = \"\"\n",
         "denylist-usernames = \"\"\n",
+        "audit-log = true\n",
     )
 }
 
@@ -282,6 +283,7 @@ mod tests {
             "log-format = text",
             "log-history = 100",
             "metrics-prefix = axion",
+            "audit-log = true",
         ] {
             assert!(text.contains(key), "missing `{key}`");
         }

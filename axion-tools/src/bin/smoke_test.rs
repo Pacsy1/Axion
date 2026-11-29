@@ -552,7 +552,8 @@ fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Resu
              encryption = {}\n\
              compression-threshold = {}\n\
              spawn-chunk-radius = 0\n\
-             autosave-ticks = 0\n",
+             autosave-ticks = 0\n\
+             audit-log = false\n",
             scenario.port, scenario.encryption, scenario.threshold
         ),
     )
@@ -678,7 +679,8 @@ fn run_disconnect_case(binary: &Path, scenario: DisconnectScenario) -> Result<()
              encryption = {}\n\
              compression-threshold = -1\n\
              spawn-chunk-radius = 0\n\
-             autosave-ticks = 0\n",
+             autosave-ticks = 0\n\
+             audit-log = false\n",
             scenario.port, scenario.encryption
         ),
     )
