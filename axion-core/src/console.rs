@@ -470,6 +470,63 @@ impl CommandDispatcher {
             )
             .expect("deop is a built-in command");
         dispatcher
+            .register_permission(
+                "backup",
+                "backup [list] - create a snapshot or list backups",
+                "axion.command.backup",
+                |ctx| {
+                    let store = ctx.shared().backup_store();
+                    if ctx.args().eq_ignore_ascii_case("list") {
+                        match store.list() {
+                            Ok(backups) if backups.is_empty() => ctx.reply("No backups found"),
+                            Ok(backups) => {
+                                let ids: Vec<String> =
+                                    backups.iter().map(|backup| backup.id.clone()).collect();
+                                ctx.reply(&format!("Backups: {}", ids.join(", ")));
+                            }
+                            Err(error) => ctx.reply(&format!("Could not list backups: {error}")),
+                        }
+                    } else if !ctx.args().is_empty() {
+                        ctx.reply("Usage: backup [list]");
+                    } else {
+                        match store.create(ctx.shared().config().backup_keep) {
+                            Ok(backup) => ctx.reply(&format!(
+                                "Backup {} created with {} files",
+                                backup.id, backup.files
+                            )),
+                            Err(error) => ctx.reply(&format!("Could not create backup: {error}")),
+                        }
+                    }
+                    CommandOutcome::handled()
+                },
+            )
+            .expect("backup is a built-in command");
+        dispatcher
+            .register_permission(
+                "restore",
+                "restore <id> - restore a backup (server must be stopped)",
+                "axion.command.restore",
+                |ctx| {
+                    let Some(id) = ctx.args().split_whitespace().next() else {
+                        ctx.reply("Usage: restore <id>");
+                        return CommandOutcome::handled();
+                    };
+                    let state = ctx.shared().lifecycle_state();
+                    if !matches!(state, LifecycleState::Loading | LifecycleState::Stopped) {
+                        ctx.reply("Stop the server before restoring a backup");
+                        return CommandOutcome::handled();
+                    }
+                    match ctx.shared().backup_store().restore(id) {
+                        Ok(files) => ctx.reply(&format!(
+                            "Restored {files} files from {id}; restart to apply"
+                        )),
+                        Err(error) => ctx.reply(&format!("Could not restore backup: {error}")),
+                    }
+                    CommandOutcome::handled()
+                },
+            )
+            .expect("restore is a built-in command");
+        dispatcher
     }
 
     /// Registers a command with an explicit permission node.
@@ -866,16 +923,18 @@ mod tests {
         let dispatcher = CommandDispatcher::new();
         assert_eq!(
             dispatcher.names(),
-            vec!["deop", "health", "help", "kick", "list", "log", "op", "say", "stop", "tps",]
+            vec![
+                "backup", "deop", "health", "help", "kick", "list", "log", "op", "restore", "say",
+                "stop", "tps",
+            ]
         );
         let shared = shared();
         let sink = RecordingSink::new();
         let source = CommandSource::Console;
         let outcome = dispatcher.execute_with_sink(&shared, "help", &source, &sink);
         assert_eq!(outcome, CommandOutcome::handled());
-        assert!(
-            sink.replies()[0].contains("deop, health, help, kick, list, log, op, say, stop, tps")
-        );
+        assert!(sink.replies()[0]
+            .contains("backup, deop, health, help, kick, list, log, op, restore, say, stop, tps"));
         assert!(sink.replies()[1].contains("help <command>"));
     }
 
@@ -1066,6 +1125,36 @@ mod tests {
         let outcome = dispatcher.execute_with_sink(&shared, "  /TPS  ", &source, &sink);
         assert_eq!(outcome, CommandOutcome::handled());
         assert!(sink.replies()[0].contains("TPS (target 20)"));
+    }
+
+    #[test]
+    fn backup_and_restore_commands_respect_lifecycle() {
+        let dispatcher = CommandDispatcher::new();
+        let shared = shared();
+        let sink = RecordingSink::new();
+        let source = CommandSource::Console;
+        let outcome = dispatcher.execute_with_sink(&shared, "backup", &source, &sink);
+        assert_eq!(outcome, CommandOutcome::handled());
+        assert!(sink.replies()[0].contains("Backup "));
+
+        sink.clear_replies();
+        dispatcher.execute_with_sink(&shared, "backup list", &source, &sink);
+        assert!(sink.replies()[0].contains("Backups:"));
+
+        let id = shared.backup_store().list().unwrap()[0].id.clone();
+        sink.clear_replies();
+        dispatcher.execute_with_sink(&shared, &format!("restore {id}"), &source, &sink);
+        assert!(sink.replies()[0].contains("Restored 0 files"));
+
+        shared
+            .transition_lifecycle(LifecycleState::Starting)
+            .unwrap();
+        shared
+            .transition_lifecycle(LifecycleState::Running)
+            .unwrap();
+        sink.clear_replies();
+        dispatcher.execute_with_sink(&shared, &format!("restore {id}"), &source, &sink);
+        assert!(sink.replies()[0].contains("Stop the server"));
     }
 
     #[test]

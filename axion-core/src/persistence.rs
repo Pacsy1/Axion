@@ -5,10 +5,12 @@
 //! [`crate::config::atomic_write`]. The data root is resolved through
 //! [`ServerConfig::resolve_data_path`] so no mutable file can escape it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axion_protocol::{Cursor, Writer};
 
@@ -425,6 +427,571 @@ impl PlayerStore {
     }
 }
 
+/// Directory inside the data root that holds immutable backup snapshots.
+pub const BACKUPS_DIR: &str = "backups";
+/// Magic first line of a versioned backup manifest.
+pub const BACKUP_MAGIC: &str = "AXIONBACKUP1";
+
+const MAX_BACKUP_FILES: usize = 1024;
+const MAX_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
+static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One file recorded in a backup manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupEntry {
+    /// Path relative to the data root.
+    pub path: String,
+    /// File length in bytes at snapshot time.
+    pub len: u64,
+    /// CRC-32 of the snapshot contents as eight lowercase hex digits.
+    pub checksum: String,
+}
+
+/// Versioned manifest describing one immutable backup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupManifest {
+    /// Filesystem-safe backup identifier.
+    pub id: String,
+    /// Unix time in milliseconds when the backup was created.
+    pub created_ms: i64,
+    /// Snapshotted files, sorted by relative path.
+    pub entries: Vec<BackupEntry>,
+}
+
+impl BackupManifest {
+    /// Serializes the manifest as a bounded line-oriented file.
+    pub fn encode(&self) -> String {
+        let mut out = format!(
+            "{BACKUP_MAGIC}\nid {}\ncreated-ms {}\ncount {}\n",
+            self.id,
+            self.created_ms,
+            self.entries.len()
+        );
+        let mut entries = self.entries.clone();
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        for entry in entries {
+            out.push_str(&format!(
+                "{} {} {}\n",
+                entry.path, entry.len, entry.checksum
+            ));
+        }
+        out
+    }
+
+    /// Parses and validates a manifest, rejecting duplicate or unsafe paths.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines();
+        if lines.next() != Some(BACKUP_MAGIC) {
+            return Err("backup manifest has an invalid header".to_owned());
+        }
+        let id = parse_manifest_field(lines.next(), "id")?;
+        validate_backup_id(id)?;
+        let created_ms = parse_manifest_field(lines.next(), "created-ms")?
+            .parse::<i64>()
+            .map_err(|_| "backup manifest has an invalid timestamp".to_owned())?;
+        let count = parse_manifest_field(lines.next(), "count")?
+            .parse::<usize>()
+            .map_err(|_| "backup manifest has an invalid file count".to_owned())?;
+        if count > MAX_BACKUP_FILES {
+            return Err("backup manifest lists too many files".to_owned());
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() != 3 {
+                return Err("backup manifest has a malformed entry".to_owned());
+            }
+            validate_backup_path(parts[0])?;
+            if seen.insert(parts[0].to_owned(), ()).is_some() {
+                return Err(format!("backup manifest repeats `{}`", parts[0]));
+            }
+            let len = parts[1]
+                .parse::<u64>()
+                .map_err(|_| "backup manifest has an invalid entry length".to_owned())?;
+            if parts[2].len() != 8
+                || !parts[2]
+                    .chars()
+                    .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+            {
+                return Err("backup manifest has an invalid checksum".to_owned());
+            }
+            entries.push(BackupEntry {
+                path: parts[0].to_owned(),
+                len,
+                checksum: parts[2].to_owned(),
+            });
+        }
+        if entries.len() != count {
+            return Err("backup manifest file count does not match its entries".to_owned());
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            created_ms,
+            entries,
+        })
+    }
+
+    /// Verifies every snapshotted file against its recorded length and CRC-32.
+    pub fn verify(&self, backup_dir: &Path) -> Result<(), String> {
+        for entry in &self.entries {
+            let path = backup_dir.join("files").join(&entry.path);
+            let bytes = fs::read(&path).map_err(|error| {
+                format!("could not read backup file {}: {error}", path.display())
+            })?;
+            if bytes.len() as u64 != entry.len {
+                return Err(format!("backup file `{}` changed length", entry.path));
+            }
+            if format!("{:08x}", crc32(&bytes)) != entry.checksum {
+                return Err(format!("backup file `{}` failed its checksum", entry.path));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Summary of one discovered backup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupInfo {
+    /// Filesystem-safe backup identifier used by `restore`.
+    pub id: String,
+    /// Unix time in milliseconds when the backup was created.
+    pub created_ms: i64,
+    /// Number of snapshotted files.
+    pub files: usize,
+}
+
+/// Creates, verifies, lists, prunes and restores immutable data-root snapshots.
+#[derive(Clone, Debug)]
+pub struct BackupStore {
+    root: PathBuf,
+}
+
+impl BackupStore {
+    /// Creates a store rooted at the server data directory.
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Directory containing all backup snapshots.
+    pub fn dir(&self) -> PathBuf {
+        self.root.join(BACKUPS_DIR)
+    }
+
+    /// Directory containing one backup, after validating its identifier.
+    pub fn backup_dir(&self, id: &str) -> Result<PathBuf, String> {
+        validate_backup_id(id)?;
+        Ok(self.dir().join(id))
+    }
+
+    /// Creates a hard-linked snapshot, retaining at most `keep` backups.
+    ///
+    /// Mutable server files are replaced with `atomic_write`, so hard links
+    /// remain immutable even after later saves. Copying is used as a fallback
+    /// when the filesystem does not support hard links.
+    pub fn create(&self, keep: usize) -> Result<BackupInfo, String> {
+        let dir = self.dir();
+        fs::create_dir_all(&dir).map_err(|error| format!("could not create backups: {error}"))?;
+        let files = collect_backup_files(&self.root)?;
+        let now_ms = now_millis();
+        let sequence = BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let id = format!("{now_ms:013}-{}-{:08x}", std::process::id(), sequence);
+        let backup_dir = dir.join(&id);
+        let files_dir = backup_dir.join("files");
+        fs::create_dir_all(&files_dir)
+            .map_err(|error| format!("could not create backup directory: {error}"))?;
+        let mut entries = Vec::with_capacity(files.len());
+        for (relative, bytes) in files {
+            let target = files_dir.join(&relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("could not create backup parent: {error}"))?;
+            }
+            let source = self.root.join(&relative);
+            if fs::hard_link(&source, &target).is_err() {
+                fs::write(&target, &bytes)
+                    .map_err(|error| format!("could not copy backup file {relative}: {error}"))?;
+            }
+            entries.push(BackupEntry {
+                path: relative,
+                len: bytes.len() as u64,
+                checksum: format!("{:08x}", crc32(&bytes)),
+            });
+        }
+        let manifest = BackupManifest {
+            id: id.clone(),
+            created_ms: now_ms,
+            entries,
+        };
+        atomic_write(
+            &backup_dir.join("manifest.txt"),
+            manifest.encode().as_bytes(),
+        )
+        .map_err(|error| format!("could not write backup manifest: {error}"))?;
+        self.prune(keep)?;
+        Ok(BackupInfo {
+            id,
+            created_ms: now_ms,
+            files: manifest.entries.len(),
+        })
+    }
+
+    /// Lists valid backups oldest first.
+    pub fn list(&self) -> Result<Vec<BackupInfo>, String> {
+        let dir = self.dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("could not list backups: {error}")),
+        };
+        let mut backups = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("could not read backup entry: {error}"))?;
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if validate_backup_id(&name).is_err() {
+                continue;
+            }
+            if let Ok(manifest) = self.manifest(&name) {
+                backups.push(BackupInfo {
+                    id: manifest.id,
+                    created_ms: manifest.created_ms,
+                    files: manifest.entries.len(),
+                });
+            }
+        }
+        backups.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(backups)
+    }
+
+    /// Reads and validates one backup manifest.
+    pub fn manifest(&self, id: &str) -> Result<BackupManifest, String> {
+        let path = self.backup_dir(id)?.join("manifest.txt");
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let manifest = BackupManifest::parse(&text)?;
+        if manifest.id != id {
+            return Err("backup manifest id does not match its directory".to_owned());
+        }
+        Ok(manifest)
+    }
+
+    /// Returns the newest backup whose manifest and files both verify.
+    pub fn newest_valid(&self) -> Option<BackupInfo> {
+        let mut backups = self.list().ok()?;
+        for backup in backups.drain(..).rev() {
+            if let Ok(manifest) = self.manifest(&backup.id) {
+                if manifest.verify(&self.dir().join(&backup.id)).is_ok() {
+                    return Some(backup);
+                }
+            }
+        }
+        None
+    }
+
+    /// Restores every file from `id` into the data root atomically.
+    ///
+    /// The caller must ensure the server is stopped. A manifest whose files
+    /// fail verification is rejected before any current file is touched.
+    pub fn restore(&self, id: &str) -> Result<usize, String> {
+        let dir = self.backup_dir(id)?;
+        let manifest = self.manifest(id)?;
+        manifest.verify(&dir)?;
+        let files_dir = dir.join("files");
+        let mut restored = 0;
+        for entry in &manifest.entries {
+            let bytes = fs::read(files_dir.join(&entry.path))
+                .map_err(|error| format!("could not read backup `{}`: {error}", entry.path))?;
+            atomic_write(&self.root.join(&entry.path), &bytes)
+                .map_err(|error| format!("could not restore `{}`: {error}", entry.path))?;
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
+    /// Removes the oldest backups past `keep`.
+    pub fn prune(&self, keep: usize) -> Result<usize, String> {
+        let dir = self.dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(format!("could not list backups: {error}")),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("could not read backup entry: {error}"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if validate_backup_id(&name).is_ok() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        let excess = names.len().saturating_sub(keep.max(1));
+        for name in names.iter().take(excess) {
+            fs::remove_dir_all(dir.join(name))
+                .map_err(|error| format!("could not prune backup {name}: {error}"))?;
+        }
+        Ok(excess)
+    }
+}
+
+/// Quarantines corrupt data files and restores them from the newest valid backup.
+///
+/// Returns human-readable warnings. Files with no usable backup are left
+/// quarantined so the server can boot on defaults or empty player data.
+pub fn recover_corrupt_files(root: &Path, keep: usize) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut corrupt = Vec::new();
+    let mut candidates = Vec::new();
+    for name in ["server.toml", "permissions.json", "ops.json"] {
+        candidates.push(root.join(name));
+    }
+    if let Ok(entries) = fs::read_dir(root.join(PLAYERS_DIR)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "bin") && path.is_file() {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.sort();
+    for path in candidates {
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                warnings.push(format!("could not inspect {}: {error}", path.display()));
+                continue;
+            }
+        };
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        if validate_snapshot(&relative, &bytes).is_ok() {
+            continue;
+        }
+        let mut name = path
+            .file_name()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "corrupt".into());
+        name.push(format!(".corrupt-{}", now_millis()));
+        let quarantine = path.with_file_name(name);
+        match fs::rename(&path, &quarantine) {
+            Ok(()) => {
+                warnings.push(format!(
+                    "quarantined corrupt {} as {}",
+                    path.display(),
+                    quarantine.display()
+                ));
+                corrupt.push(relative);
+            }
+            Err(error) => {
+                warnings.push(format!("could not quarantine {}: {error}", path.display()))
+            }
+        }
+    }
+    if corrupt.is_empty() {
+        return warnings;
+    }
+    let store = BackupStore::new(root.to_path_buf());
+    let Some(backup) = store.newest_valid() else {
+        warnings.push("no valid backup is available; starting with defaults".to_owned());
+        return warnings;
+    };
+    let Ok(manifest) = store.manifest(&backup.id) else {
+        warnings.push("newest backup manifest became unreadable".to_owned());
+        return warnings;
+    };
+    let files_dir = store.dir().join(&backup.id).join("files");
+    for relative in corrupt {
+        let Some(entry) = manifest.entries.iter().find(|entry| entry.path == relative) else {
+            continue;
+        };
+        match fs::read(files_dir.join(&entry.path)) {
+            Ok(bytes) => match atomic_write(&root.join(&relative), &bytes) {
+                Ok(()) => {
+                    warnings.push(format!("restored `{}` from backup {}", relative, backup.id))
+                }
+                Err(error) => warnings.push(format!("could not restore `{relative}`: {error}")),
+            },
+            Err(error) => warnings.push(format!("could not read backup `{relative}`: {error}")),
+        }
+    }
+    let _ = store.prune(keep);
+    warnings
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_manifest_field<'a>(line: Option<&'a str>, key: &str) -> Result<&'a str, String> {
+    let line = line.ok_or_else(|| format!("backup manifest is missing `{key}`"))?;
+    line.strip_prefix(&format!("{key} "))
+        .ok_or_else(|| format!("backup manifest has an invalid `{key}` field"))
+}
+
+fn validate_backup_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 64
+        || id.starts_with('.')
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return Err(format!("invalid backup id `{id}`"));
+    }
+    Ok(())
+}
+
+fn validate_backup_path(path: &str) -> Result<(), String> {
+    let allowed = path == "server.toml"
+        || path == "permissions.json"
+        || path == "ops.json"
+        || path.starts_with("players/")
+        || path.starts_with("world/");
+    let components = Path::new(path)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    if !allowed || !components || path.is_empty() || path.len() > 512 || path.contains('\\') {
+        return Err(format!("unsafe backup path `{path}`"));
+    }
+    Ok(())
+}
+
+fn safe_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn collect_backup_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut files = BTreeMap::new();
+    let mut total = 0u64;
+    for name in ["server.toml", "permissions.json", "ops.json"] {
+        let path = root.join(name);
+        if path.is_file() {
+            add_backup_file(Path::new(name), &path, &mut files, &mut total)?;
+        }
+    }
+    for directory in [PLAYERS_DIR, "world"] {
+        let base = root.join(directory);
+        if base.is_dir() {
+            walk_backup_dir(root, Path::new(directory), &mut files, &mut total, 0)?;
+        }
+    }
+    Ok(files)
+}
+
+fn walk_backup_dir(
+    root: &Path,
+    relative: &Path,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total: &mut u64,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 4 {
+        return Err(format!(
+            "backup directory {} is too deep",
+            relative.display()
+        ));
+    }
+    reject_symlinks(root, relative)?;
+    let mut entries = fs::read_dir(root.join(relative))
+        .map_err(|error| format!("could not list {}: {error}", relative.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("could not read backup entry: {error}"))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !safe_file_name(&name) {
+            continue;
+        }
+        let child_relative = relative.join(&name);
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            walk_backup_dir(root, &child_relative, files, total, depth + 1)?;
+        } else if metadata.is_file() {
+            add_backup_file(&child_relative, &path, files, total)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_backup_file(
+    relative: &Path,
+    path: &Path,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total: &mut u64,
+) -> Result<(), String> {
+    let key = relative.to_string_lossy().replace('\\', "/");
+    validate_backup_path(&key)?;
+    if is_symlink(path) {
+        return Err(format!("backup file {} is a symlink", path.display()));
+    }
+    if files.len() >= MAX_BACKUP_FILES {
+        return Err("backup contains too many files".to_owned());
+    }
+    let bytes =
+        fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    *total = total
+        .checked_add(bytes.len() as u64)
+        .filter(|value| *value <= MAX_BACKUP_BYTES)
+        .ok_or_else(|| "backup exceeds the byte budget".to_owned())?;
+    files.insert(key, bytes);
+    Ok(())
+}
+
+fn validate_snapshot(relative: &str, bytes: &[u8]) -> Result<(), String> {
+    match relative {
+        "server.toml" => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|error| format!("server.toml is not UTF-8: {error}"))?;
+            ServerConfig::parse_strict(text).map_err(|errors| errors.join("; "))?;
+            Ok(())
+        }
+        "permissions.json" | "ops.json" => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|error| format!("{relative} is not UTF-8: {error}"))?;
+            let value = crate::permissions::JsonValue::parse(text)?;
+            let object = value
+                .as_object()
+                .ok_or_else(|| format!("{relative} root is not an object"))?;
+            let version = object
+                .get("version")
+                .and_then(crate::permissions::JsonValue::as_u64)
+                .ok_or_else(|| format!("{relative} has no version"))?;
+            if version != 1 {
+                return Err(format!("{relative} has unsupported version {version}"));
+            }
+            Ok(())
+        }
+        _ if relative.starts_with("players/") && relative.ends_with(".bin") => {
+            PlayerRecord::decode(bytes)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Builds a snapshot from the currently wired connection state.
 ///
 /// Health, gamemode and inventory are baseline values until `Connection` owns
@@ -724,5 +1291,103 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("axion-backup-{tag}-{}-{nonce}", std::process::id()))
+    }
+
+    fn seeded_root(tag: &str) -> (PathBuf, PlayerRecord) {
+        let root = temp_root(tag);
+        for directory in ["world", PLAYERS_DIR, "plugins", "logs", BACKUPS_DIR] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        fs::write(
+            root.join("server.toml"),
+            "config-version = 1\nport = 25565\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("permissions.json"),
+            "{\"version\":1,\"default\":[]}\n",
+        )
+        .unwrap();
+        let record = fixture(42);
+        save_player(&root, &record).unwrap();
+        (root, record)
+    }
+
+    #[test]
+    fn backup_snapshot_survives_atomic_replacement_and_restores() {
+        let (root, record) = seeded_root("restore");
+        let store = BackupStore::new(root.clone());
+        let info = store.create(2).unwrap();
+        let manifest = store.manifest(&info.id).unwrap();
+        assert!(info.files >= 3);
+        manifest.verify(&store.dir().join(&info.id)).unwrap();
+
+        let path = player_path(&root, &record.uuid);
+        let original = fs::read(&path).unwrap();
+        atomic_write(&path, b"replaced in place").unwrap();
+        manifest.verify(&store.dir().join(&info.id)).unwrap();
+        assert_eq!(store.restore(&info.id).unwrap(), manifest.entries.len());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restore_rejects_checksum_mismatch_and_prunes_old_backups() {
+        let (root, _record) = seeded_root("checksum");
+        let store = BackupStore::new(root.clone());
+        let first = store.create(2).unwrap();
+        let second = store.create(2).unwrap();
+        let third = store.create(2).unwrap();
+        let backups = store.list().unwrap();
+        assert_eq!(backups.len(), 2);
+        assert!(backups.iter().all(|backup| backup.id != first.id));
+        assert_eq!(backups.last().unwrap().id, third.id);
+
+        let snapshot = store
+            .dir()
+            .join(&second.id)
+            .join("files")
+            .join("server.toml");
+        if snapshot.exists() {
+            let mut bytes = fs::read(&snapshot).unwrap();
+            bytes.push(b' ');
+            atomic_write(&snapshot, &bytes).unwrap();
+            assert!(store.restore(&second.id).is_err());
+        }
+        assert!(store.restore(&third.id).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_player_file_is_quarantined_and_restored() {
+        let (root, record) = seeded_root("recovery");
+        let store = BackupStore::new(root.clone());
+        store.create(3).unwrap();
+        let path = player_path(&root, &record.uuid);
+        atomic_write(&path, b"not a player record").unwrap();
+
+        let warnings = recover_corrupt_files(&root, 3);
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("quarantined")));
+        assert!(warnings.iter().any(|warning| warning.contains("restored")));
+        assert_eq!(
+            load_player(&root, &record.uuid).unwrap().unwrap().uuid,
+            record.uuid
+        );
+        let quarantined = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(quarantined);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

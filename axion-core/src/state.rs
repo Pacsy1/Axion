@@ -26,6 +26,7 @@ use crate::observability::{
     StdoutWriter,
 };
 use crate::permissions::{AuditEntry, AuditLog, PermissionDecision, PermissionState};
+use crate::persistence::{recover_corrupt_files, BackupStore};
 use crate::security::{ConnectionLimiter, IdentityGate, LoginThrottle, ThrottleDecision};
 use crate::ServerConfig;
 
@@ -691,6 +692,10 @@ impl SharedState {
         let data_root = config
             .resolve_data_path(Path::new("."))
             .unwrap_or_else(|_| config.data_root.clone());
+        let recovery_warnings = recover_corrupt_files(&data_root, config.backup_keep);
+        for warning in recovery_warnings {
+            log_sink.warn("recovery", &warning);
+        }
         let (permissions, warnings) = PermissionState::load(&data_root);
         for warning in warnings {
             log_sink.warn("permissions", &warning);
@@ -771,6 +776,15 @@ impl SharedState {
     /// Identity allowlist/denylist gate.
     pub fn identity_gate(&self) -> &IdentityGate {
         &self.identity_gate
+    }
+
+    /// Snapshot/restore store rooted at the configured data directory.
+    pub fn backup_store(&self) -> BackupStore {
+        let root = self
+            .config
+            .resolve_data_path(Path::new("."))
+            .unwrap_or_else(|_| self.config.data_root.clone());
+        BackupStore::new(root)
     }
 
     /// Shared permission graph and operator store.

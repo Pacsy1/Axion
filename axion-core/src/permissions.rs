@@ -654,6 +654,7 @@ impl OperatorStore {
                 "axion.command.tps",
             ],
             2 => vec![
+                "axion.command.backup",
                 "axion.command.deop",
                 "axion.command.kick",
                 "axion.command.log",
