@@ -1,7 +1,7 @@
 //! Plugin management: native Rust plugins plus dynamically loaded v1 C ABI plugins.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::mem::size_of;
@@ -19,9 +19,7 @@ use axion_api::abi::{
     AXION_CAP_PACKET_INTERCEPT, AXION_CAP_SCHEDULER, AXION_EF_CANCELLED, AXION_ERR,
     AXION_HANDLE_NONE, AXION_INVALID_ARG, AXION_OK, AXION_UNSUPPORTED, AXION_VERSION_MISMATCH,
 };
-use axion_api::util::{
-    axion_str, bytes_from_axion_checked, str_from_axion, str_from_axion_checked,
-};
+use axion_api::util::{axion_str, bytes_from_axion_checked, str_from_axion_checked};
 use axion_api::{
     EventControl, EventPayload, Plugin, PluginContext, EVENT_PACKET_INBOUND, EVENT_PACKET_OUTBOUND,
     EVENT_PLAYER_CHAT, EVENT_PLAYER_JOIN, EVENT_PLAYER_LEAVE, EVENT_SERVER_STARTED,
@@ -29,6 +27,7 @@ use axion_api::{
     EVENT_TICK_START, FIELD_CHAT_MESSAGE, FIELD_PACKET_PAYLOAD, FIELD_PLAYER_NAME,
 };
 
+use crate::plugin_data;
 use crate::SharedState;
 
 #[link(name = "dl")]
@@ -45,7 +44,34 @@ const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
 const EVENT_CONTEXT_MAGIC: u32 = 0x4158_4e31; // "AXN1"
 const HOST_FAILURE_BUDGET: u32 = 3;
-const SUPPORTED_HOST_API_NAMES: &[(&str, u32, u32)] = &[];
+const DATA_DIR_API_NAME: &str = "axion.data_dir.v1";
+const DATA_DIR_API_VERSION: u32 = 1;
+
+/// Optional host extension for plugin-owned files.
+///
+/// This is a new ABI-neutral extension discovered through `get_api`; it does
+/// not change any frozen v1 structure. Every call takes the plugin handle, and
+/// the host rejects handles that do not match the currently executing plugin.
+#[repr(C)]
+struct AxionDataDirApiV1 {
+    struct_size: u32,
+    version: u32,
+    read_file: Option<unsafe extern "C" fn(AxionHandle, AxionStr, *mut AxionBytes) -> u32>,
+    write_file: Option<unsafe extern "C" fn(AxionHandle, AxionStr, AxionBytes) -> u32>,
+}
+
+static DATA_DIR_API: AxionDataDirApiV1 = AxionDataDirApiV1 {
+    struct_size: size_of::<AxionDataDirApiV1>() as u32,
+    version: DATA_DIR_API_VERSION,
+    read_file: Some(host_data_dir_read),
+    write_file: Some(host_data_dir_write),
+};
+
+const SUPPORTED_HOST_API_NAMES: &[(&str, u32, u32)] = &[(
+    DATA_DIR_API_NAME,
+    DATA_DIR_API_VERSION,
+    size_of::<AxionDataDirApiV1>() as u32,
+)];
 
 type DescriptorFn = unsafe extern "C" fn() -> *const AxionPluginV1;
 
@@ -129,6 +155,7 @@ static HOST_API: AxionHostApiV1 = AxionHostApiV1 {
 thread_local! {
     static EVENT_CAPTURES: RefCell<Vec<EventCapture>> = const { RefCell::new(Vec::new()) };
     static CURRENT_HOST: RefCell<Option<Arc<HostState>>> = const { RefCell::new(None) };
+    static CURRENT_PLUGIN: Cell<u64> = const { Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -149,24 +176,39 @@ fn with_capture<T>(action: impl FnOnce() -> T) -> (T, Vec<(u32, Vec<u8>)>) {
     (result, replacements)
 }
 
-struct CurrentHostGuard(Option<Arc<HostState>>);
+struct CurrentHostGuard {
+    host: Option<Arc<HostState>>,
+    plugin: u64,
+}
 
 impl CurrentHostGuard {
     fn enter(state: Arc<HostState>) -> Self {
-        Self(CURRENT_HOST.with(|cell| cell.borrow_mut().replace(state)))
+        Self::enter_for(state, 0)
+    }
+
+    fn enter_for(state: Arc<HostState>, plugin: u64) -> Self {
+        Self {
+            host: CURRENT_HOST.with(|cell| cell.borrow_mut().replace(state)),
+            plugin: CURRENT_PLUGIN.with(|cell| cell.replace(plugin)),
+        }
     }
 }
 
 impl Drop for CurrentHostGuard {
     fn drop(&mut self) {
         CURRENT_HOST.with(|cell| {
-            *cell.borrow_mut() = self.0.take();
+            *cell.borrow_mut() = self.host.take();
         });
+        CURRENT_PLUGIN.with(|cell| cell.set(self.plugin));
     }
 }
 
 fn current_host() -> Option<Arc<HostState>> {
     CURRENT_HOST.with(|cell| cell.borrow().clone())
+}
+
+fn current_plugin() -> u64 {
+    CURRENT_PLUGIN.with(Cell::get)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -272,6 +314,7 @@ struct HostState {
     subscriptions: Mutex<SubscriptionTable>,
     tasks: Mutex<TaskTable>,
     owned_handles: Mutex<Vec<u64>>,
+    plugin_dirs: Mutex<HashMap<u64, PathBuf>>,
 }
 
 impl HostState {
@@ -281,7 +324,30 @@ impl HostState {
             subscriptions: Mutex::new(SubscriptionTable::default()),
             tasks: Mutex::new(TaskTable::default()),
             owned_handles: Mutex::new(Vec::new()),
+            plugin_dirs: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn set_plugin_dir(&self, plugin: u64, dir: PathBuf) {
+        self.plugin_dirs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(plugin, dir);
+    }
+
+    fn plugin_dir(&self, plugin: u64) -> Option<PathBuf> {
+        self.plugin_dirs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&plugin)
+            .cloned()
+    }
+
+    fn remove_plugin_dir(&self, plugin: u64) {
+        self.plugin_dirs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&plugin);
     }
 
     fn shared_events(&self) -> Option<Arc<axion_api::EventRegistry>> {
@@ -401,8 +467,8 @@ impl HostState {
             tasks
         };
         for (task_id, task) in due {
-            let _host = CurrentHostGuard::enter(self.clone());
             let plugin = task.plugin;
+            let _host = CurrentHostGuard::enter_for(self.clone(), plugin);
             let result = catch_unwind(AssertUnwindSafe(|| unsafe {
                 (task.callback)(task.userdata as *mut c_void, tick)
             }));
@@ -460,6 +526,7 @@ impl HostState {
         }
 
         for subscription in subscriptions {
+            let _plugin_guard = CurrentHostGuard::enter_for(self.clone(), subscription.plugin);
             let ctx = AxionEventContext {
                 size: size_of::<AxionEventContext>() as u32,
                 version: 1,
@@ -589,6 +656,10 @@ impl HostState {
             .unwrap_or_else(|error| error.into_inner())
             .entries
             .clear();
+        self.plugin_dirs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         let handles: Vec<u64> = std::mem::take(
             &mut *self
                 .owned_handles
@@ -667,6 +738,8 @@ pub struct LoadedPlugin {
     pub api_version: String,
     /// Library path.
     pub path: PathBuf,
+    /// Host-resolved private data directory for this plugin.
+    pub data_dir: PathBuf,
     /// Plugin handle passed to lifecycle callbacks.
     pub handle: u64,
     /// Deliberately retained: v1 plugins are not unloaded from the process.
@@ -737,7 +810,11 @@ impl PluginManager {
     /// Registers and enables an in-process Rust plugin.
     pub fn add_native(&mut self, plugin: Arc<dyn Plugin>) -> Result<(), String> {
         let meta = plugin.meta();
-        let ctx = PluginContext::new(self.events.clone(), self.shared.clone());
+        if self.plugin_names().contains(&meta.name) {
+            return Err(format!("duplicate plugin name `{}`", meta.name));
+        }
+        let data_dir = plugin_data::prepare_plugin_data_dir(&self.shared.config(), &meta.name)?;
+        let ctx = PluginContext::with_data_dir(self.events.clone(), self.shared.clone(), data_dir);
         plugin
             .on_load(&ctx)
             .map_err(|error| format!("{} on_load failed: {error}", meta.name))?;
@@ -821,17 +898,37 @@ impl PluginManager {
             unsafe { &*pointer }
         };
 
-        let plugin_name = unsafe { str_from_axion(descriptor.name) };
-        let plugin_name = if plugin_name.is_empty() {
-            name.clone()
-        } else {
-            plugin_name.to_owned()
+        let plugin_name = match unsafe { str_from_axion_checked(descriptor.name) } {
+            Ok(value) if !value.is_empty() => value.to_owned(),
+            Ok(_) => {
+                unsafe { dlclose(library) };
+                return Err(format!("{name}: descriptor has an empty plugin name"));
+            }
+            Err(status) => {
+                unsafe { dlclose(library) };
+                return Err(format!(
+                    "{name}: invalid plugin name string in descriptor (status={status})"
+                ));
+            }
         };
         if let Err((_status, err)) = validate_descriptor(descriptor, &plugin_name) {
             unsafe { dlclose(library) };
             self.shared.log(0, &err);
             return Err(err);
         }
+        if self.plugin_names().contains(&plugin_name) {
+            unsafe { dlclose(library) };
+            return Err(format!("duplicate plugin name `{plugin_name}`"));
+        }
+        let data_dir =
+            match plugin_data::prepare_plugin_data_dir(&self.shared.config(), &plugin_name) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    unsafe { dlclose(library) };
+                    self.shared.log(0, &error);
+                    return Err(error);
+                }
+            };
         let api_version = match unsafe { str_from_axion_checked(descriptor.api_version) } {
             Ok(v) => v.to_owned(),
             Err(status) => {
@@ -846,10 +943,12 @@ impl PluginManager {
 
         let handle = next_handle();
         register_owner(handle, &self.host_state, OwnerKind::Plugin);
-        let _host = CurrentHostGuard::enter(self.host_state.clone());
+        self.host_state.set_plugin_dir(handle, data_dir.clone());
+        let _host = CurrentHostGuard::enter_for(self.host_state.clone(), handle);
 
         let Some(on_load) = descriptor.on_load else {
             unregister_owner(handle);
+            self.host_state.remove_plugin_dir(handle);
             unsafe { dlclose(library) };
             return Err(format!("{name}: missing on_load entry point"));
         };
@@ -861,6 +960,7 @@ impl PluginManager {
             Ok(status) => status,
             Err(err) => {
                 unregister_owner(handle);
+                self.host_state.remove_plugin_dir(handle);
                 unsafe { dlclose(library) };
                 self.shared.log(0, &err);
                 return Err(err);
@@ -868,6 +968,7 @@ impl PluginManager {
         };
         if status != AXION_OK {
             unregister_owner(handle);
+            self.host_state.remove_plugin_dir(handle);
             unsafe { dlclose(library) };
             return Err(format!("{plugin_name}: on_load returned {status}"));
         }
@@ -889,6 +990,7 @@ impl PluginManager {
                         });
                     }
                     unregister_owner(handle);
+                    self.host_state.remove_plugin_dir(handle);
                     unsafe { dlclose(library) };
                     self.shared.log(0, &err);
                     return Err(err);
@@ -905,6 +1007,7 @@ impl PluginManager {
                         call_plugin_callback(&plugin_name, "on_unload", || unsafe { on_unload() });
                 }
                 unregister_owner(handle);
+                self.host_state.remove_plugin_dir(handle);
                 unsafe { dlclose(library) };
                 return Err(format!("{plugin_name}: on_enable returned {status}"));
             }
@@ -917,6 +1020,7 @@ impl PluginManager {
             name: plugin_name,
             api_version,
             path: path.to_path_buf(),
+            data_dir,
             handle,
             _library: library,
             on_disable: descriptor.on_disable,
@@ -1023,17 +1127,83 @@ unsafe extern "C" fn host_get_api(
             if *api_version != version {
                 return AXION_VERSION_MISMATCH;
             }
-            // SAFETY: out pointers are validated above.
+            // SAFETY: out pointers are validated above; the table is static and
+            // lives for the whole process.
             unsafe {
-                *out = std::ptr::null();
+                *out = &DATA_DIR_API as *const AxionDataDirApiV1 as *const c_void;
                 *out_size = *struct_size;
             }
-            // No additive v1 APIs exposed yet; this keeps name/version validation explicit.
-            return AXION_UNSUPPORTED;
+            return AXION_OK;
         }
     }
 
     AXION_UNSUPPORTED
+}
+
+/// Resolves the caller's private data root after checking plugin identity.
+fn data_dir_root(plugin: u64, path: &str) -> Option<PathBuf> {
+    if plugin == 0 || current_plugin() != plugin {
+        return None;
+    }
+    let (state, kind) = owner(plugin)?;
+    if kind != OwnerKind::Plugin {
+        return None;
+    }
+    let root = state.plugin_dir(plugin)?;
+    plugin_data::resolve_plugin_file(&root, path).ok()?;
+    Some(root)
+}
+
+unsafe extern "C" fn host_data_dir_read(plugin: u64, path: AxionStr, out: *mut AxionBytes) -> u32 {
+    if out.is_null() {
+        return AXION_INVALID_ARG;
+    }
+    // SAFETY: the caller keeps the string alive for this synchronous call.
+    let path = match str_from_axion_checked(path) {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let Some(root) = data_dir_root(plugin, path) else {
+        return AXION_INVALID_ARG;
+    };
+    let bytes = match plugin_data::read_plugin_file(&root, path) {
+        Ok(bytes) => bytes,
+        Err(_) => return AXION_ERR,
+    };
+    let len = bytes.len() as u32;
+    // SAFETY: `host_alloc` uses malloc and is safe for the requested length.
+    let ptr = unsafe { host_alloc(len) } as *mut u8;
+    if len > 0 && ptr.is_null() {
+        return AXION_ERR;
+    }
+    // SAFETY: allocation above has at least `len` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, len as usize);
+        *out = AxionBytes {
+            ptr: ptr as *const u8,
+            len,
+        };
+    }
+    AXION_OK
+}
+
+unsafe extern "C" fn host_data_dir_write(plugin: u64, path: AxionStr, data: AxionBytes) -> u32 {
+    // SAFETY: the caller keeps both slices alive for this synchronous call.
+    let path = match str_from_axion_checked(path) {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let bytes = match bytes_from_axion_checked(data) {
+        Ok(bytes) => bytes,
+        Err(status) => return status,
+    };
+    let Some(root) = data_dir_root(plugin, path) else {
+        return AXION_INVALID_ARG;
+    };
+    match plugin_data::write_plugin_file(&root, path, bytes) {
+        Ok(()) => AXION_OK,
+        Err(_) => AXION_ERR,
+    }
 }
 
 unsafe extern "C" fn host_subscribe(
@@ -1246,6 +1416,93 @@ mod tests {
             )
         };
         assert_eq!(status, AXION_INVALID_ARG);
+
+        let mut out: *const c_void = std::ptr::null();
+        let mut out_size: u32 = 0;
+        let status =
+            unsafe { host_get_api(axion_str(DATA_DIR_API_NAME), 1, &mut out, &mut out_size) };
+        assert_eq!(status, AXION_OK);
+        assert!(!out.is_null());
+        assert_eq!(out_size as usize, size_of::<AxionDataDirApiV1>());
+    }
+
+    #[test]
+    fn data_dir_api_isolates_plugin_files_and_handles() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(format!(
+            "target/plugin-data-api-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut config = crate::ServerConfig::default();
+        config.data_root = root.clone();
+        let shared = SharedState::new(config);
+        let host = Arc::new(HostState::new(shared.clone()));
+
+        let handle = next_handle();
+        register_owner(handle, &host, OwnerKind::Plugin);
+        let dir = plugin_data::prepare_plugin_data_dir(&shared.config(), "data-plugin").unwrap();
+        host.set_plugin_dir(handle, dir);
+        let other = next_handle();
+        register_owner(other, &host, OwnerKind::Plugin);
+        let other_dir =
+            plugin_data::prepare_plugin_data_dir(&shared.config(), "other-plugin").unwrap();
+        host.set_plugin_dir(other, other_dir);
+
+        let mut out: *const c_void = std::ptr::null();
+        let mut out_size = 0;
+        assert_eq!(
+            unsafe { host_get_api(axion_str(DATA_DIR_API_NAME), 1, &mut out, &mut out_size) },
+            AXION_OK
+        );
+        // SAFETY: `host_get_api` returned the static extension table above.
+        let api = unsafe { &*(out as *const AxionDataDirApiV1) };
+        let read_file = api.read_file.unwrap();
+        let write_file = api.write_file.unwrap();
+        let value = b"hello";
+        let bytes = AxionBytes {
+            ptr: value.as_ptr(),
+            len: value.len() as u32,
+        };
+        let path = axion_str("state.txt");
+
+        {
+            let _guard = CurrentHostGuard::enter_for(host.clone(), handle);
+            assert_eq!(unsafe { write_file(handle, path, bytes) }, AXION_OK);
+            let mut read = AxionBytes {
+                ptr: std::ptr::null(),
+                len: 0,
+            };
+            assert_eq!(unsafe { read_file(handle, path, &mut read) }, AXION_OK);
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(read.ptr, read.len as usize) },
+                value
+            );
+            // SAFETY: `read` was allocated by `host_alloc` above.
+            unsafe { host_free(read.ptr as *mut c_void) };
+
+            assert_eq!(
+                unsafe { read_file(other, path, &mut read) },
+                AXION_INVALID_ARG
+            );
+            assert_eq!(
+                unsafe { write_file(handle, axion_str("../escape"), bytes) },
+                AXION_INVALID_ARG
+            );
+        }
+        let mut read = AxionBytes {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+        assert_eq!(
+            unsafe { read_file(handle, path, &mut read) },
+            AXION_INVALID_ARG
+        );
+        unregister_owner(handle);
+        unregister_owner(other);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

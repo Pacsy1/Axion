@@ -20,6 +20,8 @@ pub mod observability;
 pub mod permissions;
 pub mod persistence;
 pub mod player;
+/// Host-side isolation for per-plugin data files.
+pub mod plugin_data;
 pub mod plugins;
 pub mod security;
 pub mod server;

@@ -2,6 +2,7 @@
 
 use crate::event::EventRegistry;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Human-readable information about a plugin.
@@ -160,12 +161,38 @@ impl PluginServices for () {
 pub struct PluginContext {
     events: Arc<EventRegistry>,
     services: Arc<dyn PluginServices>,
+    data_dir: Option<PathBuf>,
 }
 
 impl PluginContext {
-    /// Constructs a context. The core calls this when loading a plugin.
+    /// Constructs a context without a plugin-owned data directory.
     pub fn new(events: Arc<EventRegistry>, services: Arc<dyn PluginServices>) -> Self {
-        Self { events, services }
+        Self {
+            events,
+            services,
+            data_dir: None,
+        }
+    }
+
+    /// Constructs a context with a host-resolved private data directory.
+    ///
+    /// The path is supplied by the host after validating the plugin identifier;
+    /// plugins never derive it from untrusted input themselves.
+    pub fn with_data_dir(
+        events: Arc<EventRegistry>,
+        services: Arc<dyn PluginServices>,
+        data_dir: PathBuf,
+    ) -> Self {
+        Self {
+            events,
+            services,
+            data_dir: Some(data_dir),
+        }
+    }
+
+    /// Returns this plugin's private data directory, when the host provided one.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
     }
 
     /// Returns the event registry shared with the host.
@@ -247,6 +274,21 @@ mod tests {
         assert_eq!(ctx.tick(), 41);
         assert_eq!(ctx.services().player_name(7).as_deref(), Some("player-7"));
         assert!(ctx.services().send_message(7, "hi"));
+    }
+
+    #[test]
+    fn context_exposes_host_resolved_data_dir() {
+        let ctx = PluginContext::with_data_dir(
+            Arc::new(EventRegistry::new()),
+            Arc::new(NoopServices),
+            PathBuf::from("plugins/demo"),
+        );
+        assert_eq!(ctx.data_dir(), Some(Path::new("plugins/demo")));
+        assert!(
+            PluginContext::new(Arc::new(EventRegistry::new()), Arc::new(NoopServices))
+                .data_dir()
+                .is_none()
+        );
     }
 
     #[test]
