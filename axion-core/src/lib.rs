@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod player;
 pub mod plugins;
 pub mod server;
 pub mod state;
