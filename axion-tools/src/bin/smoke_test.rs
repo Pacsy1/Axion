@@ -819,6 +819,7 @@ fn finish_login_and_play(
     let mut compressed_registries = 0usize;
     let mut flags = false;
     let mut packs = false;
+    let mut answered_packs = false;
     let mut tags = false;
     loop {
         let frame = client.read_frame()?;
@@ -830,7 +831,13 @@ fn finish_login_and_play(
                 }
             }
             config::FEATURE_FLAGS => flags = true,
-            config::KNOWN_PACKS => packs = true,
+            config::KNOWN_PACKS => {
+                packs = true;
+                // The vanilla server waits for this answer before it sends
+                // registries, tags and Finish Configuration.
+                client.send(config::SELECT_KNOWN_PACKS, &[])?;
+                answered_packs = true;
+            }
             config::TAGS => {
                 validate_config_tags(&frame.body)?;
                 tags = true;
@@ -840,9 +847,9 @@ fn finish_login_and_play(
         }
     }
     ensure(
-        registries == REGISTRY_COUNT && flags && packs && tags,
+        registries == REGISTRY_COUNT && flags && packs && answered_packs && tags,
         format!(
-            "expected {REGISTRY_COUNT} registries, flags, packs and tags; got {registries}/{flags}/{packs}/{tags}"
+            "expected {REGISTRY_COUNT} registries, flags, packs, pack answer and tags; got {registries}/{flags}/{packs}/{answered_packs}/{tags}"
         ),
     )?;
     if expect_compression {

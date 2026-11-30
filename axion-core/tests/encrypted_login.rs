@@ -191,17 +191,25 @@ fn encrypted_offline_login_reaches_play_state() {
     assert_eq!(success.read_varint().unwrap(), 0);
 
     client.send(0x03, Vec::new()); // login acknowledged
+    assert_eq!(client.read_frame().0, 0x0d, "expected Feature Flags");
+    assert_eq!(client.read_frame().0, 0x0f, "expected Known Packs");
+    client.send(0x07, Vec::new()); // select known packs
     let mut registries = 0;
+    let mut tags = false;
     loop {
         let (id, _) = client.read_frame();
         if id == 0x07 {
             registries += 1;
+        }
+        if id == 0x0e {
+            tags = true;
         }
         if id == 0x03 {
             break;
         }
     }
     assert_eq!(registries, 32);
+    assert!(tags, "expected Update Tags");
 
     shared.stop();
     handle.join().unwrap();

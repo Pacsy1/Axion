@@ -450,6 +450,7 @@ pub struct Connection {
     compression_threshold: AtomicI32,
     cipher: Mutex<Option<CipherStream>>,
     closed: AtomicBool,
+    known_packs_received: AtomicBool,
     view_position: RwLock<(i32, i32)>,
     position: RwLock<(f64, f64, f64, f32, f32)>,
     settings: RwLock<Option<ClientSettings>>,
@@ -478,6 +479,7 @@ impl Connection {
             compression_threshold: AtomicI32::new(-1),
             cipher: Mutex::new(None),
             closed: AtomicBool::new(false),
+            known_packs_received: AtomicBool::new(false),
             view_position: RwLock::new((i32::MAX, i32::MAX)),
             position: RwLock::new((0.5, 64.0, 0.5, 0.0, 0.0)),
             settings: RwLock::new(None),
@@ -503,6 +505,19 @@ impl Connection {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .is_some()
+    }
+
+    /// Records the client's Known Packs response once.
+    ///
+    /// Returns `true` only for the first response so duplicated packets cannot
+    /// send the registry burst twice.
+    pub fn acknowledge_known_packs(&self) -> bool {
+        !self.known_packs_received.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether the client has answered Clientbound Known Packs.
+    pub fn known_packs_received(&self) -> bool {
+        self.known_packs_received.load(Ordering::Acquire)
     }
 
     /// Changes the protocol state.
@@ -1787,8 +1802,13 @@ fn debug_body_hex(body: &[u8], redacted: bool) -> String {
     if redacted {
         return "<redacted>".to_owned();
     }
-    let mut out = String::with_capacity(DEBUG_BODY_HEX_LIMIT * 2 + 3);
+    // Space-separated pairs keep the generic secret redactor from treating a
+    // long contiguous hex token as a credential and hiding the whole line.
+    let mut out = String::with_capacity(DEBUG_BODY_HEX_LIMIT * 3 + 3);
     for byte in body.iter().take(DEBUG_BODY_HEX_LIMIT) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
         let _ = write!(out, "{byte:02x}");
     }
     if body.len() > DEBUG_BODY_HEX_LIMIT {
@@ -2258,11 +2278,13 @@ mod tests {
     #[test]
     fn debug_body_preview_bounds_hex_and_redacts_secrets() {
         assert_eq!(debug_body_hex(&[], false), "<empty>");
-        assert_eq!(debug_body_hex(&[0x01, 0xab], false), "01ab");
+        assert_eq!(debug_body_hex(&[0x01, 0xab], false), "01 ab");
         assert_eq!(debug_body_hex(&[0xff], true), "<redacted>");
         let long = vec![0x5a; DEBUG_BODY_HEX_LIMIT + 1];
         let preview = debug_body_hex(&long, false);
         assert!(preview.ends_with("..."));
-        assert_eq!(preview.len(), DEBUG_BODY_HEX_LIMIT * 2 + 3);
+        assert_eq!(preview.len(), DEBUG_BODY_HEX_LIMIT * 3 + 2);
+        let line = format!("body={}", debug_body_hex(&[0xab; 32], false));
+        assert_eq!(crate::auth::redact_secrets(&line), line);
     }
 }

@@ -781,6 +781,25 @@ fn handle_client(
     shared.log(2, &format!("{} disconnected", connection.addr));
 }
 
+/// Sends the registry burst after the client answers Clientbound Known Packs.
+fn send_configuration_data(shared: &SharedState, connection: &Arc<Connection>) {
+    for registry in registries() {
+        send(
+            shared,
+            connection,
+            packets::config::REGISTRY_DATA,
+            packets::config_registry_data(registry),
+        );
+    }
+    send(
+        shared,
+        connection,
+        packets::config::TAGS,
+        packets::config_update_tags(),
+    );
+    send(shared, connection, packets::config::FINISH, Vec::new());
+}
+
 fn handle_packet(
     shared: &SharedState,
     connection: &Arc<Connection>,
@@ -877,28 +896,14 @@ fn handle_packet(
                     flags.into_inner(),
                 );
                 // Empty known packs mean the client must use the registry NBT
-                // we send below; the vanilla client accepts this mode.
+                // sent after it answers. Vanilla servers wait for that answer
+                // before continuing configuration.
                 send(
                     shared,
                     connection,
                     packets::config::KNOWN_PACKS,
                     packets::config_select_known_packs(),
                 );
-                for registry in registries() {
-                    send(
-                        shared,
-                        connection,
-                        packets::config::REGISTRY_DATA,
-                        packets::config_registry_data(registry),
-                    );
-                }
-                send(
-                    shared,
-                    connection,
-                    packets::config::TAGS,
-                    packets::config_update_tags(),
-                );
-                send(shared, connection, packets::config::FINISH, Vec::new());
             }
             other => return Err(format!("unexpected login packet 0x{other:02x}")),
         },
@@ -941,8 +946,12 @@ fn handle_packet(
                     .map_err(|error| format!("invalid configuration settings: {error}"))?;
                 connection.set_settings(settings);
             }
-            packets::config::SELECT_KNOWN_PACKS
-            | CONFIG_COOKIE_RESPONSE
+            packets::config::SELECT_KNOWN_PACKS => {
+                if connection.acknowledge_known_packs() {
+                    send_configuration_data(shared, connection);
+                }
+            }
+            CONFIG_COOKIE_RESPONSE
             | CONFIG_RESOURCE_PACK_RECEIVE
             | CONFIG_CUSTOM_CLICK_ACTION
             | CONFIG_ACCEPT_CODE_OF_CONDUCT => {
@@ -2531,17 +2540,25 @@ mod tests {
         assert_eq!(success.read_varint().unwrap(), 0);
 
         client.send(0x03, Vec::new());
+        assert_eq!(client.read_frame().0, packets::config::FEATURE_FLAGS);
+        assert_eq!(client.read_frame().0, packets::config::KNOWN_PACKS);
+        client.send(packets::config::SELECT_KNOWN_PACKS, Vec::new());
         let mut registry_count = 0;
+        let mut tags = false;
         loop {
             let (id, _) = client.read_frame();
             if id == packets::config::REGISTRY_DATA {
                 registry_count += 1;
+            }
+            if id == packets::config::TAGS {
+                tags = true;
             }
             if id == packets::config::FINISH {
                 break;
             }
         }
         assert_eq!(registry_count, registries().len());
+        assert!(tags);
 
         client.send(packets::config::FINISH, Vec::new());
         let (id, _) = client.read_frame();
