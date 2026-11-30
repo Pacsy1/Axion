@@ -29,6 +29,7 @@ use crate::observability::{
 };
 use crate::permissions::{AuditEntry, AuditLog, PermissionDecision, PermissionState};
 use crate::persistence::{recover_corrupt_files, BackupStore};
+use crate::player::{EntityKind, EntityRegistry};
 use crate::security::{ConnectionLimiter, IdentityGate, LoginThrottle, ThrottleDecision};
 use crate::timing::TimingSummary;
 use crate::ServerConfig;
@@ -616,6 +617,7 @@ pub struct SharedState {
     tick: AtomicU64,
     started: Instant,
     next_id: AtomicU64,
+    entities: EntityRegistry,
     players: RwLock<Vec<Arc<Connection>>>,
     encryption_key: OnceLock<Result<Arc<RsaKeyPair>, String>>,
     log_sink: Arc<LogSink>,
@@ -727,6 +729,7 @@ impl SharedState {
             started: Instant::now(),
             next_id: AtomicU64::new(0),
             players: RwLock::new(Vec::new()),
+            entities: EntityRegistry::default(),
             encryption_key: OnceLock::new(),
             log_sink,
             log_file_writer,
@@ -1107,8 +1110,28 @@ impl SharedState {
 
     /// Allocates a connection id and player entity id.
     pub fn next_connection_ids(&self) -> (u64, i32) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = self.next_connection_id();
         (id, id as i32)
+    }
+
+    /// Allocates the next connection id.
+    pub fn next_connection_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Authoritative entity registry shared by players and future gameplay.
+    pub fn entities(&self) -> &EntityRegistry {
+        &self.entities
+    }
+
+    /// Spawns a player entity and returns its unique positive id.
+    pub fn spawn_player_entity(
+        &self,
+        uuid: [u8; 16],
+        position: (f64, f64, f64),
+    ) -> Result<i32, String> {
+        self.entities
+            .spawn(EntityKind::new(EntityKind::PLAYER), Some(uuid), position)
     }
 
     /// Registers a connection as an online player.

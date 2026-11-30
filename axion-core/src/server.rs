@@ -295,7 +295,7 @@ impl Server {
             self.check_force_exit();
             while let Ok((stream, addr)) = listener.accept() {
                 let shared = self.shared.clone();
-                let id = shared.next_connection_ids().0;
+                let id = shared.next_connection_id();
                 let permit = match shared.connection_limiter().acquire(addr.ip()) {
                     Ok(permit) => permit,
                     Err(limit) => {
@@ -650,6 +650,7 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>, _permit:
             }
         }
     }
+    remove_player_entity(&shared, &connection);
     shared.remove_player(connection.id);
     connection.close();
     shared.log(2, &format!("{} disconnected", connection.addr));
@@ -720,12 +721,12 @@ fn handle_packet(
                     return Err("invalid player name".to_owned());
                 }
                 shared.admit_login(connection.addr.ip())?;
-                let (_, entity_id) = shared.next_connection_ids();
                 let uuid = if shared.config().online_mode {
                     client_uuid
                 } else {
                     offline_uuid(&username)
                 };
+                let entity_id = shared.spawn_player_entity(uuid, (0.5, 64.0, 0.5))?;
                 connection.set_profile(crate::state::PlayerProfile {
                     username: username.clone(),
                     uuid,
@@ -977,6 +978,21 @@ fn game_mode_id(mode: GameMode) -> i8 {
     }
 }
 
+/// Keeps the authoritative entity position in sync with a connection.
+fn update_entity_position(shared: &SharedState, connection: &Connection) {
+    if let Some(profile) = connection.profile() {
+        let (x, y, z, _, _) = connection.position();
+        let _ = shared.entities().set_position(profile.entity_id, (x, y, z));
+    }
+}
+
+/// Removes a player's entity after a rejection, disconnect or leave.
+fn remove_player_entity(shared: &SharedState, connection: &Connection) {
+    if let Some(profile) = connection.profile() {
+        let _ = shared.entities().remove(profile.entity_id);
+    }
+}
+
 /// Restores a player's last saved position before join packets are sent.
 ///
 /// Corrupt records are reported without blocking the login, so one bad file
@@ -992,6 +1008,7 @@ fn restored_player(shared: &SharedState, connection: &Connection) -> Option<Play
                 record.position.3,
                 record.position.4,
             );
+            update_entity_position(shared, connection);
             shared.log(
                 3,
                 &format!("restored player {} from disk", profile.username),
@@ -1045,6 +1062,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         &profile.username,
         profile.uuid,
     ) {
+        remove_player_entity(shared, connection);
         shared.remove_player(connection.id);
         connection.set_state(ClientState::Config);
         return Err("connection rejected by a plugin".to_owned());
@@ -1078,6 +1096,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         packets::play_spawn_position("minecraft:overworld", 0, 64, 0, 0.0, 0.0),
     );
     connection.set_position(position.0, position.1, position.2, position.3, position.4);
+    update_entity_position(shared, connection);
     send(
         shared,
         connection,
@@ -1223,6 +1242,7 @@ fn handle_play(
                 return Err("invalid teleport confirmation".to_owned());
             };
             connection.set_position(x, y, z, y_rot, x_rot);
+            update_entity_position(shared, connection);
         }
         packets::play::CHAT_MESSAGE => {
             let message = packets::parse_chat_message(body)
@@ -1265,6 +1285,7 @@ fn handle_play(
             let (x, y, z, yaw, pitch) = packets::parse_position(body, look)
                 .ok_or_else(|| "invalid position packet".to_owned())?;
             connection.set_position(x, y, z, yaw, pitch);
+            update_entity_position(shared, connection);
             let profile = connection
                 .profile()
                 .ok_or_else(|| "profile missing".to_owned())?;
@@ -1314,6 +1335,7 @@ fn disconnect(connection: &Connection, shared: &SharedState, reason: &str) {
     } else {
         shared.send(connection, id, body);
     }
+    remove_player_entity(shared, connection);
     connection.close();
 }
 
@@ -1447,6 +1469,39 @@ mod tests {
         );
         drop(server);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn shared_entity_registry_tracks_players_positions_and_removal() {
+        let shared = SharedState::new(ServerConfig::default());
+        let uuid = [5u8; 16];
+        let id = shared.spawn_player_entity(uuid, (1.0, 64.0, 2.0)).unwrap();
+        assert!(id > 0);
+        let kind = crate::player::EntityKind::new(crate::player::EntityKind::PLAYER);
+        let entity = shared.entities().get(id).unwrap();
+        assert_eq!(entity.uuid, Some(uuid));
+        assert_eq!(entity.kind, kind);
+        assert_eq!(shared.entities().by_kind(&kind).len(), 1);
+        assert!(shared.entities().set_position(id, (3.0, 64.0, 4.0)).is_ok());
+        assert_eq!(
+            shared.entities().get(id).unwrap().position,
+            (3.0, 64.0, 4.0)
+        );
+
+        let (socket, _peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:12".parse().unwrap(), 4).unwrap());
+        connection.set_profile(crate::state::PlayerProfile {
+            username: "Alex".to_owned(),
+            uuid,
+            entity_id: id,
+        });
+        connection.set_state(ClientState::Play);
+        shared.add_player(Arc::clone(&connection));
+        disconnect(&connection, &shared, "test removal");
+        shared.remove_player(connection.id);
+        assert!(shared.entities().get(id).is_none());
+        assert!(shared.players().is_empty());
     }
 
     #[test]

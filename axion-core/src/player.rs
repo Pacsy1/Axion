@@ -268,6 +268,19 @@ impl EntityRegistry {
         self.entities.lock_guard().get(&id).cloned()
     }
 
+    /// Returns all live entities of `kind`, sorted by id.
+    pub fn by_kind(&self, kind: &EntityKind) -> Vec<Entity> {
+        let mut entities: Vec<Entity> = self
+            .entities
+            .lock_guard()
+            .values()
+            .filter(|entity| entity.kind == *kind)
+            .cloned()
+            .collect();
+        entities.sort_by_key(|entity| entity.id);
+        entities
+    }
+
     /// Number of live entities.
     pub fn len(&self) -> usize {
         self.entities.lock_guard().len()
@@ -433,8 +446,12 @@ mod tests {
         assert!(registry
             .spawn(EntityKind::new(EntityKind::PLAYER), None, (0.0, 64.0, 0.0))
             .is_err());
+        let players = EntityKind::new(EntityKind::PLAYER);
+        assert_eq!(registry.by_kind(&players).len(), 1);
+        assert_eq!(registry.by_kind(&players)[0].id, i32::MAX);
         assert!(registry.get(i32::MAX).is_some());
         assert!(registry.remove(i32::MAX).is_some());
+        assert!(registry.by_kind(&players).is_empty());
         assert!(registry.is_empty());
         assert!(registry.set_position(7, (1.0, 2.0, 3.0)).is_err());
         assert!(registry
