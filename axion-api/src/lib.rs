@@ -47,10 +47,15 @@
 //! `# Safety` sections.
 
 pub mod abi;
+pub mod command;
 pub mod event;
 pub mod export;
 pub mod util;
 
+pub use command::{
+    parse_command_args, CommandHandle, CommandHandler, CommandInvocation, CommandRegistrar,
+    CommandResult, CommandSource, CommandStatus,
+};
 pub use event::{
     EventControl, EventHandler, EventPayload, EventRegistry, Subscription, FIELD_CHAT_MESSAGE,
     FIELD_PACKET_PAYLOAD, FIELD_PLAYER_NAME,

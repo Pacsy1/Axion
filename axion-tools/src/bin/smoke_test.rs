@@ -511,6 +511,19 @@ fn system_chat_text(body: &[u8]) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+fn wait_for_system_chat(client: &mut TestClient, expected: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("system chat `{expected}` was not received"));
+        }
+        let frame = client.read_frame()?;
+        if frame.id == play::SYSTEM_CHAT && system_chat_text(&frame.body)? == expected {
+            return Ok(());
+        }
+    }
+}
+
 /// Strictly validates the full initial play packet stream a vanilla client
 /// receives after configuration. Any extra field, missing field or wrong
 /// value fails the smoke test with the offending packet named.
@@ -1030,16 +1043,14 @@ fn finish_login_and_play(
         )?;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if Instant::now() >= deadline {
-            return Err("chat broadcast was not received".to_owned());
-        }
-        let frame = client.read_frame()?;
-        if frame.id == play::SYSTEM_CHAT && system_chat_text(&frame.body)? == expected {
-            break;
-        }
-    }
+    wait_for_system_chat(client, &expected)?;
+
+    // Slash commands use the same dispatcher as console input, but replies go
+    // back to the player through the private system-chat sink.
+    client.send(play::CHAT_MESSAGE, &chat_body("/helloplugin"))?;
+    let command_reply = format!("hello-plugin command handled for {name}");
+    wait_for_system_chat(client, &command_reply)?;
+
     if expect_compression {
         ensure(
             client.compressed_received > 0,
@@ -1105,6 +1116,11 @@ fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Resu
         ),
     )
     .map_err(|e| e.to_string())?;
+    fs::write(
+        directory.join("permissions.json"),
+        r#"{"version":1,"default":["axion.command.health","axion.command.help","axion.command.list","axion.command.tps","axion.command.helloplugin"]}"#,
+    )
+    .map_err(|e| e.to_string())?;
 
     wait_for_free_port(scenario.port)?;
     let mut server = Command::new(binary)
@@ -1116,6 +1132,12 @@ fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Resu
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("could not start {}: {error}", binary.display()))?;
+
+    {
+        let stdin = server.stdin.as_mut().ok_or("server stdin was not piped")?;
+        writeln!(stdin, "helloplugin console smoke").map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())?;
+    }
 
     let tests = (|| {
         let mut status_client = TestClient::connect(scenario.port, &mut server)?;
@@ -1139,6 +1161,7 @@ fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Resu
     for needle in [
         "loaded plugin hello-plugin".to_owned(),
         "loaded plugin event-plugin".to_owned(),
+        "hello-plugin command handled on console".to_owned(),
         format!("event-plugin saw join: {}", scenario.username),
         format!("listening on 0.0.0.0:{}", scenario.port),
         "direction=C->S".to_owned(),

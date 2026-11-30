@@ -12,13 +12,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axion_api::abi::{
-    AxionBytes, AxionEventContext, AxionEventHandler, AxionEventHeader, AxionHandle,
-    AxionHostApiV1, AxionPacketEvent, AxionPlayerChatEvent, AxionPlayerEvent,
+    AxionBytes, AxionCommandArgs, AxionCommandHandler, AxionCommandInvocation, AxionCommandResult,
+    AxionCommandSource, AxionCommandsApiV1, AxionEventContext, AxionEventHandler, AxionEventHeader,
+    AxionHandle, AxionHostApiV1, AxionPacketEvent, AxionPlayerChatEvent, AxionPlayerEvent,
     AxionPluginOnDisableFn, AxionPluginOnUnloadFn, AxionPluginV1, AxionServerEvent, AxionStr,
     AxionTaskCallback, AxionTickEvent, AXION_ABI_VERSION, AXION_CAP_MULTI_THREAD_DISPATCH,
-    AXION_CAP_PACKET_INTERCEPT, AXION_CAP_SCHEDULER, AXION_EF_CANCELLED, AXION_ERR,
-    AXION_HANDLE_NONE, AXION_INVALID_ARG, AXION_OK, AXION_UNSUPPORTED, AXION_VERSION_MISMATCH,
+    AXION_CAP_PACKET_INTERCEPT, AXION_CAP_SCHEDULER, AXION_COMMANDS_API_NAME,
+    AXION_COMMANDS_API_VERSION, AXION_COMMAND_ERROR, AXION_COMMAND_SOURCE_CONSOLE,
+    AXION_COMMAND_SOURCE_PLAYER, AXION_EF_CANCELLED, AXION_ERR, AXION_HANDLE_NONE,
+    AXION_INVALID_ARG, AXION_OK, AXION_UNSUPPORTED, AXION_VERSION_MISMATCH,
 };
+use axion_api::command::{CommandHandle, CommandHandler, CommandRegistrar, CommandStatus};
 use axion_api::util::{axion_str, bytes_from_axion_checked, str_from_axion_checked};
 use axion_api::{
     EventControl, EventPayload, Plugin, PluginContext, EVENT_PACKET_INBOUND, EVENT_PACKET_OUTBOUND,
@@ -67,11 +71,26 @@ static DATA_DIR_API: AxionDataDirApiV1 = AxionDataDirApiV1 {
     write_file: Some(host_data_dir_write),
 };
 
-const SUPPORTED_HOST_API_NAMES: &[(&str, u32, u32)] = &[(
-    DATA_DIR_API_NAME,
-    DATA_DIR_API_VERSION,
-    size_of::<AxionDataDirApiV1>() as u32,
-)];
+/// Extension table for plugin command registration (no frozen struct changes).
+static COMMANDS_API: AxionCommandsApiV1 = AxionCommandsApiV1 {
+    struct_size: size_of::<AxionCommandsApiV1>() as u32,
+    version: AXION_COMMANDS_API_VERSION,
+    register: Some(host_command_register),
+    unregister: Some(host_command_unregister),
+};
+
+const SUPPORTED_HOST_API_NAMES: &[(&str, u32, u32)] = &[
+    (
+        DATA_DIR_API_NAME,
+        DATA_DIR_API_VERSION,
+        size_of::<AxionDataDirApiV1>() as u32,
+    ),
+    (
+        AXION_COMMANDS_API_NAME,
+        AXION_COMMANDS_API_VERSION,
+        size_of::<AxionCommandsApiV1>() as u32,
+    ),
+];
 
 type DescriptorFn = unsafe extern "C" fn() -> *const AxionPluginV1;
 
@@ -315,6 +334,7 @@ struct HostState {
     tasks: Mutex<TaskTable>,
     owned_handles: Mutex<Vec<u64>>,
     plugin_dirs: Mutex<HashMap<u64, PathBuf>>,
+    command_owners: Mutex<HashMap<u64, Vec<CommandHandle>>>,
 }
 
 impl HostState {
@@ -325,6 +345,7 @@ impl HostState {
             tasks: Mutex::new(TaskTable::default()),
             owned_handles: Mutex::new(Vec::new()),
             plugin_dirs: Mutex::new(HashMap::new()),
+            command_owners: Mutex::new(HashMap::new()),
         }
     }
 
@@ -348,6 +369,151 @@ impl HostState {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&plugin);
+    }
+
+    /// Wraps a C command handler and registers it with the shared dispatcher.
+    fn register_command(
+        self: &Arc<Self>,
+        plugin: u64,
+        namespace: &str,
+        name: &str,
+        permission_node: &str,
+        handler: AxionCommandHandler,
+        userdata: usize,
+    ) -> Option<CommandHandle> {
+        let shared = self.shared.upgrade()?;
+        let state = Arc::clone(self);
+        let wrapped: CommandHandler = Arc::new(move |invocation| {
+            let arg_strings: Vec<AxionStr> =
+                invocation.args.iter().map(|arg| axion_str(arg)).collect();
+            let args = AxionCommandArgs {
+                size: size_of::<AxionCommandArgs>() as u16,
+                version: 1,
+                count: arg_strings.len() as u32,
+                items: arg_strings.as_ptr(),
+            };
+            let source = match &invocation.source {
+                axion_api::CommandSource::Console => AxionCommandSource {
+                    kind: AXION_COMMAND_SOURCE_CONSOLE,
+                    player: AXION_HANDLE_NONE,
+                    name: axion_str("CONSOLE"),
+                },
+                axion_api::CommandSource::Player { player, name } => AxionCommandSource {
+                    kind: AXION_COMMAND_SOURCE_PLAYER,
+                    player: *player,
+                    name: axion_str(name),
+                },
+            };
+            let event = AxionCommandInvocation {
+                size: size_of::<AxionCommandInvocation>() as u16,
+                version: 1,
+                source,
+                args,
+                raw_input: axion_str(&invocation.raw_input),
+                userdata: userdata as *mut c_void,
+            };
+            let mut result = AxionCommandResult {
+                size: size_of::<AxionCommandResult>() as u16,
+                version: 1,
+                status: AXION_COMMAND_ERROR,
+                reply: AxionStr {
+                    ptr: std::ptr::null(),
+                    len: 0,
+                },
+            };
+            let _guard = CurrentHostGuard::enter_for(state.clone(), plugin);
+            let call = catch_unwind(AssertUnwindSafe(|| unsafe { handler(&event, &mut result) }));
+            // Command replies are host allocations so their lifetime does not
+            // depend on the plugin handler's stack frame.
+            let free_reply = || {
+                if !result.reply.ptr.is_null() {
+                    unsafe { host_free(result.reply.ptr as *mut c_void) };
+                }
+            };
+            if let Err(panic) = call {
+                free_reply();
+                let message = panic_message(panic);
+                if let Some(shared) = state.shared.upgrade() {
+                    shared.log(
+                        0,
+                        &format!("plugin command failed: plugin_id={plugin}: {message}"),
+                    );
+                    shared.events().disable_plugin(plugin);
+                }
+                return axion_api::CommandResult::error("Plugin command handler failed");
+            }
+            if result.size as usize != size_of::<AxionCommandResult>() || result.version != 1 {
+                free_reply();
+                return axion_api::CommandResult::error(
+                    "Plugin command returned an invalid result",
+                );
+            }
+            let status = CommandStatus::from_code(result.status).unwrap_or(CommandStatus::Error);
+            let reply = match unsafe { str_from_axion_checked(result.reply) } {
+                Ok("") => None,
+                Ok(value) => Some(value.to_owned()),
+                Err(_) => {
+                    free_reply();
+                    return axion_api::CommandResult::error(
+                        "Plugin command returned an invalid reply",
+                    );
+                }
+            };
+            free_reply();
+            axion_api::CommandResult { status, reply }
+        });
+        let handle = shared
+            .commands()
+            .register_plugin(namespace, name, permission_node, wrapped)
+            .ok()?;
+        self.command_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(plugin)
+            .or_default()
+            .push(handle);
+        Some(handle)
+    }
+
+    fn unregister_command(&self, plugin: u64, handle: CommandHandle) -> bool {
+        let mut owners = self
+            .command_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(handles) = owners.get_mut(&plugin) else {
+            return false;
+        };
+        let Some(position) = handles.iter().position(|value| *value == handle) else {
+            return false;
+        };
+        let Some(shared) = self.shared.upgrade() else {
+            return false;
+        };
+        if !shared.commands().unregister_plugin(handle) {
+            return false;
+        }
+        handles.remove(position);
+        if handles.is_empty() {
+            owners.remove(&plugin);
+        }
+        true
+    }
+
+    /// Drops every registration owned by `plugin`, including when the plugin
+    /// was disabled by the failure budget rather than a clean shutdown.
+    fn disable_commands(&self, plugin: u64) {
+        let handles = self
+            .command_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&plugin)
+            .unwrap_or_default();
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        for handle in handles {
+            shared.commands().unregister_plugin(handle);
+        }
     }
 
     fn shared_events(&self) -> Option<Arc<axion_api::EventRegistry>> {
@@ -644,8 +810,25 @@ impl HostState {
         }
     }
 
-    /// Removes all subscriptions/tasks and their global handle registrations.
+    /// Removes all subscriptions/tasks/commands and their handle registrations.
     fn shutdown(&self) {
+        let command_handles: Vec<CommandHandle> = self
+            .command_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .flatten()
+            .copied()
+            .collect();
+        if let Some(shared) = self.shared.upgrade() {
+            for handle in command_handles {
+                shared.commands().unregister_plugin(handle);
+            }
+        }
+        self.command_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         self.subscriptions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -748,6 +931,66 @@ pub struct LoadedPlugin {
     on_unload: Option<AxionPluginOnUnloadFn>,
 }
 
+/// Registrar handed to one native plugin.
+///
+/// It records the plugin's command handles so `on_disable` can remove all of
+/// them without affecting commands owned by other plugins.
+struct NativeCommandRegistrar {
+    commands: Arc<crate::console::CommandDispatcher>,
+    handles: Mutex<Vec<CommandHandle>>,
+}
+
+impl NativeCommandRegistrar {
+    fn new(shared: &Arc<SharedState>) -> Self {
+        Self {
+            commands: shared.commands().clone(),
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn clear(&self) {
+        let handles = std::mem::take(
+            &mut *self
+                .handles
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        for handle in handles {
+            self.commands.unregister_plugin(handle);
+        }
+    }
+}
+
+impl CommandRegistrar for NativeCommandRegistrar {
+    fn register(
+        &self,
+        namespace: &str,
+        name: &str,
+        permission_node: &str,
+        handler: CommandHandler,
+    ) -> Result<CommandHandle, String> {
+        let handle = self
+            .commands
+            .register_plugin(namespace, name, permission_node, handler)?;
+        self.handles
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(handle);
+        Ok(handle)
+    }
+
+    fn unregister(&self, handle: CommandHandle) -> bool {
+        if !self.commands.unregister_plugin(handle) {
+            return false;
+        }
+        self.handles
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|value| *value != handle);
+        true
+    }
+}
+
 /// Manages native and dynamic plugins for one server instance.
 pub struct PluginManager {
     events: Arc<axion_api::EventRegistry>,
@@ -755,8 +998,15 @@ pub struct PluginManager {
     host_state: Arc<HostState>,
     /// Keeps the Rust-side event bridges registered.
     bridges: Vec<axion_api::Subscription>,
-    native: Vec<(Arc<dyn Plugin>, PluginContext)>,
+    native: Vec<NativePlugin>,
     dynamic: Vec<LoadedPlugin>,
+}
+
+struct NativePlugin {
+    plugin: Arc<dyn Plugin>,
+    // Retained so the lifecycle context (and its services) outlive all hooks.
+    _ctx: PluginContext,
+    commands: Arc<NativeCommandRegistrar>,
 }
 
 impl PluginManager {
@@ -776,6 +1026,8 @@ impl PluginManager {
                     ),
                 );
             }
+            // A disabled plugin must not keep callable commands.
+            host_state_for_failures.disable_commands(plugin);
         });
 
         let mut bridges = Vec::new();
@@ -814,18 +1066,27 @@ impl PluginManager {
             return Err(format!("duplicate plugin name `{}`", meta.name));
         }
         let data_dir = plugin_data::prepare_plugin_data_dir(&self.shared.config(), &meta.name)?;
-        let ctx = PluginContext::with_data_dir(self.events.clone(), self.shared.clone(), data_dir);
-        plugin
-            .on_load(&ctx)
-            .map_err(|error| format!("{} on_load failed: {error}", meta.name))?;
-        plugin
-            .on_enable(&ctx)
-            .map_err(|error| format!("{} on_enable failed: {error}", meta.name))?;
+        let commands = Arc::new(NativeCommandRegistrar::new(&self.shared));
+        let ctx = PluginContext::with_data_dir(self.events.clone(), self.shared.clone(), data_dir)
+            .with_commands(commands.clone() as Arc<dyn CommandRegistrar>);
+        if let Err(error) = plugin.on_load(&ctx) {
+            commands.clear();
+            return Err(format!("{} on_load failed: {error}", meta.name));
+        }
+        if let Err(error) = plugin.on_enable(&ctx) {
+            plugin.on_disable();
+            commands.clear();
+            return Err(format!("{} on_enable failed: {error}", meta.name));
+        }
         self.shared.log(
             2,
             &format!("loaded native plugin {} v{}", meta.name, meta.version),
         );
-        self.native.push((plugin, ctx));
+        self.native.push(NativePlugin {
+            plugin,
+            _ctx: ctx,
+            commands,
+        });
         Ok(())
     }
 
@@ -1039,7 +1300,7 @@ impl PluginManager {
         let mut names: Vec<String> = self
             .native
             .iter()
-            .map(|(plugin, _)| plugin.meta().name)
+            .map(|entry| entry.plugin.meta().name)
             .collect();
         names.extend(self.dynamic.iter().map(|plugin| plugin.name.clone()));
         names
@@ -1052,11 +1313,12 @@ impl PluginManager {
 
     /// Disables all plugins. Called during shutdown, after all events are emitted.
     pub fn shutdown(&mut self) {
-        for (plugin, _) in self.native.drain(..) {
-            plugin.on_disable();
+        for entry in self.native.drain(..) {
+            entry.plugin.on_disable();
+            entry.commands.clear();
         }
         for plugin in self.dynamic.drain(..) {
-            let _host = CurrentHostGuard::enter(self.host_state.clone());
+            let _host = CurrentHostGuard::enter_for(self.host_state.clone(), plugin.handle);
             if let Some(on_disable) = plugin.on_disable {
                 // SAFETY: the library is still loaded (v0.1 never calls `dlclose`).
                 unsafe { on_disable(plugin.handle) };
@@ -1127,10 +1389,15 @@ unsafe extern "C" fn host_get_api(
             if *api_version != version {
                 return AXION_VERSION_MISMATCH;
             }
+            let pointer = if *api_name == DATA_DIR_API_NAME {
+                &DATA_DIR_API as *const AxionDataDirApiV1 as *const c_void
+            } else {
+                &COMMANDS_API as *const AxionCommandsApiV1 as *const c_void
+            };
             // SAFETY: out pointers are validated above; the table is static and
             // lives for the whole process.
             unsafe {
-                *out = &DATA_DIR_API as *const AxionDataDirApiV1 as *const c_void;
+                *out = pointer;
                 *out_size = *struct_size;
             }
             return AXION_OK;
@@ -1138,6 +1405,78 @@ unsafe extern "C" fn host_get_api(
     }
 
     AXION_UNSUPPORTED
+}
+
+/// Resolves the executing plugin's command API caller after checking identity.
+fn command_api_caller(plugin: u64) -> Option<Arc<HostState>> {
+    if plugin == 0 || current_plugin() != plugin {
+        return None;
+    }
+    let (state, kind) = owner(plugin)?;
+    if kind != OwnerKind::Plugin {
+        return None;
+    }
+    let disabled = state
+        .shared
+        .upgrade()
+        .is_some_and(|shared| shared.events().is_plugin_disabled(plugin));
+    if disabled {
+        return None;
+    }
+    Some(state)
+}
+
+unsafe extern "C" fn host_command_register(
+    plugin: AxionHandle,
+    namespace: AxionStr,
+    name: AxionStr,
+    permission_node: AxionStr,
+    handler: AxionCommandHandler,
+    userdata: *mut c_void,
+    out: *mut AxionHandle,
+) -> u32 {
+    let Some(state) = command_api_caller(plugin) else {
+        return AXION_INVALID_ARG;
+    };
+    if out.is_null() || handler as usize == 0 {
+        return AXION_INVALID_ARG;
+    }
+    let namespace = match str_from_axion_checked(namespace) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    let name = match str_from_axion_checked(name) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    let permission_node = match str_from_axion_checked(permission_node) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    let Some(handle) = state.register_command(
+        plugin,
+        namespace,
+        name,
+        permission_node,
+        handler,
+        userdata as usize,
+    ) else {
+        return AXION_ERR;
+    };
+    // SAFETY: the plugin supplied a writable out pointer.
+    unsafe { *out = handle.get() };
+    AXION_OK
+}
+
+unsafe extern "C" fn host_command_unregister(plugin: AxionHandle, command: AxionHandle) -> u32 {
+    let Some(state) = command_api_caller(plugin) else {
+        return AXION_INVALID_ARG;
+    };
+    if state.unregister_command(plugin, CommandHandle::from_raw(command)) {
+        AXION_OK
+    } else {
+        AXION_INVALID_ARG
+    }
 }
 
 /// Resolves the caller's private data root after checking plugin identity.
@@ -1340,13 +1679,68 @@ mod tests {
         AXION_VERSION_MISMATCH,
     };
     use axion_api::util::axion_str;
-    use axion_api::{EventPayload, EVENT_PLAYER_JOIN};
+    use axion_api::{
+        EventPayload, Plugin, PluginContext, PluginError, PluginMeta, EVENT_PLAYER_JOIN,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     fn test_host() -> (Arc<HostState>, Arc<SharedState>) {
         let shared = SharedState::new(crate::ServerConfig::default());
         (Arc::new(HostState::new(shared.clone())), shared)
+    }
+
+    fn test_shared() -> Arc<SharedState> {
+        let mut config = crate::ServerConfig::default();
+        config.audit_log = false;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        config.data_root =
+            std::env::temp_dir().join(format!("axion-plugin-test-{}-{nonce}", std::process::id()));
+        SharedState::new(config)
+    }
+
+    #[derive(Default)]
+    struct CommandPlugin;
+
+    impl Plugin for CommandPlugin {
+        fn meta(&self) -> PluginMeta {
+            PluginMeta::new("command-plugin", "0.1.0")
+        }
+
+        fn on_enable(&self, ctx: &PluginContext) -> Result<(), PluginError> {
+            ctx.commands()
+                .ok_or_else(|| PluginError::new("missing command registrar"))?
+                .register(
+                    "native",
+                    "ping",
+                    "axion.command.native.ping",
+                    Arc::new(|_| axion_api::CommandResult::handled_with("native pong")),
+                )?;
+            Ok(())
+        }
+    }
+
+    unsafe extern "C" fn c_command_handler(
+        _invocation: *const AxionCommandInvocation,
+        result: *mut AxionCommandResult,
+    ) {
+        if result.is_null() {
+            return;
+        }
+        unsafe {
+            *result = AxionCommandResult {
+                size: size_of::<AxionCommandResult>() as u16,
+                version: 1,
+                status: axion_api::abi::AXION_COMMAND_HANDLED,
+                reply: AxionStr {
+                    ptr: std::ptr::null(),
+                    len: 0,
+                },
+            };
+        }
     }
 
     #[test]
@@ -1597,6 +1991,97 @@ mod tests {
         );
         assert!(!AFTER_CALLED.load(Ordering::SeqCst));
         assert!(OTHER_CALLED.load(Ordering::SeqCst));
+        unregister_owner(plugin);
+    }
+
+    #[test]
+    fn native_plugin_commands_are_removed_on_shutdown() {
+        let shared = test_shared();
+        let mut manager = PluginManager::new(Arc::clone(&shared));
+        manager
+            .add_native(Arc::new(CommandPlugin))
+            .expect("native plugin should load");
+        let names = shared.commands().names();
+        assert!(names.iter().any(|name| name == "native:ping"));
+        assert!(names.iter().any(|name| name == "ping"));
+        manager.shutdown();
+        let names = shared.commands().names();
+        assert!(!names.iter().any(|name| name == "native:ping"));
+        assert!(!names.iter().any(|name| name == "ping"));
+    }
+
+    #[test]
+    fn command_api_registration_is_owner_scoped() {
+        let (host, shared) = test_host();
+        let plugin = next_handle();
+        register_owner(plugin, &host, OwnerKind::Plugin);
+        let _guard = CurrentHostGuard::enter_for(Arc::clone(&host), plugin);
+        let mut handle = AXION_HANDLE_NONE;
+        let status = unsafe {
+            host_command_register(
+                plugin,
+                axion_str("capi"),
+                axion_str("ping"),
+                axion_str("axion.command.capi.ping"),
+                c_command_handler,
+                std::ptr::null_mut(),
+                &mut handle,
+            )
+        };
+        assert_eq!(status, AXION_OK);
+        assert_ne!(handle, AXION_HANDLE_NONE);
+        let names = shared.commands().names();
+        assert!(names.iter().any(|name| name == "capi:ping"));
+        assert!(names.iter().any(|name| name == "ping"));
+
+        let mut duplicate = AXION_HANDLE_NONE;
+        assert_eq!(
+            unsafe {
+                host_command_register(
+                    plugin,
+                    axion_str("capi"),
+                    axion_str("ping"),
+                    axion_str("axion.command.capi.ping"),
+                    c_command_handler,
+                    std::ptr::null_mut(),
+                    &mut duplicate,
+                )
+            },
+            AXION_ERR
+        );
+        assert_eq!(
+            unsafe {
+                host_command_register(
+                    plugin,
+                    axion_str(""),
+                    axion_str("ping"),
+                    axion_str("axion.command.capi.ping"),
+                    c_command_handler,
+                    std::ptr::null_mut(),
+                    &mut duplicate,
+                )
+            },
+            AXION_ERR
+        );
+        assert_eq!(
+            unsafe {
+                host_command_register(
+                    next_handle(),
+                    axion_str("capi"),
+                    axion_str("other"),
+                    axion_str("axion.command.capi.other"),
+                    c_command_handler,
+                    std::ptr::null_mut(),
+                    &mut duplicate,
+                )
+            },
+            AXION_INVALID_ARG
+        );
+
+        assert_eq!(unsafe { host_command_unregister(plugin, handle) }, AXION_OK);
+        let names = shared.commands().names();
+        assert!(!names.iter().any(|name| name == "capi:ping"));
+        assert!(!names.iter().any(|name| name == "ping"));
         unregister_owner(plugin);
     }
 }

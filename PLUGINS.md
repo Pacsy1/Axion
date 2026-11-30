@@ -7,7 +7,7 @@ Axion exposes two plugin paths:
 1. **Native Rust plugins** implement the `Plugin` trait and receive a `PluginContext`.
 2. **C ABI v1 plugins** are `cdylib` libraries that export a `AxionPluginV1` descriptor and use a static host table.
 
-Both receive the same server lifecycle, player, tick and packet events. Dynamic plugins are discovered one level deep in `plugins-dir` and must have a `.so` extension on Linux.
+Both receive the same server lifecycle, player, tick and packet events, and both can register commands through `PluginContext::commands()` / `get_api("axion.commands.v1", 1)`. Dynamic plugins are discovered one level deep in `plugins-dir` and must have a `.so` extension on Linux.
 
 ## Events
 
@@ -63,7 +63,13 @@ impl Plugin for Greeter {
 }
 ```
 
-Register it before `Server::run` using `Server::add_plugin(Arc::new(Greeter))`, or build a binary that depends on `axion-core` and embed it directly. `PluginContext` exposes `events()`, `log(level, msg)`, `tick()` and `services()`. In-process plugins receive `axion-core`'s `PluginServices` implementation, which provides logging, tick lookup, player-name lookup, messaging and disconnect. The `export_plugin!` adapter for `cdylib`s only has v1 host calls for logging and tick lookup; its player-name, message and disconnect methods return conservative defaults (`None`/`false`) until a new extension API is defined.
+Register it before `Server::run` using `Server::add_plugin(Arc::new(Greeter))`, or build a binary that depends on `axion-core` and embed it directly. `PluginContext` exposes `events()`, `commands()`, `log(level, msg)`, `tick()` and `services()`. In-process plugins receive `axion-core`'s `PluginServices` implementation, which provides logging, tick lookup, player-name lookup, messaging and disconnect. The `export_plugin!` adapter for `cdylib`s only has v1 host calls for logging and tick lookup; its player-name, message and disconnect methods return conservative defaults (`None`/`false`) until a new extension API is defined.
+
+### Commands
+
+`ctx.commands()` returns a registrar that registers `(namespace, name, permission_node, handler)` and returns a `CommandHandle`. The command is callable both as `namespace:name` and as the short `name`; the host checks `permission_node` before invoking the handler. Empty components, duplicate names, attempts to shadow built-in names and malformed permission nodes are rejected. `unregister(handle)` removes both names, and every registration owned by a plugin is removed when that plugin is disabled.
+
+Handlers receive a `CommandInvocation` with the source (`Console` or `Player { player, name }`), parsed `args` and the exact `raw_input`. They return a `CommandResult` with a typed `CommandStatus` (`Handled`, `Unhandled` or `Error`) and an optional single-line reply.
 
 ## C ABI v1 plugins
 
@@ -81,6 +87,8 @@ impl Plugin for HelloPlugin {
 
 axion_api::export_plugin!(HelloPlugin, "hello-plugin", env!("CARGO_PKG_VERSION"));
 ```
+
+The checked-in `examples/hello-plugin` also uses `ctx.commands()` in `on_enable` to register `/helloplugin`; the same call works for in-process and `cdylib` plugins.
 
 Build it as a `cdylib`:
 
@@ -108,7 +116,7 @@ Only one `export_plugin!` invocation is allowed per crate because these symbol n
 | --- | --- |
 | `log` | Log a UTF-8 message at a host-defined level. |
 | `capabilities` | Bitmask of advertised capabilities. |
-| `get_api` | Reserved for future extension APIs. |
+| `get_api` | Extension APIs, currently `axion.data_dir.v1` and `axion.commands.v1`. |
 | `subscribe` / `unsubscribe` | Register C event handlers. |
 | `replace_field` | Replace a mutable event field during dispatch. |
 | `schedule` / `cancel_task` | Tick-based task scheduling. |
@@ -126,6 +134,12 @@ Inside a handler, call `host.replace_field(ctx, field, bytes)`. Axion copies the
 ### Scheduler
 
 `host.schedule(plugin, delay_ticks, callback, userdata, &mut handle)` returns a task id. Tasks due at or before the current tick run on the main tick thread. `cancel_task(handle)` removes a pending task.
+
+### Commands from C
+
+`host.get_api("axion.commands.v1", 1, &mut out, &mut size)` returns a static `AxionCommandsApiV1` table with `register` and `unregister` function pointers. Both calls take the plugin handle; a handle that does not match the currently executing plugin is rejected. `register(namespace, name, permission_node, handler, userdata, &mut handle)` copies all strings, rejects duplicates and built-in shadowing, and returns an opaque command handle. `unregister(plugin, command)` removes that registration.
+
+The handler receives a borrowed `AxionCommandInvocation`: the source kind (`AXION_COMMAND_SOURCE_CONSOLE` or `AXION_COMMAND_SOURCE_PLAYER`), player handle/name, parsed `AxionCommandArgs`, the raw input string and the registration `userdata`. It writes an `AxionCommandResult` with status `AXION_COMMAND_HANDLED` (0), `AXION_COMMAND_UNHANDLED` (1) or `AXION_COMMAND_ERROR` (2). An optional reply must be null or a buffer allocated with the host table's `alloc` entry point; the host copies the bytes and frees the buffer after the handler returns. The host checks the registered permission node before calling the handler. All registrations owned by a plugin are dropped on `on_disable` or failure disable.
 
 ## ABI stability rules
 

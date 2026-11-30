@@ -24,6 +24,23 @@ pub const AXION_VERSION_MISMATCH: u32 = 4;
 /// The supplied output buffer is too small to receive the requested data.
 pub const AXION_BUFFER_TOO_SMALL: u32 = 7;
 
+/// Command source: the server console.
+pub const AXION_COMMAND_SOURCE_CONSOLE: u32 = 0;
+/// Command source: an online player.
+pub const AXION_COMMAND_SOURCE_PLAYER: u32 = 1;
+
+/// Command handler result: invocation succeeded.
+pub const AXION_COMMAND_HANDLED: u32 = 0;
+/// Command handler result: invocation was declined.
+pub const AXION_COMMAND_UNHANDLED: u32 = 1;
+/// Command handler result: invocation failed.
+pub const AXION_COMMAND_ERROR: u32 = 2;
+
+/// Name of the extension API used to register plugin commands.
+pub const AXION_COMMANDS_API_NAME: &str = "axion.commands.v1";
+/// Version of the extension API used to register plugin commands.
+pub const AXION_COMMANDS_API_VERSION: u32 = 1;
+
 /// Opaque host handle. `0` is reserved for "no handle".
 pub type AxionHandle = u64;
 /// Reserved value meaning "no handle".
@@ -154,6 +171,24 @@ pub type AxionAllocFn = unsafe extern "C" fn(size: u32) -> *mut c_void;
 pub type AxionFreeFn = unsafe extern "C" fn(ptr: *mut c_void);
 /// Scheduled task callback. `userdata` is the pointer supplied to `schedule`.
 pub type AxionTaskCallback = unsafe extern "C" fn(userdata: *mut c_void, tick: u64);
+/// C command handler. All data in `invocation` is borrowed for the call only.
+pub type AxionCommandHandler = unsafe extern "C" fn(
+    invocation: *const AxionCommandInvocation,
+    result: *mut AxionCommandResult,
+);
+/// Registers a plugin command. On success writes the registration handle.
+pub type AxionCommandRegisterFn = unsafe extern "C" fn(
+    plugin: AxionHandle,
+    namespace: AxionStr,
+    name: AxionStr,
+    permission_node: AxionStr,
+    handler: AxionCommandHandler,
+    userdata: *mut c_void,
+    out: *mut AxionHandle,
+) -> u32;
+/// Removes a command registration previously returned by [`AxionCommandRegisterFn`].
+pub type AxionCommandUnregisterFn =
+    unsafe extern "C" fn(plugin: AxionHandle, command: AxionHandle) -> u32;
 
 /// The v1 host API table supplied to every plugin at load time.
 ///
@@ -420,6 +455,76 @@ pub struct AxionPacketEvent {
     pub payload: AxionBytes,
 }
 
+/// Source of a plugin command invocation.
+///
+/// `kind` is one of the `AXION_COMMAND_SOURCE_*` constants. For player
+/// invocations `player` is a connection handle and `name` is the display name;
+/// console invocations use `AXION_HANDLE_NONE` and a static `CONSOLE` label.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AxionCommandSource {
+    pub kind: u32,
+    pub player: AxionHandle,
+    pub name: AxionStr,
+}
+
+/// Borrowed array of parsed command arguments.
+///
+/// `items` points to `count` borrowed UTF-8 strings and is valid for the
+/// handler call only. The host retains ownership of the strings.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AxionCommandArgs {
+    pub size: u16,
+    pub version: u16,
+    pub count: u32,
+    pub items: *const AxionStr,
+}
+
+/// Invocation data passed to [`AxionCommandHandler`].
+///
+/// Every pointer in this struct is borrowed for the duration of the handler
+/// call. `userdata` is the opaque pointer supplied at registration time.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AxionCommandInvocation {
+    pub size: u16,
+    pub version: u16,
+    pub source: AxionCommandSource,
+    pub args: AxionCommandArgs,
+    pub raw_input: AxionStr,
+    pub userdata: *mut c_void,
+}
+
+/// Typed result written by a C command handler before it returns.
+///
+/// `status` is one of the `AXION_COMMAND_*` status codes. `reply` must be null
+/// (empty) or a buffer allocated with `AxionHostApiV1::alloc`; the host copies
+/// the UTF-8 bytes and frees the buffer after the handler returns. This keeps
+/// replies valid even when handlers run on different threads.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AxionCommandResult {
+    pub size: u16,
+    pub version: u16,
+    pub status: u32,
+    pub reply: AxionStr,
+}
+
+/// Extension table returned by `get_api("axion.commands.v1", 1)`.
+///
+/// Registrations are owned by the plugin handle passed to `register`; the host
+/// rejects handles that do not match the currently executing plugin and drops
+/// all registrations when that plugin is disabled.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AxionCommandsApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub register: Option<AxionCommandRegisterFn>,
+    pub unregister: Option<AxionCommandUnregisterFn>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +556,17 @@ mod tests {
         assert_eq!(offset_of!(AxionTickEvent, delta_ns), 32);
         assert_eq!(size_of::<AxionPacketEvent>(), 64);
         assert_eq!(offset_of!(AxionPacketEvent, payload), 48);
+
+        assert_eq!(size_of::<AxionCommandSource>(), 32);
+        assert_eq!(offset_of!(AxionCommandSource, name), 16);
+        assert_eq!(size_of::<AxionCommandArgs>(), 16);
+        assert_eq!(offset_of!(AxionCommandArgs, items), 8);
+        assert_eq!(size_of::<AxionCommandInvocation>(), 80);
+        assert_eq!(offset_of!(AxionCommandInvocation, raw_input), 56);
+        assert_eq!(size_of::<AxionCommandResult>(), 24);
+        assert_eq!(offset_of!(AxionCommandResult, reply), 8);
+        assert_eq!(size_of::<AxionCommandsApiV1>(), 24);
+        assert_eq!(offset_of!(AxionCommandsApiV1, register), 8);
     }
 
     #[test]
@@ -465,5 +581,11 @@ mod tests {
         assert_eq!(AXION_HANDLE_NONE, 0);
         assert_eq!(AXION_EF_CANCELLABLE, 1);
         assert_eq!(AXION_EF_CANCELLED, 2);
+        assert_eq!(AXION_COMMAND_SOURCE_CONSOLE, 0);
+        assert_eq!(AXION_COMMAND_SOURCE_PLAYER, 1);
+        assert_eq!(AXION_COMMAND_HANDLED, 0);
+        assert_eq!(AXION_COMMAND_UNHANDLED, 1);
+        assert_eq!(AXION_COMMAND_ERROR, 2);
+        assert_eq!(AXION_COMMANDS_API_VERSION, 1);
     }
 }

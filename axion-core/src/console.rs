@@ -7,13 +7,18 @@
 //! handlers here only write atomics; all logging and exit decisions happen on
 //! a normal thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_int;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+use axion_api::command::{
+    parse_command_args, CommandHandle, CommandHandler as PluginCommandHandler, CommandInvocation,
+    CommandRegistrar, CommandResult, CommandSource as PluginCommandSource, CommandStatus,
+};
 
 use crate::auth::sanitize_disconnect_reason;
 use crate::observability::LogLevel;
@@ -152,6 +157,7 @@ pub struct CommandContext<'a> {
     shared: &'a SharedState,
     source: &'a CommandSource,
     args: &'a str,
+    raw_input: &'a str,
     sink: &'a dyn CommandSink,
 }
 
@@ -162,6 +168,7 @@ impl<'a> CommandContext<'a> {
         shared: &'a SharedState,
         source: &'a CommandSource,
         args: &'a str,
+        raw_input: &'a str,
         sink: &'a dyn CommandSink,
     ) -> Self {
         Self {
@@ -169,6 +176,7 @@ impl<'a> CommandContext<'a> {
             shared,
             source,
             args,
+            raw_input,
             sink,
         }
     }
@@ -193,6 +201,11 @@ impl<'a> CommandContext<'a> {
         self.args
     }
 
+    /// Original command line, including any leading `/` and whitespace.
+    pub fn raw_input(&self) -> &'a str {
+        self.raw_input
+    }
+
     /// Sends a reply to the source.
     pub fn reply(&self, message: &str) {
         self.sink.reply(message);
@@ -206,18 +219,39 @@ impl<'a> CommandContext<'a> {
 
 type CommandHandler = Arc<dyn Fn(&CommandContext<'_>) -> CommandOutcome + Send + Sync>;
 
+#[derive(Clone)]
 struct CommandEntry {
     help: String,
     permission: String,
     handler: CommandHandler,
+    plugin_owner: Option<CommandHandle>,
 }
 
-/// Registry of built-in and embedder-provided commands.
+#[derive(Default)]
+struct CommandRegistry {
+    commands: BTreeMap<String, CommandEntry>,
+    owners: HashMap<CommandHandle, Vec<String>>,
+    next_owner: u64,
+}
+
+impl CommandRegistry {
+    fn next_owner(&mut self) -> CommandHandle {
+        loop {
+            self.next_owner = self.next_owner.wrapping_add(1);
+            if self.next_owner != 0 {
+                return CommandHandle::from_raw(self.next_owner);
+            }
+        }
+    }
+}
+
+/// Registry of built-in, embedder-provided and plugin commands.
 ///
 /// Names are case-insensitive, may be prefixed with `/` and are stored in
-/// sorted order so help output is stable.
+/// sorted order so help output is stable. Registration uses interior
+/// mutability so plugins can add commands while the server is running.
 pub struct CommandDispatcher {
-    commands: BTreeMap<String, CommandEntry>,
+    registry: Mutex<CommandRegistry>,
 }
 
 impl Default for CommandDispatcher {
@@ -229,8 +263,8 @@ impl Default for CommandDispatcher {
 impl CommandDispatcher {
     /// Creates a dispatcher with the built-in administration commands.
     pub fn new() -> Self {
-        let mut dispatcher = Self {
-            commands: BTreeMap::new(),
+        let dispatcher = Self {
+            registry: Mutex::new(CommandRegistry::default()),
         };
         dispatcher
             .register_permission(
@@ -246,9 +280,15 @@ impl CommandDispatcher {
                     } else if ctx
                         .dispatcher()
                         .visible_names(ctx.shared(), ctx.source())
-                        .contains(&normalize_name(args).as_str())
+                        .iter()
+                        .any(|name| name == &normalize_name(args))
                     {
-                        ctx.reply(ctx.dispatcher().help(args).unwrap_or("No help available"));
+                        ctx.reply(
+                            ctx.dispatcher()
+                                .help(args)
+                                .as_deref()
+                                .unwrap_or("No help available"),
+                        );
                     } else {
                         ctx.reply(&format!("No help for `{args}`"));
                     }
@@ -549,7 +589,7 @@ impl CommandDispatcher {
 
     /// Registers a command with an explicit permission node.
     pub fn register_permission<F>(
-        &mut self,
+        &self,
         name: impl Into<String>,
         help: impl Into<String>,
         permission: impl Into<String>,
@@ -562,15 +602,20 @@ impl CommandDispatcher {
         if name.is_empty() {
             return Err("command name must not be empty".to_owned());
         }
-        if self.commands.contains_key(&name) {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if registry.commands.contains_key(&name) {
             return Err(format!("command `{name}` is already registered"));
         }
-        self.commands.insert(
+        registry.commands.insert(
             name,
             CommandEntry {
                 help: help.into(),
                 permission: permission.into(),
                 handler: Arc::new(handler),
+                plugin_owner: None,
             },
         );
         Ok(())
@@ -581,7 +626,7 @@ impl CommandDispatcher {
     /// Handlers may be registered by embedders after construction. The name is
     /// normalised to lowercase and a leading `/` is ignored.
     pub fn register<F>(
-        &mut self,
+        &self,
         name: impl Into<String>,
         help: impl Into<String>,
         handler: F,
@@ -594,29 +639,149 @@ impl CommandDispatcher {
         self.register_permission(name, help, permission, handler)
     }
 
+    /// Registers a plugin command as `namespace:name` plus a short alias.
+    ///
+    /// The short alias is rejected when a built-in or another plugin already
+    /// owns that name, so plugins cannot shadow unnamespaced built-ins. The
+    /// returned handle removes both names via [`Self::unregister_plugin`].
+    pub fn register_plugin(
+        &self,
+        namespace: &str,
+        name: &str,
+        permission_node: &str,
+        handler: PluginCommandHandler,
+    ) -> Result<CommandHandle, String> {
+        let namespace = validate_command_part(namespace, "namespace")?;
+        let short_name = validate_command_part(name, "name")?;
+        let permission_node = permission_node.trim();
+        if permission_node.is_empty()
+            || permission_node.len() > 128
+            || permission_node.chars().any(char::is_whitespace)
+        {
+            return Err("permission node must be a non-empty whitespace-free string".to_owned());
+        }
+        let canonical = format!("{namespace}:{short_name}");
+        let help = format!("{canonical} - plugin command");
+
+        let wrapped: CommandHandler = Arc::new(move |ctx| {
+            let invocation = CommandInvocation {
+                source: match ctx.source() {
+                    CommandSource::Console => PluginCommandSource::Console,
+                    CommandSource::Player { player, name } => PluginCommandSource::Player {
+                        player: *player,
+                        name: name.clone(),
+                    },
+                },
+                args: parse_command_args(ctx.args()),
+                raw_input: ctx.raw_input().to_owned(),
+            };
+            let result: CommandResult = handler(&invocation);
+            match result.status {
+                CommandStatus::Handled => {
+                    if let Some(reply) = result.reply {
+                        ctx.reply(&reply);
+                    }
+                    CommandOutcome::handled()
+                }
+                CommandStatus::Unhandled => {
+                    if let Some(reply) = result.reply {
+                        ctx.reply(&reply);
+                    }
+                    CommandOutcome::unhandled()
+                }
+                CommandStatus::Error => {
+                    ctx.reply(result.reply.as_deref().unwrap_or("Plugin command failed"));
+                    ctx.shared()
+                        .log(0, "plugin command handler reported an error");
+                    CommandOutcome::handled()
+                }
+            }
+        });
+
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if registry.commands.contains_key(&canonical) {
+            return Err(format!("command `{canonical}` is already registered"));
+        }
+        if registry.commands.contains_key(&short_name) {
+            return Err(format!("command `{short_name}` is already registered"));
+        }
+        let handle = registry.next_owner();
+        for name in [canonical.as_str(), short_name.as_str()] {
+            registry.commands.insert(
+                name.to_owned(),
+                CommandEntry {
+                    help: help.clone(),
+                    permission: permission_node.to_owned(),
+                    handler: Arc::clone(&wrapped),
+                    plugin_owner: Some(handle),
+                },
+            );
+        }
+        registry.owners.insert(handle, vec![canonical, short_name]);
+        Ok(handle)
+    }
+
+    /// Removes every name registered with [`Self::register_plugin`].
+    pub fn unregister_plugin(&self, handle: CommandHandle) -> bool {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(names) = registry.owners.remove(&handle) else {
+            return false;
+        };
+        let mut removed = false;
+        for name in names {
+            if registry
+                .commands
+                .get(&name)
+                .is_some_and(|entry| entry.plugin_owner == Some(handle))
+            {
+                registry.commands.remove(&name);
+                removed = true;
+            }
+        }
+        removed
+    }
+
     /// Sorted command names.
-    pub fn names(&self) -> Vec<&str> {
-        self.commands.keys().map(String::as_str).collect()
+    pub fn names(&self) -> Vec<String> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .commands
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Sorted command names visible to `source`.
-    pub fn visible_names(&self, shared: &SharedState, source: &CommandSource) -> Vec<&str> {
-        self.commands
+    pub fn visible_names(&self, shared: &SharedState, source: &CommandSource) -> Vec<String> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .commands
             .iter()
             .filter(|(_, entry)| {
                 shared
                     .has_permission(source, &entry.permission)
                     .is_allowed()
             })
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| name.clone())
             .collect()
     }
 
     /// Help text for one command, if registered.
-    pub fn help(&self, name: &str) -> Option<&str> {
-        self.commands
+    pub fn help(&self, name: &str) -> Option<String> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .commands
             .get(&normalize_name(name))
-            .map(|entry| entry.help.as_str())
+            .map(|entry| entry.help.clone())
     }
 
     /// Executes a line using the default output destination for `source`.
@@ -654,8 +819,15 @@ impl CommandDispatcher {
             return CommandOutcome::unhandled();
         }
         let name = normalize_name(name);
-        let Some(entry) = self.commands.get(&name) else {
-            let context = CommandContext::new(self, shared, source, args, sink);
+        let entry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .commands
+            .get(&name)
+            .cloned();
+        let Some(entry) = entry else {
+            let context = CommandContext::new(self, shared, source, args, input, sink);
             context.reply(&format!(
                 "Unknown command `{name}`. Type `help` for available commands."
             ));
@@ -669,8 +841,10 @@ impl CommandDispatcher {
             );
             return CommandOutcome::unhandled();
         };
+        // The permission check happens before the handler can produce side
+        // effects, including for plugin-registered commands.
         let decision = shared.has_permission(source, &entry.permission);
-        let context = CommandContext::new(self, shared, source, args, sink);
+        let context = CommandContext::new(self, shared, source, args, input, sink);
         if !decision.is_allowed() {
             context.reply(&format!(
                 "You do not have permission to use `{name}`: {}",
@@ -690,6 +864,37 @@ impl CommandDispatcher {
         );
         outcome
     }
+}
+
+impl CommandRegistrar for CommandDispatcher {
+    fn register(
+        &self,
+        namespace: &str,
+        name: &str,
+        permission_node: &str,
+        handler: PluginCommandHandler,
+    ) -> Result<CommandHandle, String> {
+        self.register_plugin(namespace, name, permission_node, handler)
+    }
+
+    fn unregister(&self, handle: CommandHandle) -> bool {
+        self.unregister_plugin(handle)
+    }
+}
+
+/// Validates a plugin namespace or command name component.
+fn validate_command_part(value: &str, label: &str) -> Result<String, String> {
+    let value = normalize_name(value);
+    if value.is_empty() || value.len() > 64 {
+        return Err(format!("{label} must be 1..=64 characters"));
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return Err(format!("{label} may only contain [a-z0-9_.-]"));
+    }
+    Ok(value)
 }
 
 fn audit_command(
@@ -963,7 +1168,11 @@ mod tests {
     fn builtins_are_registered_and_help_lists_them() {
         let dispatcher = CommandDispatcher::new();
         assert_eq!(
-            dispatcher.names(),
+            dispatcher
+                .names()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             vec![
                 "backup", "deop", "health", "help", "kick", "list", "log", "op", "reload",
                 "restore", "say", "stop", "tps",
@@ -1057,7 +1266,11 @@ mod tests {
         assert_eq!(outcome, CommandOutcome::handled());
         assert!(sink.replies()[0].contains("TPS (target 20)"));
         assert_eq!(
-            dispatcher.visible_names(&shared, &source),
+            dispatcher
+                .visible_names(&shared, &source)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             vec!["health", "help", "list", "tps"]
         );
     }
@@ -1230,7 +1443,7 @@ mod tests {
 
     #[test]
     fn registrations_reject_duplicates_and_use_the_same_dispatcher() {
-        let mut dispatcher = CommandDispatcher::new();
+        let dispatcher = CommandDispatcher::new();
         assert_eq!(
             dispatcher.register("HELP", "duplicate", |_| CommandOutcome::handled()),
             Err("command `help` is already registered".to_owned())
@@ -1251,6 +1464,121 @@ mod tests {
         let outcome = dispatcher.execute_with_sink(&shared, "/PingPong", &source, &sink);
         assert_eq!(outcome, CommandOutcome::handled());
         assert_eq!(sink.replies(), vec!["pong".to_owned()]);
+    }
+
+    #[test]
+    fn plugin_commands_are_namespaced_and_permission_checked() {
+        let dispatcher = CommandDispatcher::new();
+        let shared = shared();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handler_seen = Arc::clone(&seen);
+        let handle = dispatcher
+            .register_plugin(
+                "demo",
+                "ping",
+                "axion.command.demo.ping",
+                Arc::new(move |invocation| {
+                    handler_seen.lock().unwrap().push(invocation.clone());
+                    CommandResult::handled_with("pong")
+                }),
+            )
+            .unwrap();
+        let names = dispatcher.names();
+        assert!(names.iter().any(|name| name == "demo:ping"));
+        assert!(names.iter().any(|name| name == "ping"));
+
+        let noop = || Arc::new(|_: &CommandInvocation| CommandResult::handled());
+        assert!(dispatcher
+            .register_plugin("demo", "ping", "axion.command.demo.ping", noop())
+            .is_err());
+        assert!(dispatcher
+            .register_plugin("", "empty-namespace", "axion.command.empty", noop())
+            .is_err());
+        assert!(dispatcher
+            .register_plugin("demo", "help", "axion.command.shadow", noop())
+            .is_err());
+
+        let sink = RecordingSink::new();
+        let console = CommandSource::Console;
+        let raw = "/demo:PING one \"two words\"";
+        assert_eq!(
+            dispatcher.execute_with_sink(&shared, raw, &console, &sink),
+            CommandOutcome::handled()
+        );
+        assert_eq!(sink.replies(), vec!["pong".to_owned()]);
+        let invocations = seen.lock().unwrap();
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(invocations[0].source, PluginCommandSource::Console);
+        assert_eq!(invocations[0].args, ["one", "two words"]);
+        assert_eq!(invocations[0].raw_input, raw);
+        drop(invocations);
+
+        seen.lock().unwrap().clear();
+        sink.clear_replies();
+        let guest = CommandSource::Player {
+            player: 99,
+            name: "Guest".to_owned(),
+        };
+        assert_eq!(
+            dispatcher.execute_with_sink(&shared, "/ping", &guest, &sink),
+            CommandOutcome::unhandled()
+        );
+        assert!(sink.replies()[0].contains("do not have permission"));
+        assert!(seen.lock().unwrap().is_empty());
+
+        assert!(dispatcher.unregister_plugin(handle));
+        let names = dispatcher.names();
+        assert!(!names.iter().any(|name| name == "demo:ping"));
+        assert!(!names.iter().any(|name| name == "ping"));
+        assert!(!dispatcher.unregister_plugin(handle));
+    }
+
+    #[test]
+    fn plugin_command_results_map_to_dispatcher_outcomes() {
+        let dispatcher = CommandDispatcher::new();
+        let shared = shared();
+        let sink = RecordingSink::new();
+        let source = CommandSource::Console;
+        dispatcher
+            .register_plugin(
+                "status",
+                "done",
+                "axion.command.status.done",
+                Arc::new(|_| CommandResult::handled_with("done")),
+            )
+            .unwrap();
+        dispatcher
+            .register_plugin(
+                "status",
+                "skip",
+                "axion.command.status.skip",
+                Arc::new(|_| CommandResult::unhandled()),
+            )
+            .unwrap();
+        dispatcher
+            .register_plugin(
+                "status",
+                "fail",
+                "axion.command.status.fail",
+                Arc::new(|_| CommandResult::error("boom")),
+            )
+            .unwrap();
+
+        assert_eq!(
+            dispatcher.execute_with_sink(&shared, "status:done", &source, &sink),
+            CommandOutcome::handled()
+        );
+        sink.clear_replies();
+        assert_eq!(
+            dispatcher.execute_with_sink(&shared, "status:skip", &source, &sink),
+            CommandOutcome::unhandled()
+        );
+        sink.clear_replies();
+        assert_eq!(
+            dispatcher.execute_with_sink(&shared, "status:fail", &source, &sink),
+            CommandOutcome::handled()
+        );
+        assert_eq!(sink.replies(), vec!["boom".to_owned()]);
     }
 
     #[test]

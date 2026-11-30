@@ -107,7 +107,7 @@ cargo run --release -p axion-server -- -c configs/offline.toml
 | `axion-core` | Server runtime, TCP state machine, tick loop, shared state, plugin managers |
 | `axion-server` | Thin binary and CLI |
 | `axion-tools` | Rust registry generator and end-to-end smoke test binaries |
-| `examples/hello-plugin` | Minimal `cdylib` using `export_plugin!` |
+| `examples/hello-plugin` | `cdylib` using `export_plugin!` and registering `/helloplugin` |
 | `examples/event-plugin` | `cdylib` using the C ABI host table to subscribe to an event |
 
 Supporting files:

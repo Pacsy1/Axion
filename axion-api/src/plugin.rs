@@ -1,5 +1,6 @@
 //! The native Rust plugin API: implement [`Plugin`] and use [`PluginContext`].
 
+use crate::command::CommandRegistrar;
 use crate::event::EventRegistry;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -162,6 +163,7 @@ pub struct PluginContext {
     events: Arc<EventRegistry>,
     services: Arc<dyn PluginServices>,
     data_dir: Option<PathBuf>,
+    commands: Option<Arc<dyn CommandRegistrar>>,
 }
 
 impl PluginContext {
@@ -171,6 +173,7 @@ impl PluginContext {
             events,
             services,
             data_dir: None,
+            commands: None,
         }
     }
 
@@ -187,7 +190,17 @@ impl PluginContext {
             events,
             services,
             data_dir: Some(data_dir),
+            commands: None,
         }
+    }
+
+    /// Attaches a host-provided command registrar.
+    ///
+    /// Native plugins receive this automatically from `PluginManager`;
+    /// `export_plugin!` resolves it through `get_api("axion.commands.v1")`.
+    pub fn with_commands(mut self, commands: Arc<dyn CommandRegistrar>) -> Self {
+        self.commands = Some(commands);
+        self
     }
 
     /// Returns this plugin's private data directory, when the host provided one.
@@ -198,6 +211,11 @@ impl PluginContext {
     /// Returns the event registry shared with the host.
     pub fn events(&self) -> &Arc<EventRegistry> {
         &self.events
+    }
+
+    /// Returns the host's command registrar, when plugin commands are available.
+    pub fn commands(&self) -> Option<&dyn CommandRegistrar> {
+        self.commands.as_deref()
     }
 
     /// Logs a message through the host's logging service.
