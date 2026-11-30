@@ -202,6 +202,12 @@ impl From<LifecycleError> for StartupError {
     }
 }
 
+/// Join handle and socket for one client task.
+struct ClientTaskHandle {
+    connection: Arc<Connection>,
+    handle: JoinHandle<()>,
+}
+
 /// An Axion server instance.
 pub struct Server {
     shared: Arc<SharedState>,
@@ -209,6 +215,7 @@ pub struct Server {
     metrics_handle: Option<JoinHandle<()>>,
     watchdog: Arc<Watchdog>,
     watchdog_handle: Option<JoinHandle<()>>,
+    client_handles: Vec<ClientTaskHandle>,
     tick_time_sum_ns: u128,
     tick_time_count: u64,
     tick_time_max_ns: u128,
@@ -225,6 +232,7 @@ impl Server {
             metrics_handle: None,
             watchdog: Arc::new(Watchdog::new()),
             watchdog_handle: None,
+            client_handles: Vec::new(),
             tick_time_sum_ns: 0,
             tick_time_count: 0,
             tick_time_max_ns: 0,
@@ -341,9 +349,14 @@ impl Server {
                         let client_shared = shared.clone();
                         let client_connection = connection.clone();
                         let client_watchdog = self.watchdog.clone();
-                        let _ = thread::Builder::new().name(name).spawn(move || {
+                        if let Ok(handle) = thread::Builder::new().name(name).spawn(move || {
                             handle_client(client_shared, client_connection, client_watchdog, permit)
-                        });
+                        }) {
+                            self.client_handles.push(ClientTaskHandle {
+                                connection: connection.clone(),
+                                handle,
+                            });
+                        }
                     }
                     Err(error) => {
                         shared.health().metrics().rejected_connections.increment();
@@ -352,6 +365,7 @@ impl Server {
                 }
             }
 
+            self.reap_client_tasks();
             self.watchdog.beat(TickPhase::Idle);
             self.poll_config_reload();
             let elapsed = last_tick.elapsed();
@@ -377,6 +391,12 @@ impl Server {
         if !cfg!(test) {
             force_exit_if_requested();
         }
+    }
+
+    /// Drops join handles for client threads that have already exited.
+    fn reap_client_tasks(&mut self) {
+        self.client_handles
+            .retain(|task| !task.handle.is_finished());
     }
 
     /// Applies safe configuration changes detected through mtime polling.
@@ -594,6 +614,42 @@ impl Server {
         // `stop()` emits EVENT_SERVER_STOPPING; completing the lifecycle emits
         // EVENT_SERVER_STOPPED exactly once, including on failed startups.
         let _ = self.shared.transition_lifecycle(LifecycleState::Stopped);
+
+        // Close every socket so client threads blocked in a read can observe
+        // the stop flag, then give them a bounded window to exit. Threads that
+        // are still running after five seconds are detached with a warning;
+        // Rust cannot forcibly terminate a thread that a plugin has blocked.
+        let client_shutdown_start = Instant::now();
+        for task in &self.client_handles {
+            task.connection.close();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self
+            .client_handles
+            .iter()
+            .any(|task| !task.handle.is_finished())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+            self.check_force_exit();
+        }
+        let mut unfinished = 0;
+        for task in self.client_handles.drain(..) {
+            if task.handle.is_finished() {
+                let _ = task.handle.join();
+            } else {
+                unfinished += 1;
+            }
+        }
+        if unfinished > 0 {
+            self.shared.log(
+                1,
+                &format!("{unfinished} client tasks did not stop within 5 seconds"),
+            );
+        }
+        self.shared
+            .record_timing("client-shutdown", client_shutdown_start.elapsed());
+
         if let Some(handle) = self.metrics_handle.take() {
             let _ = handle.join();
         }
@@ -1509,7 +1565,10 @@ fn disconnect(connection: &Connection, shared: &SharedState, reason: &str) {
         ),
         ClientState::Config => (packets::config::DISCONNECT, text(reason).to_bytes()),
         ClientState::Play => (packets::play::DISCONNECT, packets::play_disconnect(reason)),
-        ClientState::Status | ClientState::Handshake => return,
+        ClientState::Status | ClientState::Handshake => {
+            connection.close();
+            return;
+        }
     };
     if state == ClientState::Login {
         shared.send_protocol(connection, id, body);
@@ -1596,6 +1655,50 @@ mod tests {
         assert_eq!(shared.health().snapshot().health_line(), "ok");
         let _ = std::fs::remove_dir_all(&shared.config().data_root);
         shared.stop();
+    }
+
+    #[test]
+    fn shutdown_joins_client_tasks_after_closing_sockets() {
+        let mut config = ServerConfig::default();
+        config.data_root = unique_temp_path("client-shutdown");
+        config.port = 0;
+        let mut server = Server::new(config);
+        let shared = server.shared.clone();
+        shared
+            .transition_lifecycle(LifecycleState::Starting)
+            .unwrap();
+        shared
+            .transition_lifecycle(LifecycleState::Running)
+            .unwrap();
+
+        let (socket, peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:99".parse().unwrap(), 99).unwrap());
+        let task_shared = shared.clone();
+        let task_connection = connection.clone();
+        let handle = thread::Builder::new()
+            .name("axion-client-99".to_owned())
+            .spawn(move || {
+                // Mimic `handle_client`: a blocked read must be released by the
+                // shutdown socket close, then the stop flag ends the loop.
+                while task_shared.running() {
+                    match task_connection.read_packet() {
+                        Ok(ReadOutcome::Timeout) | Ok(ReadOutcome::Packet(..)) => {}
+                        _ => break,
+                    }
+                }
+            })
+            .unwrap();
+        server
+            .client_handles
+            .push(ClientTaskHandle { connection, handle });
+
+        let started = Instant::now();
+        server.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(server.client_handles.is_empty());
+        drop(peer);
+        let _ = std::fs::remove_dir_all(&shared.config().data_root);
     }
 
     #[test]

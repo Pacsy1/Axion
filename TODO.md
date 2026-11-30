@@ -51,7 +51,7 @@ MVP acceptance criteria: server starts, accepts clients, ticks at 20 TPS, and st
 - [x] Server lifecycle state machine: loading → starting → running → stopping → stopped with compare-and-swap transitions and `EVENT_SERVER_*` events; invalid transitions return `LifecycleError`.
 - [x] Startup diagnostics: bind (3), plugin (4) and data (5) failures return `StartupError` with actionable messages and stable exit codes (0 ok, 1 I/O, 2 config, 6 smoke codes reserved for their owners).
 - [x] Watchdog for stalled ticks and stuck client tasks. `tick-watchdog-ms` (default 1000, `0` disables) drives a dedicated `axion-watchdog` thread that samples the tick heartbeat's phase and reports stalls in logs, health and Prometheus metrics; per-client task heartbeats detect tasks blocked in plugin callbacks or socket writes.
-- [ ] Clean shutdown of client tasks and plugin callbacks. Criteria: no client/plugin thread remains 5 seconds after stop.
+- [x] Clean shutdown of client tasks and plugin callbacks. `shutdown()` closes every client socket, reaps finished task handles during the run loop, then joins all client threads within a five-second window and warns about stragglers; plugin tasks/subscriptions are cleared by `PluginManager::shutdown()` and callbacks run synchronously on the joining threads.
 - [ ] Backpressure and per-client write queues. Criteria: a slow client cannot block the tick loop or other clients.
 - [ ] Connection rate limiting and accept-loop fairness. Criteria: burst floods are rejected without starving normal accepts.
 - [x] Stable thread names for spawned runtime threads: `axion-main`, `axion-stdin`, `axion-console`, `axion-signals` and `axion-client-<id>`. Dedicated pools are still a follow-up.
