@@ -36,6 +36,13 @@
 //! - Handler dispatch order is priority first (lower runs earlier), then
 //!   registration order. Cancellation is visible to later handlers.
 //!
+//! The frozen event ids, packet kinds, field ids, `#[repr(C)]` payload layouts
+//! and dispatch/thread-affinity rules are reviewed in the repository-root
+//! `EVENT_CATALOGUE.md`. The dependency-free integration test
+//! `axion-api/tests/event_catalogue.rs` checks that every public `EVENT_*` and
+//! `PK_*` constant in this crate is documented there. Ids are append-only:
+//! retired ids are reserved and never reused.
+//!
 //! Raw-pointer conversions live only in [`util`] and are documented with
 //! `# Safety` sections.
 
