@@ -697,6 +697,7 @@ fn handle_client(
                 metrics.packets_in.increment();
                 metrics.bytes_in.add(1 + body.len() as u64);
                 let state = connection.state();
+                shared.debug_packet("C->S", &connection, state, id, &body);
                 let kind = inbound_kind(state, id);
                 let player = connection.player_handle();
                 watchdog.client_beat(connection.id, ClientTaskPhase::PluginEvent);

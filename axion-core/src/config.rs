@@ -142,6 +142,8 @@ pub struct ServerConfig {
     pub denylist_usernames: String,
     /// Whether privileged actions are appended to `logs/audit.jsonl`.
     pub audit_log: bool,
+    /// Whether to log decoded packet ids and bounded body hex in both directions.
+    pub debug_mode: bool,
 }
 
 impl Default for ServerConfig {
@@ -186,6 +188,7 @@ impl Default for ServerConfig {
             denylist_uuids: String::new(),
             denylist_usernames: String::new(),
             audit_log: true,
+            debug_mode: false,
         }
     }
 }
@@ -606,6 +609,10 @@ impl ServerConfig {
                     Ok(enabled) => config.audit_log = enabled,
                     Err(_) => errors.push(format!("server.toml:{line_number}: invalid audit-log")),
                 },
+                "debug-mode" => match value.parse() {
+                    Ok(enabled) => config.debug_mode = enabled,
+                    Err(_) => errors.push(format!("server.toml:{line_number}: invalid debug-mode")),
+                },
                 other => warnings.push(format!("server.toml:{line_number}: unknown key `{other}`")),
             }
         }
@@ -897,6 +904,7 @@ fn restart_required_changes(current: &ServerConfig, next: &ServerConfig) -> Vec<
             current.denylist_usernames != next.denylist_usernames,
         ),
         ("audit-log", current.audit_log != next.audit_log),
+        ("debug-mode", current.debug_mode != next.debug_mode),
     ] {
         if differs {
             changed.push(key);
@@ -1007,6 +1015,15 @@ mod tests {
         assert!(!config.audit_log);
         let errors = ServerConfig::parse_strict("audit-log = maybe\n").unwrap_err();
         assert!(errors.iter().any(|error| error.contains("audit-log")));
+    }
+
+    #[test]
+    fn parses_debug_mode_switch() {
+        let (config, warnings) = ServerConfig::parse("debug-mode = true\n");
+        assert!(warnings.is_empty());
+        assert!(config.debug_mode);
+        let errors = ServerConfig::parse_strict("debug-mode = maybe\n").unwrap_err();
+        assert!(errors.iter().any(|error| error.contains("debug-mode")));
     }
 
     #[test]

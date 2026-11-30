@@ -283,6 +283,8 @@ fn default_config_text() -> String {
     out.push_str("denylist-uuids = \"\"\n");
     out.push_str("denylist-usernames = \"\"\n");
     out.push_str("audit-log = true\n");
+    out.push_str("# Log decoded packet ids and bounded body hex in both directions.\n");
+    out.push_str("debug-mode = false\n");
     out
 }
 
@@ -319,6 +321,7 @@ mod tests {
             "metrics-port = 0",
             "metrics-token = \"\"",
             "audit-log = true",
+            "debug-mode = false",
         ] {
             assert!(text.contains(key), "missing `{key}`");
         }

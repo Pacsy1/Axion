@@ -979,7 +979,8 @@ fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Resu
              compression-threshold = {}\n\
              spawn-chunk-radius = 0\n\
              autosave-ticks = 0\n\
-             audit-log = false\n",
+             audit-log = false\n\
+             debug-mode = true\n",
             scenario.port, scenario.encryption, scenario.threshold
         ),
     )
@@ -1020,10 +1021,18 @@ fn run_scenario(binary: &Path, plugins: &[PathBuf], scenario: &Scenario) -> Resu
         "loaded plugin event-plugin".to_owned(),
         format!("event-plugin saw join: {}", scenario.username),
         format!("listening on 0.0.0.0:{}", scenario.port),
+        "direction=C->S".to_owned(),
+        "direction=S->C".to_owned(),
     ] {
         ensure(
             log.contains(&needle),
             format!("server log is missing `{needle}`:\n{log}"),
+        )?;
+    }
+    if scenario.encryption {
+        ensure(
+            log.contains("<redacted>"),
+            format!("encrypted scenario did not redact secrets:\n{log}"),
         )?;
     }
     println!("{} scenario OK", scenario.name);

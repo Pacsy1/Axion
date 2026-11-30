@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
@@ -37,6 +38,9 @@ use crate::ServerConfig;
 
 /// Maximum number of characters kept from one chat or system message.
 pub const MAX_CHAT_MESSAGE_LEN: usize = 256;
+
+/// Maximum number of body bytes rendered as hex by wire debug logging.
+const DEBUG_BODY_HEX_LIMIT: usize = 128;
 
 /// Removes control characters and legacy colour codes from chat text.
 ///
@@ -484,6 +488,21 @@ impl Connection {
     /// Current protocol state.
     pub fn state(&self) -> ClientState {
         *self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Compression threshold currently applied to outbound frames.
+    ///
+    /// A negative value means compression is disabled.
+    pub fn compression_threshold(&self) -> i32 {
+        self.compression_threshold.load(Ordering::Relaxed)
+    }
+
+    /// Whether encryption is active on this connection.
+    pub fn is_encrypted(&self) -> bool {
+        self.cipher
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
     }
 
     /// Changes the protocol state.
@@ -1010,9 +1029,14 @@ impl SharedState {
             .log_destination
             .terminal_fd()
             .is_some_and(|fd| config.color.enabled_on(fd));
+        let min_level = if config.debug_mode && config.log_level.as_u8() < LogLevel::Debug.as_u8() {
+            LogLevel::Debug
+        } else {
+            config.log_level
+        };
         let log_sink = Arc::new(
             LogSink::builder(writer)
-                .min_level(config.log_level)
+                .min_level(min_level)
                 .format(config.log_format)
                 .color(color)
                 .history_capacity(config.log_history)
@@ -1103,6 +1127,42 @@ impl SharedState {
     /// Last-good startup configuration; safe reloads never mutate it.
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// Whether per-packet wire debug logging is enabled.
+    pub fn debug_mode(&self) -> bool {
+        self.config.debug_mode
+    }
+
+    /// Logs one decoded packet when `debug-mode` is enabled.
+    pub(crate) fn debug_packet(
+        &self,
+        direction: &str,
+        connection: &Connection,
+        state: ClientState,
+        id: u32,
+        body: &[u8],
+    ) {
+        if !self.debug_mode() {
+            return;
+        }
+        // Encryption Begin carries the RSA public key and verify token in both
+        // directions, and the response carries the encrypted shared secret.
+        let redacted = state == ClientState::Login && id == packets::login::ENCRYPTION_BEGIN;
+        self.log_sink.debug(
+            "wire",
+            &format!(
+                "client={} direction={} state={:?} id=0x{:02x} body_len={} compressed={} encrypted={} body={}",
+                connection.id,
+                direction,
+                state,
+                id,
+                body.len(),
+                connection.compression_threshold() >= 0,
+                connection.is_encrypted(),
+                debug_body_hex(body, redacted),
+            ),
+        );
     }
 
     /// Path of the configuration file used for reloads, when known.
@@ -1531,6 +1591,7 @@ impl SharedState {
     /// Sends a packet to one connection.
     pub fn send(&self, connection: &Connection, id: u32, body: Vec<u8>) -> bool {
         let bytes = 1 + body.len();
+        self.debug_packet("S->C", connection, connection.state(), id, &body);
         match connection.send(self, id, body) {
             Ok(()) => {
                 let metrics = self.health.metrics();
@@ -1552,6 +1613,7 @@ impl SharedState {
     /// Sends a handshake-critical packet without plugin interception.
     pub fn send_protocol(&self, connection: &Connection, id: u32, body: Vec<u8>) -> bool {
         let bytes = 1 + body.len();
+        self.debug_packet("S->C", connection, connection.state(), id, &body);
         match connection.send_protocol(id, body) {
             Ok(()) => {
                 let metrics = self.health.metrics();
@@ -1718,6 +1780,24 @@ pub fn body_cursor(body: &[u8]) -> Cursor<'_> {
 /// Converts a decode error into a human-readable kick reason.
 pub fn decode_reason(error: DecodeError) -> String {
     format!("Invalid packet: {error}")
+}
+
+/// Renders a bounded body preview, or a redaction marker for secret packets.
+fn debug_body_hex(body: &[u8], redacted: bool) -> String {
+    if redacted {
+        return "<redacted>".to_owned();
+    }
+    let mut out = String::with_capacity(DEBUG_BODY_HEX_LIMIT * 2 + 3);
+    for byte in body.iter().take(DEBUG_BODY_HEX_LIMIT) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    if body.len() > DEBUG_BODY_HEX_LIMIT {
+        out.push_str("...");
+    }
+    if out.is_empty() {
+        out.push_str("<empty>");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2173,5 +2253,16 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(connection.is_closed());
         assert_eq!(connection.queued_outbound_bytes(), 0);
+    }
+
+    #[test]
+    fn debug_body_preview_bounds_hex_and_redacts_secrets() {
+        assert_eq!(debug_body_hex(&[], false), "<empty>");
+        assert_eq!(debug_body_hex(&[0x01, 0xab], false), "01ab");
+        assert_eq!(debug_body_hex(&[0xff], true), "<redacted>");
+        let long = vec![0x5a; DEBUG_BODY_HEX_LIMIT + 1];
+        let preview = debug_body_hex(&long, false);
+        assert!(preview.ends_with("..."));
+        assert_eq!(preview.len(), DEBUG_BODY_HEX_LIMIT * 2 + 3);
     }
 }
