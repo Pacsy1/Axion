@@ -454,6 +454,7 @@ pub struct Connection {
     view_position: RwLock<(i32, i32)>,
     position: RwLock<(f64, f64, f64, f32, f32)>,
     settings: RwLock<Option<ClientSettings>>,
+    pending_chunks: Mutex<VecDeque<(i32, i32)>>,
     write_queue: Mutex<WriteQueue>,
 }
 
@@ -483,6 +484,7 @@ impl Connection {
             view_position: RwLock::new((i32::MAX, i32::MAX)),
             position: RwLock::new((0.5, 64.0, 0.5, 0.0, 0.0)),
             settings: RwLock::new(None),
+            pending_chunks: Mutex::new(VecDeque::new()),
             write_queue: Mutex::new(WriteQueue::default()),
         })
     }
@@ -659,6 +661,24 @@ impl Connection {
             .view_position
             .write()
             .unwrap_or_else(|e| e.into_inner()) = (x, z);
+    }
+
+    /// Replaces the columns still waiting to be streamed to this client.
+    pub(crate) fn set_pending_chunks(&self, chunks: impl IntoIterator<Item = (i32, i32)>) {
+        *self
+            .pending_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = chunks.into_iter().collect();
+    }
+
+    /// Takes up to `limit` pending columns for the next chunk batch.
+    pub(crate) fn take_chunk_batch(&self, limit: usize) -> Vec<(i32, i32)> {
+        let mut pending = self
+            .pending_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = pending.len().min(limit);
+        pending.drain(..count).collect()
     }
 
     /// Tick of the last keep-alive response.

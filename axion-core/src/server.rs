@@ -1662,6 +1662,73 @@ fn restored_player(shared: &SharedState, connection: &Connection) -> Option<Play
     }
 }
 
+const CHUNK_SECTIONS: usize = 24;
+
+/// Encodes one flat 26.3 column with vanilla-typed heightmaps.
+fn generated_chunk_body(cx: i32, cz: i32) -> Result<Vec<u8>, String> {
+    let mut column = ChunkColumn::new(ChunkKey::new(Dimension::Overworld, cx, cz), 0);
+    for z in 0..16 {
+        for x in 0..16 {
+            let _ = column.heightmaps_mut().set(
+                x,
+                z,
+                OVERWORLD_SEA_LEVEL as i16,
+                OVERWORLD_SEA_LEVEL as i16,
+            );
+        }
+    }
+    column
+        .encode_map_chunk_body()
+        .map_err(|error| format!("could not encode chunk ({cx}, {cz}): {error}"))
+}
+
+/// Sends one complete `chunk_batch_start`/chunks/`chunk_batch_finished` run.
+fn send_chunk_batch(
+    shared: &SharedState,
+    connection: &Connection,
+    chunks: &[(i32, i32)],
+) -> Result<(), String> {
+    send(
+        shared,
+        connection,
+        packets::play::CHUNK_BATCH_START,
+        packets::play_chunk_batch_start(),
+    );
+    for &(cx, cz) in chunks {
+        let chunk = generated_chunk_body(cx, cz)?;
+        send(shared, connection, packets::play::MAP_CHUNK, chunk);
+        send(
+            shared,
+            connection,
+            packets::play::UPDATE_LIGHT,
+            play_update_light_body(cx, cz, CHUNK_SECTIONS),
+        );
+    }
+    send(
+        shared,
+        connection,
+        packets::play::CHUNK_BATCH_FINISHED,
+        packets::play_chunk_batch_finished(chunks.len() as i32),
+    );
+    Ok(())
+}
+
+/// Ordered columns around a chunk centre, nearest first and stable.
+fn view_chunks(centre_x: i32, centre_z: i32, radius: i32) -> Vec<(i32, i32)> {
+    let mut chunks = Vec::new();
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            chunks.push((centre_x + dx, centre_z + dz));
+        }
+    }
+    chunks.sort_by_key(|(cx, cz)| {
+        let dx = cx - centre_x;
+        let dz = cz - centre_z;
+        (dx.abs().max(dz.abs()), dx, dz)
+    });
+    chunks
+}
+
 fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), String> {
     let Some(profile) = connection.profile() else {
         return Err("login profile missing".to_owned());
@@ -1705,6 +1772,9 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     }
 
     let config = shared.config();
+    // The MVP only streams initially generated columns, so the distance
+    // advertised in Login must match the area this connection can fill.
+    let view_distance = config.view_distance.clamp(2, 32);
     send(
         shared,
         connection,
@@ -1713,7 +1783,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
             profile.entity_id,
             false,
             config.max_players as i32,
-            config.view_distance,
+            view_distance,
             config.simulation_distance,
             0,
             &dimension,
@@ -1780,57 +1850,31 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         packets::play_game_state_change(LEVEL_CHUNKS_LOAD_START, 0.0),
     );
 
-    let sections = 24;
-    let radius = config.spawn_chunk_radius.clamp(0, 8);
+    let radius = config.spawn_chunk_radius.clamp(0, view_distance);
     let (chunk_x, chunk_z) = ((position.0 as i32) >> 4, (position.2 as i32) >> 4);
-    send(
-        shared,
-        connection,
-        packets::play::CHUNK_BATCH_START,
-        packets::play_chunk_batch_start(),
-    );
-    let mut chunks = 0i32;
-    for cx in chunk_x - radius..=chunk_x + radius {
-        for cz in chunk_z - radius..=chunk_z + radius {
-            // Vanilla expects typed heightmaps in `map_chunk`; an empty
-            // heightmap array is a known source of client-side decode errors.
-            let mut column = ChunkColumn::new(ChunkKey::new(Dimension::Overworld, cx, cz), 0);
-            for z in 0..16 {
-                for x in 0..16 {
-                    let _ = column.heightmaps_mut().set(
-                        x,
-                        z,
-                        OVERWORLD_SEA_LEVEL as i16,
-                        OVERWORLD_SEA_LEVEL as i16,
-                    );
-                }
-            }
-            let chunk = column
-                .encode_map_chunk_body()
-                .map_err(|error| format!("could not encode chunk ({cx}, {cz}): {error}"))?;
-            send(shared, connection, packets::play::MAP_CHUNK, chunk);
-            send(
-                shared,
-                connection,
-                packets::play::UPDATE_LIGHT,
-                play_update_light_body(cx, cz, sections),
-            );
-            chunks += 1;
-        }
-    }
-    send(
-        shared,
-        connection,
-        packets::play::CHUNK_BATCH_FINISHED,
-        packets::play_chunk_batch_finished(chunks),
-    );
+    let mut ordered = view_chunks(chunk_x, chunk_z, view_distance);
+    let initial_count = (2 * radius + 1).pow(2) as usize;
+    let initial: Vec<_> = ordered.drain(..initial_count.min(ordered.len())).collect();
+    // Vanilla acknowledges each batch with its desired chunks-per-tick rate.
+    // Queue the rest so a real client can drain the full view distance
+    // instead of waiting forever on the loading screen.
+    connection.set_pending_chunks(ordered);
     connection.set_view_position(chunk_x, chunk_z);
+    // Vanilla establishes the client's chunk cache window before any columns
+    // arrive; otherwise the first batch can be discarded on a non-zero spawn.
+    send(
+        shared,
+        connection,
+        packets::play::UPDATE_VIEW_DISTANCE,
+        packets::play_update_view_distance(view_distance),
+    );
     send(
         shared,
         connection,
         packets::play::UPDATE_VIEW_POSITION,
         packets::play_update_view_position(chunk_x, chunk_z),
     );
+    send_chunk_batch(shared, connection, &initial)?;
 
     broadcast_player_info(shared);
     for other in shared.players() {
@@ -1970,6 +2014,28 @@ fn handle_play(
             }
             if !message.is_empty() {
                 shared.broadcast_chat(&profile.username, &message);
+            }
+        }
+        packets::play::CHUNK_BATCH_RECEIVED => {
+            let mut cursor = axion_protocol::Cursor::new(body);
+            let chunks_per_tick = cursor
+                .read_f32()
+                .map_err(|error| format!("invalid chunk batch acknowledgement: {error}"))?;
+            if cursor.remaining() != 0 {
+                return Err("invalid chunk batch acknowledgement".to_owned());
+            }
+            // Vanilla treats NaN as its minimum rate and clamps finite values
+            // to 0.01..=64 chunks per tick; a batch always sends at least one
+            // column so the client can acknowledge progress.
+            let chunks_per_tick = if chunks_per_tick.is_nan() {
+                0.01
+            } else {
+                chunks_per_tick.clamp(0.01, 64.0)
+            };
+            let batch_size = chunks_per_tick.max(1.0) as usize;
+            let batch = connection.take_chunk_batch(batch_size);
+            if !batch.is_empty() {
+                send_chunk_batch(shared, connection, &batch)?;
             }
         }
         packets::play::TICK_END | packets::play::PLAYER_LOADED => {}

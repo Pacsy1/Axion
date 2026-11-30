@@ -591,14 +591,28 @@ fn validate_play_handshake(client: &mut TestClient, name: &str) -> Result<(), St
     )?;
     expect_empty(&cursor, "game_state_change")?;
 
+    let body = client.expect(play::UPDATE_VIEW_DISTANCE)?;
+    let mut cursor = Cursor::new(&body);
+    ensure(
+        wire(cursor.read_varint())? == 8,
+        "unexpected advertised view distance",
+    )?;
+    expect_empty(&cursor, "update_view_distance")?;
+
+    let body = client.expect(play::UPDATE_VIEW_POSITION)?;
+    let mut cursor = Cursor::new(&body);
+    ensure(wire(cursor.read_varint())? == 0, "unexpected view chunk x")?;
+    ensure(wire(cursor.read_varint())? == 0, "unexpected view chunk z")?;
+    expect_empty(&cursor, "update_view_position")?;
+
     let body = client.expect(play::CHUNK_BATCH_START)?;
     ensure(body.is_empty(), "chunk_batch_start has a body")?;
 
     let body = client.expect(play::MAP_CHUNK)?;
-    validate_map_chunk(&body)?;
+    validate_map_chunk(&body, 0, 0)?;
 
     let body = client.expect(play::UPDATE_LIGHT)?;
-    validate_update_light(&body)?;
+    validate_update_light(&body, 0, 0)?;
 
     let body = client.expect(play::CHUNK_BATCH_FINISHED)?;
     let mut cursor = Cursor::new(&body);
@@ -608,21 +622,47 @@ fn validate_play_handshake(client: &mut TestClient, name: &str) -> Result<(), St
     )?;
     expect_empty(&cursor, "chunk_batch_finished")?;
 
-    let body = client.expect(play::UPDATE_VIEW_POSITION)?;
-    let mut cursor = Cursor::new(&body);
-    ensure(wire(cursor.read_varint())? == 0, "unexpected view chunk x")?;
-    ensure(wire(cursor.read_varint())? == 0, "unexpected view chunk z")?;
-    expect_empty(&cursor, "update_view_position")?;
-
     let body = client.expect(play::PLAYER_INFO)?;
     validate_player_info(&body, name)?;
+
+    // A vanilla client acknowledges the first batch and expects the server
+    // to keep filling its view distance. Without this the client stays on
+    // "Loading world..." forever even though play packets are flowing.
+    let mut ack = Writer::new();
+    ack.write_f32(8.0);
+    client.send(play::CHUNK_BATCH_RECEIVED, &ack.into_inner())?;
+    let body = client.expect(play::CHUNK_BATCH_START)?;
+    ensure(body.is_empty(), "streamed chunk_batch_start has a body")?;
+    let streamed_chunks = [
+        (-1, -1),
+        (-1, 0),
+        (-1, 1),
+        (0, -1),
+        (0, 1),
+        (1, -1),
+        (1, 0),
+        (1, 1),
+    ];
+    for &(chunk_x, chunk_z) in &streamed_chunks {
+        let body = client.expect(play::MAP_CHUNK)?;
+        validate_map_chunk(&body, chunk_x, chunk_z)?;
+        let body = client.expect(play::UPDATE_LIGHT)?;
+        validate_update_light(&body, chunk_x, chunk_z)?;
+    }
+    let body = client.expect(play::CHUNK_BATCH_FINISHED)?;
+    let mut cursor = Cursor::new(&body);
+    ensure(
+        wire(cursor.read_varint())? == 8,
+        "streamed chunk batch size is not 8",
+    )?;
+    expect_empty(&cursor, "streamed chunk_batch_finished")?;
     Ok(())
 }
 
-fn validate_map_chunk(body: &[u8]) -> Result<(), String> {
+fn validate_map_chunk(body: &[u8], expected_x: i32, expected_z: i32) -> Result<(), String> {
     let mut cursor = Cursor::new(body);
-    ensure(wire(cursor.read_i32())? == 0, "unexpected chunk x")?;
-    ensure(wire(cursor.read_i32())? == 0, "unexpected chunk z")?;
+    ensure(wire(cursor.read_i32())? == expected_x, "unexpected chunk x")?;
+    ensure(wire(cursor.read_i32())? == expected_z, "unexpected chunk z")?;
     ensure(
         wire(cursor.read_varint())? == 2,
         "map_chunk is missing typed heightmaps",
@@ -700,10 +740,16 @@ fn validate_map_chunk(body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_update_light(body: &[u8]) -> Result<(), String> {
+fn validate_update_light(body: &[u8], expected_x: i32, expected_z: i32) -> Result<(), String> {
     let mut cursor = Cursor::new(body);
-    ensure(wire(cursor.read_varint())? == 0, "unexpected light chunk x")?;
-    ensure(wire(cursor.read_varint())? == 0, "unexpected light chunk z")?;
+    ensure(
+        wire(cursor.read_varint())? == expected_x,
+        "unexpected light chunk x",
+    )?;
+    ensure(
+        wire(cursor.read_varint())? == expected_z,
+        "unexpected light chunk z",
+    )?;
     let sky_mask = read_light_bitset(&mut cursor, "sky light mask")?;
     let block_mask = read_light_bitset(&mut cursor, "block light mask")?;
     let empty_sky = read_light_bitset(&mut cursor, "empty sky light mask")?;

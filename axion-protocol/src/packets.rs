@@ -97,6 +97,8 @@ pub mod play {
     pub const POSITION: u32 = 0x49;
     /// Update view position.
     pub const UPDATE_VIEW_POSITION: u32 = 0x60;
+    /// Update view distance.
+    pub const UPDATE_VIEW_DISTANCE: u32 = 0x61;
     /// Spawn position.
     pub const SPAWN_POSITION: u32 = 0x63;
     /// Update health.
@@ -112,6 +114,8 @@ pub mod play {
 
     /// Serverbound accept teleportation.
     pub const TELEPORT_CONFIRM: u32 = 0x00;
+    /// Serverbound chunk batch acknowledgement with the client's target rate.
+    pub const CHUNK_BATCH_RECEIVED: u32 = 0x0b;
     /// Serverbound chat message.
     pub const CHAT_MESSAGE: u32 = 0x09;
     /// Serverbound client tick end.
@@ -400,6 +404,13 @@ pub const PACKET_ID_MAPPINGS: &[PacketIdMapping] = &[
     PacketIdMapping {
         state: "play",
         direction: "toClient",
+        name: "update_view_distance",
+        id: play::UPDATE_VIEW_DISTANCE,
+        constant: "play::UPDATE_VIEW_DISTANCE",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toClient",
         name: "spawn_position",
         id: play::SPAWN_POSITION,
         constant: "play::SPAWN_POSITION",
@@ -445,6 +456,13 @@ pub const PACKET_ID_MAPPINGS: &[PacketIdMapping] = &[
         name: "teleport_confirm",
         id: play::TELEPORT_CONFIRM,
         constant: "play::TELEPORT_CONFIRM",
+    },
+    PacketIdMapping {
+        state: "play",
+        direction: "toServer",
+        name: "chunk_batch_received",
+        id: play::CHUNK_BATCH_RECEIVED,
+        constant: "play::CHUNK_BATCH_RECEIVED",
     },
     PacketIdMapping {
         state: "play",
@@ -954,6 +972,13 @@ pub fn play_update_time(age: i64) -> Vec<u8> {
 pub fn play_update_view_position(cx: i32, cz: i32) -> Vec<u8> {
     let mut out = Writer::with_capacity(4);
     out.write_varint(cx).write_varint(cz);
+    out.into_inner()
+}
+
+/// Update view distance body.
+pub fn play_update_view_distance(view_distance: i32) -> Vec<u8> {
+    let mut out = Writer::with_capacity(2);
+    out.write_varint(view_distance);
     out.into_inner()
 }
 
