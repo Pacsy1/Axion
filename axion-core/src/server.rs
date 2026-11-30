@@ -8,6 +8,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use axion_api::{
@@ -26,6 +27,7 @@ use crate::console::{
     force_exit_if_requested, install_signal_handlers, spawn_console, spawn_signal_watcher,
     CommandSource,
 };
+use crate::metrics_endpoint;
 use crate::observability::HealthStatus;
 use crate::persistence::{
     prepare_data_paths as prepare_persistent_paths, record_from_connection, save_player,
@@ -184,6 +186,7 @@ impl From<LifecycleError> for StartupError {
 pub struct Server {
     shared: Arc<SharedState>,
     plugins: PluginManager,
+    metrics_handle: Option<JoinHandle<()>>,
     tick_time_sum_ns: u128,
     tick_time_count: u64,
     tick_time_max_ns: u128,
@@ -197,6 +200,7 @@ impl Server {
         Self {
             shared,
             plugins,
+            metrics_handle: None,
             tick_time_sum_ns: 0,
             tick_time_count: 0,
             tick_time_max_ns: 0,
@@ -262,6 +266,7 @@ impl Server {
             }
             spawn_signal_watcher(self.shared.clone());
         }
+        self.metrics_handle = metrics_endpoint::spawn(self.shared.clone());
         spawn_console(self.shared.clone());
         if let Err(error) = self.shared.transition_lifecycle(LifecycleState::Running) {
             return self.fail_startup(StartupError::from(error));
@@ -438,6 +443,7 @@ impl Server {
             "{prefix}_tick_time_ns_max {}",
             self.tick_time_max_ns
         );
+        self.shared.set_metrics_text(&metrics);
         if let Err(error) =
             atomic_write(&logs.join("health.txt"), snapshot.health_line().as_bytes())
         {
@@ -522,6 +528,9 @@ impl Server {
         // `stop()` emits EVENT_SERVER_STOPPING; completing the lifecycle emits
         // EVENT_SERVER_STOPPED exactly once, including on failed startups.
         let _ = self.shared.transition_lifecycle(LifecycleState::Stopped);
+        if let Some(handle) = self.metrics_handle.take() {
+            let _ = handle.join();
+        }
         self.plugins.shutdown();
         self.check_force_exit();
         self.shared.log(

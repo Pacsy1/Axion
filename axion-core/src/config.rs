@@ -112,6 +112,10 @@ pub struct ServerConfig {
     pub color: ColorMode,
     /// Prefix used for Prometheus-style metric names.
     pub metrics_prefix: String,
+    /// Loopback port for the metrics/health HTTP endpoint; `0` disables it.
+    pub metrics_port: u16,
+    /// Optional bearer token required by the metrics endpoint.
+    pub metrics_token: String,
     /// Sliding window for login attempts, in seconds.
     pub login_window_seconds: u64,
     /// Maximum login attempts per IP inside the sliding window.
@@ -164,6 +168,8 @@ impl Default for ServerConfig {
             log_keep: DEFAULT_LOG_KEEP,
             color: ColorMode::Auto,
             metrics_prefix: "axion".to_owned(),
+            metrics_port: 0,
+            metrics_token: String::new(),
             login_window_seconds: 60,
             login_max_attempts: 5,
             login_max_failures: 3,
@@ -311,6 +317,12 @@ impl ServerConfig {
             || self.metrics_prefix.chars().any(char::is_control)
         {
             errors.push("metrics-prefix must be 1..=64 printable characters".to_owned());
+        }
+        if self.metrics_token.len() > 256
+            || !self.metrics_token.is_ascii()
+            || self.metrics_token.chars().any(char::is_control)
+        {
+            errors.push("metrics-token must be at most 256 printable ASCII characters".to_owned());
         }
         if !(1..=86_400).contains(&self.login_window_seconds) {
             errors.push(format!(
@@ -517,6 +529,22 @@ impl ServerConfig {
                     None => errors.push(format!("server.toml:{line_number}: invalid color")),
                 },
                 "metrics-prefix" => config.metrics_prefix = value,
+                "metrics-port" => match value.parse::<u16>() {
+                    Ok(port) => config.metrics_port = port,
+                    Err(_) => {
+                        errors.push(format!("server.toml:{line_number}: invalid metrics-port"))
+                    }
+                },
+                "metrics-token" => {
+                    if value.len() > 256 || !value.is_ascii() || value.chars().any(char::is_control)
+                    {
+                        errors.push(format!(
+                            "server.toml:{line_number}: metrics-token must be 0..=256 printable ASCII characters"
+                        ));
+                    } else {
+                        config.metrics_token = value;
+                    }
+                }
                 "login-window-seconds" => match value.parse::<u64>() {
                     Ok(seconds) => config.login_window_seconds = seconds,
                     Err(_) => errors.push(format!(
@@ -805,6 +833,8 @@ fn restart_required_changes(current: &ServerConfig, next: &ServerConfig) -> Vec<
             "metrics-prefix",
             current.metrics_prefix != next.metrics_prefix,
         ),
+        ("metrics-port", current.metrics_port != next.metrics_port),
+        ("metrics-token", current.metrics_token != next.metrics_token),
         (
             "login-window-seconds",
             current.login_window_seconds != next.login_window_seconds,
@@ -868,6 +898,15 @@ mod tests {
         assert_eq!(config.motd, "Hello, world");
         assert_eq!(config.max_players, 4);
         assert_eq!(config.bind, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn parses_metrics_endpoint_options() {
+        let (config, warnings) =
+            ServerConfig::parse("metrics-port = 9090\nmetrics-token = \"local-token\"\n");
+        assert!(warnings.is_empty());
+        assert_eq!(config.metrics_port, 9090);
+        assert_eq!(config.metrics_token, "local-token");
     }
 
     #[test]
@@ -974,6 +1013,7 @@ mod tests {
             "config-version = 2\nport = 0\nview-distance = 33\nmax-players = 0\n\
              compression-threshold = -2\nspawn-chunk-radius = 9\nplugins-dir = ../escape\n\
              autosave-ticks = 19\nbackup-keep = 101\nlog-history = 10001\nmetrics-prefix = \"\"\n\
+             metrics-port = 70000\nmetrics-token = \"bad\u{1}token\"\n\
              login-window-seconds = 0\nlogin-max-attempts = 0\nlogin-max-failures = 0\n\
              login-backoff-seconds = 90000\nsecurity-max-tracked-ips = 0\nmax-connections-per-ip = 0\n\
              allowlist-uuids = nonsense\n",
@@ -990,6 +1030,8 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("backup-keep")));
         assert!(errors.iter().any(|e| e.contains("log-history")));
         assert!(errors.iter().any(|e| e.contains("metrics-prefix")));
+        assert!(errors.iter().any(|e| e.contains("metrics-port")));
+        assert!(errors.iter().any(|e| e.contains("metrics-token")));
         assert!(errors.iter().any(|e| e.contains("login-window-seconds")));
         assert!(errors.iter().any(|e| e.contains("login-max-attempts")));
         assert!(errors.iter().any(|e| e.contains("login-max-failures")));

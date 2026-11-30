@@ -16,6 +16,7 @@ pub const PROTOCOL_VERSION: i32 = axion_protocol::PROTOCOL_VERSION;
 pub mod auth;
 pub mod config;
 pub mod console;
+mod metrics_endpoint;
 pub mod observability;
 pub mod permissions;
 pub mod persistence;

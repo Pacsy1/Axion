@@ -488,8 +488,8 @@ Baseline: the original `SharedState::log` was an unconditional `println!` with h
 
 **Follow-up / P1–P2:**
 
-- [ ] **P1.1 Metrics endpoint.** Loopback-only `TcpListener` on a named `axion-metrics` thread serving `/metrics` and `/health` from the same in-memory values; bounded request line, 1 MiB response cap, optional token from config; no HTTP framework.
-  - **AC:** `/metrics` matches `metrics.txt`; oversized/malformed requests close without panic; a non-loopback bind requires explicit opt-in.
+- [x] **P1.1 Metrics endpoint.** `metrics-port = 0` disables by default; a nonzero port binds `127.0.0.1` on a named `axion-metrics` thread serving `/metrics` and `/health` from the same in-memory snapshot published to `metrics.txt`. Requests are capped at 8 KiB per line / 16 KiB total, responses at 1 MiB, requests are GET-only with one request per connection, and `metrics-token` enables constant-time bearer or `X-Axion-Token` authentication. Non-loopback binds are not supported, so no opt-in is needed.
+  - **AC:** tests verify shared text is served, health reflects the live snapshot, wrong tokens/methods/paths are rejected, oversized requests return 431, and oversized responses are truncated; the endpoint joins on shutdown.
 - [ ] **P1.2 Profiling hooks.** Optional per-phase tick timers (events, plugins, keep-alive, broadcast) exported as extra metrics and as sampled spans for plugins; disabled by default via `profile = true`.
   - **AC:** recorded phase times sum to no more than wall tick time; enabling profiling does not change gameplay behaviour; overhead stays below 1% when enabled and is zero when off.
 

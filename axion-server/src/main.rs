@@ -261,6 +261,8 @@ fn default_config_text() -> String {
     out.push_str("log-keep = 3\n");
     out.push_str("color = auto\n");
     out.push_str("metrics-prefix = axion\n");
+    out.push_str("metrics-port = 0\n");
+    out.push_str("metrics-token = \"\"\n");
     out.push_str("login-window-seconds = 60\n");
     out.push_str("login-max-attempts = 5\n");
     out.push_str("login-max-failures = 3\n");
@@ -304,6 +306,8 @@ mod tests {
             "log-keep = 3",
             "color = auto",
             "metrics-prefix = axion",
+            "metrics-port = 0",
+            "metrics-token = \"\"",
             "audit-log = true",
         ] {
             assert!(text.contains(key), "missing `{key}`");

@@ -620,6 +620,7 @@ pub struct SharedState {
     log_sink: Arc<LogSink>,
     log_file_writer: Option<Arc<RotatingFileWriter>>,
     health: Arc<HealthMonitor>,
+    metrics_text: RwLock<String>,
     login_throttle: Mutex<LoginThrottle>,
     connection_limiter: ConnectionLimiter,
     identity_gate: IdentityGate,
@@ -673,6 +674,7 @@ impl SharedState {
             log_sink.warn("logs", &warning);
         }
         let health = Arc::new(HealthMonitor::new());
+        let initial_metrics = health.snapshot().prometheus(&config.metrics_prefix);
         let login_throttle = Mutex::new(LoginThrottle::new(
             Duration::from_secs(config.login_window_seconds),
             config.login_max_attempts,
@@ -727,6 +729,7 @@ impl SharedState {
             log_sink,
             log_file_writer,
             health,
+            metrics_text: RwLock::new(initial_metrics),
             login_throttle,
             connection_limiter,
             identity_gate,
@@ -878,6 +881,22 @@ impl SharedState {
     /// Shared health monitor and metrics.
     pub fn health(&self) -> &Arc<HealthMonitor> {
         &self.health
+    }
+
+    /// Most recent Prometheus text shared with the loopback endpoint.
+    pub fn metrics_text(&self) -> String {
+        self.metrics_text
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Publishes the same metrics text written to `logs/metrics.txt`.
+    pub fn set_metrics_text(&self, text: &str) {
+        *self
+            .metrics_text
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = text.to_owned();
     }
 
     /// Per-IP login throttle.
