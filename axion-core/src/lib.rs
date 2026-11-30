@@ -27,6 +27,8 @@ pub mod plugins;
 pub mod security;
 pub mod server;
 pub mod state;
+/// Startup and shutdown phase timing summaries.
+pub mod timing;
 pub mod world;
 
 pub use config::{atomic_write, ReloadReport, ReloadableConfig, ServerConfig};
@@ -56,6 +58,7 @@ pub use server::{
 pub use state::{
     ClientState, Connection, Lifecycle, LifecycleError, LifecycleState, PlayerProfile, SharedState,
 };
+pub use timing::TimingSummary;
 
 #[cfg(test)]
 mod tests {

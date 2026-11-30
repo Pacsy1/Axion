@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axion_core::observability::{HealthMonitor, LogSink};
 use axion_core::{
@@ -31,10 +31,15 @@ fn run() -> ExitCode {
         Err(action) => return action,
     };
 
+    let config_start = Instant::now();
     let (mut config, warnings) = match load_config(&options.config) {
         Ok(config) => config,
-        Err(exit_code) => return exit_code,
+        Err(exit_code) => {
+            eprintln!("timing: config={}ms", config_start.elapsed().as_millis());
+            return exit_code;
+        }
     };
+    let config_elapsed = config_start.elapsed();
     if !options.config.exists() {
         if let Err(error) = write_default_config(&options.config) {
             eprintln!(
@@ -53,6 +58,7 @@ fn run() -> ExitCode {
 
     let hook_config = config.clone();
     let mut server = Server::new(config);
+    server.shared().record_timing("config", config_elapsed);
     server.shared().set_config_path(&options.config);
     install_crash_hook(
         &hook_config,

@@ -30,6 +30,7 @@ use crate::observability::{
 use crate::permissions::{AuditEntry, AuditLog, PermissionDecision, PermissionState};
 use crate::persistence::{recover_corrupt_files, BackupStore};
 use crate::security::{ConnectionLimiter, IdentityGate, LoginThrottle, ThrottleDecision};
+use crate::timing::TimingSummary;
 use crate::ServerConfig;
 
 /// Protocol state of one connection.
@@ -621,6 +622,7 @@ pub struct SharedState {
     log_file_writer: Option<Arc<RotatingFileWriter>>,
     health: Arc<HealthMonitor>,
     metrics_text: RwLock<String>,
+    timing: Mutex<TimingSummary>,
     login_throttle: Mutex<LoginThrottle>,
     connection_limiter: ConnectionLimiter,
     identity_gate: IdentityGate,
@@ -730,6 +732,7 @@ impl SharedState {
             log_file_writer,
             health,
             metrics_text: RwLock::new(initial_metrics),
+            timing: Mutex::new(TimingSummary::default()),
             login_throttle,
             connection_limiter,
             identity_gate,
@@ -897,6 +900,22 @@ impl SharedState {
             .metrics_text
             .write()
             .unwrap_or_else(|error| error.into_inner()) = text.to_owned();
+    }
+
+    /// Records one startup or shutdown phase duration.
+    pub fn record_timing(&self, phase: &'static str, duration: Duration) {
+        self.timing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .record(phase, duration);
+    }
+
+    /// Snapshot of all recorded phase durations.
+    pub fn timing_summary(&self) -> TimingSummary {
+        self.timing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Per-IP login throttle.

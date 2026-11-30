@@ -234,11 +234,20 @@ impl Server {
             ),
         );
 
+        let data_start = Instant::now();
         if let Err(error) = prepare_persistent_paths(&self.shared.config()) {
+            self.shared.record_timing("data", data_start.elapsed());
             let root = self.shared.config().data_root.clone();
             return self.fail_startup(StartupError::data(&root, "prepare", &error));
         }
+        self.shared.record_timing("data", data_start.elapsed());
+        let registry_start = Instant::now();
+        let _ = registries();
+        self.shared
+            .record_timing("registries", registry_start.elapsed());
+        let plugin_start = Instant::now();
         let plugin_errors = self.plugins.load_dir(&self.shared.config().plugins_dir);
+        self.shared.record_timing("plugins", plugin_start.elapsed());
         if !plugin_errors.is_empty() {
             for error in &plugin_errors {
                 self.shared.health().metrics().plugin_failures.increment();
@@ -247,13 +256,19 @@ impl Server {
             return self.fail_startup(StartupError::plugin(&plugin_errors));
         }
 
+        let bind_start = Instant::now();
         let listener = match TcpListener::bind(address) {
             Ok(listener) => listener,
-            Err(error) => return self.fail_startup(StartupError::bind(address, &error)),
+            Err(error) => {
+                self.shared.record_timing("bind", bind_start.elapsed());
+                return self.fail_startup(StartupError::bind(address, &error));
+            }
         };
         if let Err(error) = listener.set_nonblocking(true) {
+            self.shared.record_timing("bind", bind_start.elapsed());
             return self.fail_startup(StartupError::bind(address, &error));
         }
+        self.shared.record_timing("bind", bind_start.elapsed());
         self.shared.log(2, &format!("listening on {address}"));
 
         // Unit-test builds do not install process-wide signal handlers: the
@@ -273,6 +288,7 @@ impl Server {
         }
 
         let mut last_tick = Instant::now();
+        let mut first_tick_recorded = false;
         while self.shared.running() {
             self.check_force_exit();
             while let Ok((stream, addr)) = listener.accept() {
@@ -310,7 +326,13 @@ impl Server {
             let elapsed = last_tick.elapsed();
             if elapsed >= TICK_DURATION {
                 last_tick = Instant::now();
+                let tick_start = Instant::now();
                 self.tick(elapsed.as_nanos() as u64);
+                if !first_tick_recorded {
+                    self.shared
+                        .record_timing("first-tick", tick_start.elapsed());
+                    first_tick_recorded = true;
+                }
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -521,17 +543,23 @@ impl Server {
         if self.shared.config().save_on_stop {
             self.autosave("shutdown");
         }
+        let disconnect_start = Instant::now();
         for connection in self.shared.players() {
             disconnect(&connection, &self.shared, "Server stopping");
             self.check_force_exit();
         }
+        self.shared
+            .record_timing("disconnect", disconnect_start.elapsed());
         // `stop()` emits EVENT_SERVER_STOPPING; completing the lifecycle emits
         // EVENT_SERVER_STOPPED exactly once, including on failed startups.
         let _ = self.shared.transition_lifecycle(LifecycleState::Stopped);
         if let Some(handle) = self.metrics_handle.take() {
             let _ = handle.join();
         }
+        let plugin_shutdown_start = Instant::now();
         self.plugins.shutdown();
+        self.shared
+            .record_timing("plugin-shutdown", plugin_shutdown_start.elapsed());
         self.check_force_exit();
         self.shared.log(
             2,
@@ -541,6 +569,10 @@ impl Server {
                 crate::GAME_VERSION,
                 crate::PROTOCOL_VERSION
             ),
+        );
+        self.shared.log(
+            2,
+            &format!("timing: {}", self.shared.timing_summary().line()),
         );
     }
 }
@@ -1316,6 +1348,37 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_summary_logs_recorded_phases() {
+        let root = unique_temp_path("timing-shutdown");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = ServerConfig::default();
+        config.data_root = root.clone();
+        config.audit_log = false;
+        config.autosave_ticks = 0;
+        config.save_on_stop = false;
+        config.backup_keep = 0;
+        let mut server = Server::new(config);
+        server
+            .shared()
+            .record_timing("config", Duration::from_millis(1));
+        server.shutdown();
+
+        let summary = server.shared().timing_summary();
+        assert_eq!(summary.millis("config"), Some(1));
+        assert!(summary.millis("disconnect").is_some());
+        assert!(summary.millis("plugin-shutdown").is_some());
+        let history = server.shared().log_sink().history().snapshot();
+        assert!(
+            history.iter().any(|line| {
+                line.message.contains("timing: config=") && line.message.contains("disconnect=")
+            }),
+            "timing line missing from {history:?}"
+        );
+        drop(server);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn startup_exit_codes_are_stable() {
         assert_eq!(EXIT_OK, 0);
         assert_eq!(EXIT_IO, 1);
@@ -1425,6 +1488,22 @@ mod tests {
 
         let error = server.run().unwrap_err();
         assert_eq!(error.code, EXIT_BIND);
+        let summary = shared.timing_summary();
+        for phase in [
+            "data",
+            "registries",
+            "plugins",
+            "bind",
+            "disconnect",
+            "plugin-shutdown",
+        ] {
+            assert!(
+                summary.millis(phase).is_some(),
+                "missing timing phase {phase}: {}",
+                summary.line()
+            );
+        }
+        assert!(summary.line().starts_with("data="));
         assert_eq!(shared.lifecycle_state(), LifecycleState::Stopped);
         assert!(!shared.running());
         assert_eq!(
