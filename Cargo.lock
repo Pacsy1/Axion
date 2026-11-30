@@ -55,6 +55,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "axion-vanilla"
+version = "0.1.0"
+dependencies = [
+ "axion-data",
+]
+
+[[package]]
 name = "axion-worldgen"
 version = "0.1.0"
 dependencies = [
