@@ -178,9 +178,10 @@ fn install_crash_hook(config: &ServerConfig, sink: &Arc<LogSink>, health: &Arc<H
         );
         let _ = writeln!(
             report,
-            "os={} arch={} rust-version={}",
+            "os={} arch={} rustc={} rust-version={}",
             std::env::consts::OS,
             std::env::consts::ARCH,
+            env!("AXION_RUSTC_VERSION"),
             env!("CARGO_PKG_RUST_VERSION")
         );
         let _ = writeln!(
@@ -373,6 +374,98 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(config.config_version, 1);
         assert_eq!(config.compression_threshold, 256);
+    }
+
+    #[test]
+    fn induced_panic_writes_a_complete_redacted_report() {
+        use axion_core::observability::MemoryWriter;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("axion-crash-report-{}-{nonce}", std::process::id()));
+        let config = ServerConfig {
+            data_root: root.clone(),
+            audit_log: false,
+            ..ServerConfig::default()
+        };
+        let sink = Arc::new(LogSink::new(MemoryWriter::default()));
+        sink.info(
+            "auth",
+            "token=supersecret url=https://sessionserver.mojang.com/session/minecraft/hasJoined?name=Alex",
+        );
+        let health = Arc::new(HealthMonitor::new());
+
+        let original_hook = std::panic::take_hook();
+        install_crash_hook(&config, &sink, &health);
+        let result = std::panic::catch_unwind(|| panic!("induced crash report test"));
+        std::panic::set_hook(original_hook);
+        assert!(result.is_err());
+
+        let logs = root.join("logs");
+        let reports = std::fs::read_dir(&logs)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("crash-") && name.ends_with(".txt"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1, "expected exactly one crash report");
+        let report = std::fs::read_to_string(&reports[0]).unwrap();
+
+        assert!(report.starts_with("Axion "));
+        assert!(report.contains(&format!("protocol {PROTOCOL_VERSION}")));
+        assert!(report.contains(&format!("rustc={}", env!("AXION_RUSTC_VERSION"))));
+        assert!(report.contains("rust-version="));
+        assert!(report.contains("os=") && report.contains("arch="));
+        assert!(report.contains("tick=") && report.contains("players="));
+        assert!(report.contains("uptime-ms=") && report.contains("status="));
+        assert!(report.contains("induced crash report test"));
+        assert!(report.contains("--- recent log records ---"));
+        assert!(report.contains("token=<redacted>"));
+        assert!(report.contains("hasJoined?<redacted>"));
+        assert!(!report.contains("supersecret"));
+        assert!(!report.contains("name=Alex"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn crash_report_write_failure_does_not_panic_recursively() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "axion-crash-write-failure-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("logs"), b"not a directory").unwrap();
+        let config = ServerConfig {
+            data_root: root.clone(),
+            audit_log: false,
+            ..ServerConfig::default()
+        };
+        let sink = Arc::new(LogSink::new(
+            axion_core::observability::MemoryWriter::default(),
+        ));
+        let health = Arc::new(HealthMonitor::new());
+
+        let original_hook = std::panic::take_hook();
+        install_crash_hook(&config, &sink, &health);
+        let result = std::panic::catch_unwind(|| panic!("write failure test"));
+        std::panic::set_hook(original_hook);
+        assert!(result.is_err());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
