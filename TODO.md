@@ -83,13 +83,13 @@ Acceptance criteria for this section:
 - [x] Verify every packet id against 26.3 protocol JSON after each upstream release. `packet_ids` reads `data/26.3/protocol.json` and validates all 49 mappings in `PACKET_ID_MAPPINGS`; it runs in the standard validation command set and fails on renamed, renumbered or missing ids.
 - [ ] Full serverbound packet dispatcher for all play-state packets.
 - [ ] Clientbound packet builders for chunks, entities, effects, sounds, particles.
-- [ ] Keepalive packets and timeout handling.
-- [ ] Configuration phase packet handling (registry ack, finish config).
+- [x] Keepalive packets and timeout handling (play-state ping/tick scheduling, id-matched acks, and the 600-tick idle timeout are covered by server tests).
+- [x] Configuration phase packet handling (registry ack, finish config). Login Acknowledged, flags, known-packs selection, the registry/tags burst, settings, brand and benign config packets are decoded centrally; the encrypted+compressed integration test reaches play.
 - [ ] Resource pack send/ack flow.
 - [ ] Transfer/reconnect packet support.
-- [ ] Frame decoder fuzz tests.
-- [ ] Per-state packet allowlist enforced centrally.
-- [ ] Protocol version rejection with friendly disconnect message.
+- [x] Frame decoder fuzz tests (deterministic malformed-frame corpus covers oversized lengths, truncated VarInts, and compression-header failures).
+- [ ] Per-state packet allowlist enforced centrally (state-aware dispatch exists; unknown play packets are still logged and ignored rather than rejected).
+- [x] Protocol version rejection with friendly disconnect message (bounded single-line reason asserted by the protocol-rejection smoke scenario).
 - [ ] IPv6 bind support and dual-stack configuration.
 
 ---
@@ -120,7 +120,7 @@ Acceptance criteria for this section:
 - [x] Per-IP login throttle and failed-auth backoff, wired at Login Start with bounded kick messages and success reset (`LoginThrottle`; sliding-window expiry, fixed backoff, bounded deterministic cleanup).
 - [x] Maximum simultaneous connections per IP, enforced at accept with an RAII `ConnectionPermit` held for the client thread lifetime (`ConnectionLimiter`).
 - [x] Allowlist/denylist by UUID and username, enforced before Login Success using the verified UUID in online mode and `OfflinePlayer:<name>` in offline mode (`IdentityGate`).
-- [ ] Operator permission storage with secure file permissions.
+- [x] Operator permission storage with secure file permissions (versioned `ops.json`, `0600` writes, UUID/level validation, `.bak` recovery, and permission-graph integration are tested).
 - [x] Disconnect reason sanitization.
 - [x] Log redaction for tokens, secrets, and auth URLs.
 
