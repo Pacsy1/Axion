@@ -2078,6 +2078,46 @@ mod tests {
         (server, peer)
     }
 
+    fn next_outbound_frame(peer: &mut TcpStream, decoder: &mut FrameDecoder) -> (u32, Vec<u8>) {
+        let mut buffer = [0u8; 512];
+        loop {
+            if let Some(frame) = decoder.next_frame().unwrap() {
+                return frame;
+            }
+            let count = peer.read(&mut buffer).unwrap();
+            assert!(count > 0, "no outbound frame received");
+            decoder.push(&buffer[..count]);
+        }
+    }
+
+    fn movement_body(x: f64, y: f64, z: f64, flags: u8) -> Vec<u8> {
+        let mut out = Writer::new();
+        out.write_f64(x).write_f64(y).write_f64(z).write_u8(flags);
+        out.into_inner()
+    }
+
+    fn movement_look_body(x: f64, y: f64, z: f64, yaw: f32, pitch: f32, flags: u8) -> Vec<u8> {
+        let mut out = Writer::new();
+        out.write_f64(x)
+            .write_f64(y)
+            .write_f64(z)
+            .write_f32(yaw)
+            .write_f32(pitch)
+            .write_u8(flags);
+        out.into_inner()
+    }
+
+    fn teleport_confirm_body(id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Vec<u8> {
+        let mut out = Writer::new();
+        out.write_varint(id)
+            .write_f64(x)
+            .write_f64(y)
+            .write_f64(z)
+            .write_f32(yaw)
+            .write_f32(pitch);
+        out.into_inner()
+    }
+
     fn settings_body() -> Vec<u8> {
         let mut out = Writer::new();
         out.write_string("en_us")
@@ -2575,12 +2615,49 @@ mod tests {
         assert!(connection.confirm_teleport(id));
         assert!(!connection.confirm_teleport(id));
         connection.close();
+
+        let shared = SharedState::new(ServerConfig::default());
+        let (socket, mut peer) = tcp_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:33".parse().unwrap(), 33).unwrap());
+        connection.set_state(ClientState::Play);
+        connection.set_position(0.5, 64.0, 0.5, 0.0, 0.0);
+        let pending = connection.issue_teleport();
+        let stale = pending.wrapping_add(2);
+        let body = teleport_confirm_body(stale, 6.0, 64.0, 7.0, 0.0, 0.0);
+        let mut decoder = FrameDecoder::new(MAX_FRAME_LEN);
+
+        assert!(
+            handle_packet(&shared, &connection, packets::play::TELEPORT_CONFIRM, &body).is_ok()
+        );
+        assert_eq!(connection.position(), (0.5, 64.0, 0.5, 0.0, 0.0));
+        connection.flush_outbound().unwrap();
+
+        let frame = next_outbound_frame(&mut peer, &mut decoder);
+        assert_eq!(frame.0, packets::play::POSITION);
+        let fresh = axion_protocol::Cursor::new(&frame.1).read_varint().unwrap();
+        assert_ne!(fresh, pending);
+        assert_ne!(fresh, stale);
+        assert!(!connection.confirm_teleport(stale));
+        assert!(connection.confirm_teleport(fresh));
+        assert!(!connection.confirm_teleport(fresh));
+        shared.remove_player(connection.id);
+        connection.close();
     }
 
     #[test]
     fn movement_validation_normalizes_and_bounds_updates() {
+        let shared = SharedState::new(ServerConfig::default());
         let (socket, _peer) = tcp_pair();
-        let connection = Connection::new(socket, "127.0.0.1:31".parse().unwrap(), 31).unwrap();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:31".parse().unwrap(), 31).unwrap());
+        connection.set_profile(crate::state::PlayerProfile {
+            username: "Alex".to_owned(),
+            uuid: [31; 16],
+            entity_id: 31,
+        });
+        connection.set_state(ClientState::Play);
         connection.set_position(0.0, 64.0, 0.0, 0.0, 0.0);
 
         let (x, y, z, yaw, pitch) =
@@ -2591,6 +2668,33 @@ mod tests {
         assert!(validated_position(&connection, f64::NAN, 64.0, 0.0, 0.0, 0.0).is_err());
         assert!(validated_position(&connection, f64::INFINITY, 64.0, 0.0, 0.0, 0.0).is_err());
         assert!(validated_position(&connection, 1000.0, 64.0, 0.0, 0.0, 0.0).is_err());
+
+        let plain = movement_body(1.0, 64.0, 2.0, 0);
+        assert!(handle_packet(&shared, &connection, packets::play::POSITION_IN, &plain).is_ok());
+        assert_eq!(connection.position(), (1.0, 64.0, 2.0, 0.0, 0.0));
+        let mut truncated = plain.clone();
+        truncated.pop();
+        assert!(
+            handle_packet(&shared, &connection, packets::play::POSITION_IN, &truncated).is_err()
+        );
+        assert_eq!(connection.position(), (1.0, 64.0, 2.0, 0.0, 0.0));
+
+        let look = movement_look_body(2.0, 64.0, 3.0, 370.0, 100.0, 0);
+        assert!(
+            handle_packet(&shared, &connection, packets::play::POSITION_LOOK_IN, &look).is_ok()
+        );
+        let expected = (2.0, 64.0, 3.0, normalize_yaw(370.0), 90.0);
+        assert_eq!(connection.position(), expected);
+        let mut truncated = look;
+        truncated.pop();
+        assert!(handle_packet(
+            &shared,
+            &connection,
+            packets::play::POSITION_LOOK_IN,
+            &truncated
+        )
+        .is_err());
+        assert_eq!(connection.position(), expected);
         connection.close();
     }
 
@@ -2601,25 +2705,34 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let connection =
             Arc::new(Connection::new(socket, "127.0.0.1:32".parse().unwrap(), 32).unwrap());
+        connection.set_profile(crate::state::PlayerProfile {
+            username: "Steve".to_owned(),
+            uuid: [32; 16],
+            entity_id: 32,
+        });
         connection.set_state(ClientState::Play);
+        connection.set_position(0.5, 64.0, 0.5, 0.0, 0.0);
 
         resync_player(&shared, &connection);
         connection.flush_outbound().unwrap();
 
         let mut decoder = FrameDecoder::new(MAX_FRAME_LEN);
-        let mut buffer = [0u8; 512];
-        let frame = loop {
-            if let Some(frame) = decoder.next_frame().unwrap() {
-                break frame;
-            }
-            let count = peer.read(&mut buffer).unwrap();
-            assert!(count > 0, "no resync teleport received");
-            decoder.push(&buffer[..count]);
-        };
+        let frame = next_outbound_frame(&mut peer, &mut decoder);
         assert_eq!(frame.0, packets::play::POSITION);
-        let id = axion_protocol::Cursor::new(&frame.1).read_varint().unwrap();
-        assert!(connection.confirm_teleport(id));
-        assert!(!connection.confirm_teleport(id));
+        let first = axion_protocol::Cursor::new(&frame.1).read_varint().unwrap();
+        assert!(connection.confirm_teleport(first));
+        assert!(!connection.confirm_teleport(first));
+
+        let rejected = movement_body(1000.0, 64.0, 0.5, 0);
+        assert!(handle_packet(&shared, &connection, packets::play::POSITION_IN, &rejected).is_ok());
+        assert_eq!(connection.position(), (0.5, 64.0, 0.5, 0.0, 0.0));
+        connection.flush_outbound().unwrap();
+        let frame = next_outbound_frame(&mut peer, &mut decoder);
+        assert_eq!(frame.0, packets::play::POSITION);
+        let second = axion_protocol::Cursor::new(&frame.1).read_varint().unwrap();
+        assert!(second > first);
+        assert!(connection.confirm_teleport(second));
+        assert!(!connection.confirm_teleport(second));
         shared.remove_player(connection.id);
         connection.close();
     }
@@ -3014,6 +3127,33 @@ mod tests {
     #[test]
     fn teleport_and_position_ids_are_distinct() {
         assert_ne!(packets::play::TELEPORT_CONFIRM, packets::play::POSITION_IN);
+        assert_ne!(
+            packets::play::TELEPORT_CONFIRM,
+            packets::play::POSITION_LOOK_IN
+        );
+
+        let shared = SharedState::new(ServerConfig::default());
+        let (socket, _peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:34".parse().unwrap(), 34).unwrap());
+        connection.set_state(ClientState::Play);
+        connection.set_position(0.5, 64.0, 0.5, 0.0, 0.0);
+        let pending = connection.issue_teleport();
+        let mut truncated = teleport_confirm_body(pending, 1.0, 64.0, 2.0, 0.0, 0.0);
+        truncated.pop();
+
+        assert!(handle_packet(
+            &shared,
+            &connection,
+            packets::play::TELEPORT_CONFIRM,
+            &truncated
+        )
+        .is_err());
+        assert_eq!(connection.position(), (0.5, 64.0, 0.5, 0.0, 0.0));
+        assert!(connection.confirm_teleport(pending));
+        assert!(!connection.confirm_teleport(pending));
+        shared.remove_player(connection.id);
+        connection.close();
     }
 
     struct ServerThread(Server);
