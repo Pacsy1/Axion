@@ -41,6 +41,7 @@ use crate::state::{
     LifecycleState, ReadOutcome, SharedState,
 };
 use crate::watchdog::{spawn as spawn_watchdog, ClientTaskPhase, TickPhase, Watchdog};
+use crate::world::{ChunkColumn, ChunkKey, Dimension};
 use crate::ServerConfig;
 
 const TICK_DURATION: Duration = Duration::from_millis(50);
@@ -1318,7 +1319,6 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     );
 
     let sections = 24;
-    let chunk_data = packets::empty_chunk_data(sections, 0);
     let radius = config.spawn_chunk_radius.clamp(0, 8);
     let (chunk_x, chunk_z) = ((position.0 as i32) >> 4, (position.2 as i32) >> 4);
     send(
@@ -1330,12 +1330,23 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     let mut chunks = 0i32;
     for cx in chunk_x - radius..=chunk_x + radius {
         for cz in chunk_z - radius..=chunk_z + radius {
-            send(
-                shared,
-                connection,
-                packets::play::MAP_CHUNK,
-                packets::play_map_chunk(cx, cz, &chunk_data),
-            );
+            // Vanilla expects typed heightmaps in `map_chunk`; an empty
+            // heightmap array is a known source of client-side decode errors.
+            let mut column = ChunkColumn::new(ChunkKey::new(Dimension::Overworld, cx, cz), 0);
+            for z in 0..16 {
+                for x in 0..16 {
+                    let _ = column.heightmaps_mut().set(
+                        x,
+                        z,
+                        OVERWORLD_SEA_LEVEL as i16,
+                        OVERWORLD_SEA_LEVEL as i16,
+                    );
+                }
+            }
+            let chunk = column
+                .encode_map_chunk_body()
+                .map_err(|error| format!("could not encode chunk ({cx}, {cz}): {error}"))?;
+            send(shared, connection, packets::play::MAP_CHUNK, chunk);
             send(
                 shared,
                 connection,

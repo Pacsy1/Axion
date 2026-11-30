@@ -481,6 +481,43 @@ fn finish_login_and_play(
     ensure(wire(login.read_u8())? == 0, "server reported hardcore mode")?;
     ensure(wire(login.read_varint())? == 3, "unexpected world count")?;
 
+    // `map_chunk` must carry typed heightmaps. An empty heightmap array is a
+    // protocol decode error on vanilla clients (GitHub issue #2).
+    let mut chunk_frame = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let frame = client.read_frame()?;
+        if frame.id == play::MAP_CHUNK {
+            chunk_frame = Some(frame.body);
+            break;
+        }
+    }
+    let chunk = chunk_frame.ok_or("map_chunk was not sent after join game")?;
+    let mut chunk = Cursor::new(&chunk);
+    wire(chunk.read_i32())?;
+    wire(chunk.read_i32())?;
+    let heightmaps = wire(chunk.read_varint())?;
+    ensure(
+        heightmaps == 2,
+        format!("expected 2 heightmaps, got {heightmaps}"),
+    )?;
+    for expected in [1, 4] {
+        let mapper = wire(chunk.read_varint())?;
+        ensure(
+            mapper == expected,
+            format!("expected heightmap mapper {expected}, got {mapper}"),
+        )?;
+        let columns = wire(chunk.read_varint())?;
+        let longs = wire(chunk.read_varint())?;
+        ensure(
+            columns == 256 && longs == 36,
+            format!("unexpected heightmap layout: {columns} columns, {longs} longs"),
+        )?;
+        for _ in 0..longs {
+            wire(chunk.read_i64())?;
+        }
+    }
+
     // Long enough that the 256-byte threshold compresses the client's frame,
     // proving the server accepts compressed serverbound packets after login.
     let message = format!("hello from {name} Rust smoke test {}", "x".repeat(320));
