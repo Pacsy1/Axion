@@ -77,6 +77,7 @@ const CONFIG_RESOURCE_PACK_RECEIVE: u32 = 0x06;
 const CONFIG_CUSTOM_CLICK_ACTION: u32 = 0x08;
 const CONFIG_ACCEPT_CODE_OF_CONDUCT: u32 = 0x09;
 const PLAY_SETTINGS: u32 = 0x0e;
+const LEVEL_CHUNKS_LOAD_START: u8 = 13;
 
 /// Successful process exit.
 pub const EXIT_OK: u8 = 0;
@@ -1770,6 +1771,13 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         connection,
         packets::play::SYSTEM_CHAT,
         packets::play_system_chat("Welcome to Axion!", false),
+    );
+
+    send(
+        shared,
+        connection,
+        packets::play::GAME_STATE_CHANGE,
+        packets::play_game_state_change(LEVEL_CHUNKS_LOAD_START, 0.0),
     );
 
     let sections = 24;

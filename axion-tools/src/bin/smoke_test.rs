@@ -579,6 +579,18 @@ fn validate_play_handshake(client: &mut TestClient, name: &str) -> Result<(), St
     )?;
     expect_empty(&cursor, "system_chat")?;
 
+    let body = client.expect(play::GAME_STATE_CHANGE)?;
+    let mut cursor = Cursor::new(&body);
+    ensure(
+        wire(cursor.read_u8())? == 13,
+        "unexpected level chunks load start event",
+    )?;
+    ensure(
+        wire(cursor.read_f32())? == 0.0,
+        "level chunks load start value must be zero",
+    )?;
+    expect_empty(&cursor, "game_state_change")?;
+
     let body = client.expect(play::CHUNK_BATCH_START)?;
     ensure(body.is_empty(), "chunk_batch_start has a body")?;
 
