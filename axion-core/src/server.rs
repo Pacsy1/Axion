@@ -1014,6 +1014,189 @@ fn handle_client(
     shared.log(2, &format!("{} disconnected", connection.addr));
 }
 
+/// Builds the configuration `Update Tags` body for vanilla 26.3.
+///
+/// The six minimum groups are required by default item components, but the
+/// captured registry NBT also contains unbound `#minecraft:` references. The
+/// client resolves those when it receives Finish Configuration, so every
+/// referenced tag must be defined with the registry type it belongs to.
+fn config_update_tags_body() -> Vec<u8> {
+    const GROUPS: &[(&str, &[&str])] = &[
+        (
+            "minecraft:banner_pattern",
+            &[
+                "minecraft:pattern_item/bordure_indented",
+                "minecraft:pattern_item/creeper",
+                "minecraft:pattern_item/field_masoned",
+                "minecraft:pattern_item/flow",
+                "minecraft:pattern_item/flower",
+                "minecraft:pattern_item/globe",
+                "minecraft:pattern_item/guster",
+                "minecraft:pattern_item/mojang",
+                "minecraft:pattern_item/piglin",
+                "minecraft:pattern_item/skull",
+            ],
+        ),
+        (
+            "minecraft:block",
+            &[
+                "minecraft:blocks_wind_charge_explosions",
+                "minecraft:infiniburn_end",
+                "minecraft:infiniburn_nether",
+                "minecraft:infiniburn_overworld",
+                "minecraft:lightning_rods",
+                "minecraft:soul_speed_blocks",
+            ],
+        ),
+        (
+            "minecraft:block_transformer",
+            &["minecraft:axe", "minecraft:hoe", "minecraft:shovel"],
+        ),
+        (
+            "minecraft:chicken_variant",
+            &["minecraft:cold", "minecraft:temperate", "minecraft:warm"],
+        ),
+        (
+            "minecraft:damage_type",
+            &[
+                "minecraft:bypasses_invulnerability",
+                "minecraft:bypasses_shield",
+                "minecraft:burn_from_stepping",
+                "minecraft:is_explosion",
+                "minecraft:is_fall",
+                "minecraft:is_fire",
+                "minecraft:is_projectile",
+            ],
+        ),
+        (
+            "minecraft:dialog",
+            &[
+                "minecraft:pause_screen_additions",
+                "minecraft:quick_actions",
+            ],
+        ),
+        (
+            "minecraft:enchantment",
+            &[
+                "minecraft:exclusive_set/armor",
+                "minecraft:exclusive_set/boots",
+                "minecraft:exclusive_set/bow",
+                "minecraft:exclusive_set/crossbow",
+                "minecraft:exclusive_set/damage",
+                "minecraft:exclusive_set/mining",
+                "minecraft:exclusive_set/riptide",
+            ],
+        ),
+        (
+            "minecraft:entity_type",
+            &[
+                "minecraft:arrows",
+                "minecraft:sensitive_to_bane_of_arthropods",
+                "minecraft:sensitive_to_impaling",
+                "minecraft:sensitive_to_smite",
+            ],
+        ),
+        (
+            "minecraft:item",
+            &[
+                "minecraft:enchantable/armor",
+                "minecraft:enchantable/bow",
+                "minecraft:enchantable/chest_armor",
+                "minecraft:enchantable/crossbow",
+                "minecraft:enchantable/durability",
+                "minecraft:enchantable/equippable",
+                "minecraft:enchantable/fire_aspect",
+                "minecraft:enchantable/fishing",
+                "minecraft:enchantable/foot_armor",
+                "minecraft:enchantable/head_armor",
+                "minecraft:enchantable/leg_armor",
+                "minecraft:enchantable/lunge",
+                "minecraft:enchantable/mace",
+                "minecraft:enchantable/melee_weapon",
+                "minecraft:enchantable/mining",
+                "minecraft:enchantable/mining_loot",
+                "minecraft:enchantable/sharp_weapon",
+                "minecraft:enchantable/sweeping",
+                "minecraft:enchantable/trident",
+                "minecraft:enchantable/vanishing",
+                "minecraft:enchantable/weapon",
+                "minecraft:sulfur_cube_archetype/bouncy",
+                "minecraft:sulfur_cube_archetype/explosive",
+                "minecraft:sulfur_cube_archetype/fast_flat",
+                "minecraft:sulfur_cube_archetype/fast_sliding",
+                "minecraft:sulfur_cube_archetype/high_resistance",
+                "minecraft:sulfur_cube_archetype/hot",
+                "minecraft:sulfur_cube_archetype/light",
+                "minecraft:sulfur_cube_archetype/regular",
+                "minecraft:sulfur_cube_archetype/slow_bouncy",
+                "minecraft:sulfur_cube_archetype/slow_flat",
+                "minecraft:sulfur_cube_archetype/slow_sliding",
+                "minecraft:sulfur_cube_archetype/sticky",
+            ],
+        ),
+        (
+            "minecraft:jukebox_song",
+            &[
+                "minecraft:11",
+                "minecraft:13",
+                "minecraft:5",
+                "minecraft:blocks",
+                "minecraft:bounce",
+                "minecraft:cat",
+                "minecraft:chirp",
+                "minecraft:creator",
+                "minecraft:creator_music_box",
+                "minecraft:far",
+                "minecraft:lava_chicken",
+                "minecraft:mall",
+                "minecraft:mellohi",
+                "minecraft:otherside",
+                "minecraft:pigstep",
+                "minecraft:precipice",
+                "minecraft:relic",
+                "minecraft:stal",
+                "minecraft:strad",
+                "minecraft:tears",
+                "minecraft:wait",
+                "minecraft:ward",
+            ],
+        ),
+        (
+            "minecraft:trim_material",
+            &[
+                "minecraft:amethyst",
+                "minecraft:copper",
+                "minecraft:diamond",
+                "minecraft:emerald",
+                "minecraft:gold",
+                "minecraft:iron",
+                "minecraft:lapis",
+                "minecraft:netherite",
+                "minecraft:quartz",
+                "minecraft:redstone",
+                "minecraft:resin",
+            ],
+        ),
+        (
+            "minecraft:worldgen/biome",
+            &[
+                "minecraft:in_end",
+                "minecraft:in_nether",
+                "minecraft:in_overworld",
+            ],
+        ),
+    ];
+    let mut out = axion_protocol::Writer::with_capacity(1024);
+    out.write_varint(GROUPS.len() as i32);
+    for (registry, tags) in GROUPS {
+        out.write_string(registry).write_varint(tags.len() as i32);
+        for tag in *tags {
+            out.write_string(tag).write_varint(0);
+        }
+    }
+    out.into_inner()
+}
+
 /// Sends the registry burst after the client answers Clientbound Known Packs.
 fn send_configuration_data(shared: &SharedState, connection: &Arc<Connection>) {
     for registry in registries() {
@@ -1031,7 +1214,7 @@ fn send_configuration_data(shared: &SharedState, connection: &Arc<Connection>) {
         shared,
         connection,
         packets::config::TAGS,
-        packets::config_update_tags(),
+        config_update_tags_body(),
     );
     send(shared, connection, packets::config::FINISH, Vec::new());
 }
@@ -3022,5 +3205,68 @@ mod tests {
         handle.join().unwrap();
         std::fs::remove_dir_all(&plugins_dir).unwrap();
         std::fs::remove_dir_all(&data_root).unwrap();
+    }
+
+    #[test]
+    fn update_tags_covers_every_captured_reference() {
+        let body = config_update_tags_body();
+        let mut cursor = axion_protocol::Cursor::new(&body);
+        let groups = cursor.read_varint().unwrap() as usize;
+        assert!(groups >= 10);
+        let mut names = std::collections::BTreeSet::new();
+        let mut pairs = std::collections::BTreeSet::new();
+        for _ in 0..groups {
+            let registry = cursor.read_string().unwrap();
+            let tags = cursor.read_varint().unwrap() as usize;
+            for _ in 0..tags {
+                let tag = cursor.read_string().unwrap();
+                assert_eq!(cursor.read_varint().unwrap(), 0);
+                pairs.insert((registry.clone(), tag.clone()));
+                names.insert(tag);
+            }
+        }
+        assert_eq!(cursor.remaining(), 0);
+
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/26.3/loginPacket.json");
+        let text = std::fs::read_to_string(&source)
+            .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+        for piece in text.split("\"#minecraft:").skip(1) {
+            let tag = piece.split('"').next().unwrap();
+            let expected = format!("minecraft:{tag}");
+            assert!(
+                names.contains(&expected),
+                "registry data references undefined tag {expected}"
+            );
+        }
+
+        assert!(pairs.contains(&(
+            "minecraft:item".to_owned(),
+            "minecraft:enchantable/armor".to_owned()
+        )));
+        assert!(pairs.contains(&(
+            "minecraft:block".to_owned(),
+            "minecraft:infiniburn_overworld".to_owned()
+        )));
+        assert!(pairs.contains(&(
+            "minecraft:entity_type".to_owned(),
+            "minecraft:arrows".to_owned()
+        )));
+        assert!(pairs.contains(&(
+            "minecraft:damage_type".to_owned(),
+            "minecraft:is_fire".to_owned()
+        )));
+        assert!(pairs.contains(&(
+            "minecraft:worldgen/biome".to_owned(),
+            "minecraft:in_end".to_owned()
+        )));
+        assert!(pairs.contains(&(
+            "minecraft:dialog".to_owned(),
+            "minecraft:quick_actions".to_owned()
+        )));
+        assert!(pairs.contains(&(
+            "minecraft:enchantment".to_owned(),
+            "minecraft:exclusive_set/damage".to_owned()
+        )));
     }
 }

@@ -752,8 +752,8 @@ fn validate_config_tags(body: &[u8]) -> Result<(), String> {
     let mut cursor = Cursor::new(body);
     let groups = wire(cursor.read_varint())?;
     ensure(
-        groups == 6,
-        format!("expected 6 tagged registries, got {groups}"),
+        groups >= 12,
+        format!("expected at least 12 tagged registries, got {groups}"),
     )?;
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..groups {
@@ -795,9 +795,13 @@ fn validate_config_tags(body: &[u8]) -> Result<(), String> {
         (
             "minecraft:damage_type",
             &[
+                "minecraft:bypasses_invulnerability",
                 "minecraft:bypasses_shield",
+                "minecraft:burn_from_stepping",
                 "minecraft:is_explosion",
+                "minecraft:is_fall",
                 "minecraft:is_fire",
+                "minecraft:is_projectile",
             ],
         ),
         (
@@ -846,6 +850,59 @@ fn validate_config_tags(body: &[u8]) -> Result<(), String> {
         (
             "minecraft:chicken_variant",
             &["minecraft:cold", "minecraft:temperate", "minecraft:warm"],
+        ),
+        (
+            "minecraft:block",
+            &[
+                "minecraft:blocks_wind_charge_explosions",
+                "minecraft:infiniburn_end",
+                "minecraft:infiniburn_nether",
+                "minecraft:infiniburn_overworld",
+                "minecraft:lightning_rods",
+                "minecraft:soul_speed_blocks",
+            ],
+        ),
+        (
+            "minecraft:dialog",
+            &[
+                "minecraft:pause_screen_additions",
+                "minecraft:quick_actions",
+            ],
+        ),
+        (
+            "minecraft:enchantment",
+            &[
+                "minecraft:exclusive_set/damage",
+                "minecraft:exclusive_set/riptide",
+            ],
+        ),
+        (
+            "minecraft:entity_type",
+            &[
+                "minecraft:arrows",
+                "minecraft:sensitive_to_bane_of_arthropods",
+                "minecraft:sensitive_to_impaling",
+                "minecraft:sensitive_to_smite",
+            ],
+        ),
+        (
+            "minecraft:item",
+            &[
+                "minecraft:enchantable/armor",
+                "minecraft:enchantable/bow",
+                "minecraft:enchantable/crossbow",
+                "minecraft:enchantable/melee_weapon",
+                "minecraft:sulfur_cube_archetype/bouncy",
+                "minecraft:sulfur_cube_archetype/sticky",
+            ],
+        ),
+        (
+            "minecraft:worldgen/biome",
+            &[
+                "minecraft:in_end",
+                "minecraft:in_nether",
+                "minecraft:in_overworld",
+            ],
         ),
     ];
     for (registry, tags) in REQUIRED {
