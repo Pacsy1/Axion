@@ -59,6 +59,16 @@ pub const TAB_VERIFY_DEADLINE: Duration = Duration::from_secs(5);
 /// The broadcast is normally delivered in the same server tick; the bound is
 /// deliberately wider so a busy test host cannot make the check flaky.
 pub const PLAYER_REMOVE_DEADLINE: Duration = Duration::from_secs(2);
+/// Maximum time allowed for the join-time peer sync and the later movement
+/// broadcast to reach client 0 from client 1.
+///
+/// Both are emitted synchronously by the server's packet handler. The bound is
+/// two seconds (40 server ticks) so a busy test host cannot make the check
+/// flaky.
+pub const PEER_MOVE_DEADLINE: Duration = Duration::from_secs(2);
+/// Small finite offset added to client 1's spawn x coordinate for the wire
+/// movement check. It is well below Axion's 64-block-per-tick movement bound.
+pub const PEER_MOVE_OFFSET: f64 = 0.25;
 
 /// One reproducible synthetic-client workload.
 ///
@@ -892,17 +902,65 @@ pub fn run(config: &LoadConfig) -> Result<LoadReport, String> {
     Ok(report)
 }
 
-/// Observed tab-list state from a bounded two-client join/leave verification.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Observed tab-list and peer-position state from a bounded two-client check.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TabListVerification {
     /// UUID-to-username entries seen by client 0 after both clients joined.
     pub first_client_tab: BTreeMap<[u8; 16], String>,
     /// UUID-to-username entries seen by client 1 after both clients joined.
     pub second_client_tab: BTreeMap<[u8; 16], String>,
+    /// Entity id assigned to client 0 in its own play login packet.
+    pub first_entity_id: i32,
+    /// Entity id assigned to client 1 in its own play login packet.
+    pub second_entity_id: i32,
+    /// Client 1's movement as observed by client 0.
+    pub movement: PeerMovementVerification,
     /// UUID whose removal was broadcast when client 1 disconnected.
     pub removed_uuid: [u8; 16],
     /// Delay from client 1's disconnect to the observed `player_remove` frame.
     pub remove_latency: Duration,
+}
+
+/// One client-1 movement broadcast observed by client 0.
+///
+/// 26.3 `sync_entity_position` (0x23) carries an entity id, not a UUID. The UUID
+/// is taken from the tab entries both clients saw, and Axion's `login` path
+/// allocates the entity id for that same UUID before play state begins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerMovementVerification {
+    /// Entity id from client 1's own play login packet.
+    pub sender_entity_id: i32,
+    /// Entity id carried by the broadcast received by client 0.
+    pub observed_entity_id: i32,
+    /// Client 1's offline UUID from the verified tab entries.
+    pub uuid: [u8; 16],
+    /// Position sent by client 1 in serverbound `position` (0x1e).
+    pub sent_position: (f64, f64, f64),
+    /// Position decoded from client 0's `sync_entity_position` (0x23).
+    pub observed_position: (f64, f64, f64),
+    /// Time from sending 0x1e to observing the matching 0x23.
+    pub latency: Duration,
+}
+
+/// Fields retained from each client's play handshake.
+#[derive(Clone, Debug, PartialEq)]
+struct LoginObservation {
+    /// First `player_info` body, used as the tab-list seed.
+    player_info: Vec<u8>,
+    /// Entity id from clientbound `login` (0x32).
+    entity_id: i32,
+    /// Spawn position from clientbound `position` (0x49).
+    spawn_position: (f64, f64, f64),
+}
+
+/// One decoded linear `sync_entity_position` packet.
+#[derive(Clone, Debug, PartialEq)]
+struct SyncObservation {
+    entity_id: i32,
+    position: (f64, f64, f64),
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
 }
 
 /// One decoded `player_info` add-player entry.
@@ -1004,11 +1062,68 @@ fn decode_player_remove(body: &[u8]) -> Result<Vec<[u8; 16]>, String> {
     Ok(uuids)
 }
 
+/// Decodes one linear `sync_entity_position` (0x23) body.
+///
+/// The decompiled 26.3 `ClientboundEntityPositionSyncPacket` writes a VarInt
+/// entity id, a VarInt `PositionPath` discriminator (0 = linear), three f64
+/// coordinates, f32 yaw/pitch and one boolean. The vendored protocol JSON gives
+/// the same layout; stepped paths (discriminator 1) are deliberately rejected
+/// instead of guessed.
+fn decode_sync_entity_position(body: &[u8]) -> Result<SyncObservation, String> {
+    let mut cursor = Cursor::new(body);
+    let entity_id = cursor.read_varint().map_err(|error| error.to_string())?;
+    let path = cursor.read_varint().map_err(|error| error.to_string())?;
+    if path != 0 {
+        return Err(format!("unsupported sync_entity_position path {path}"));
+    }
+    let x = cursor.read_f64().map_err(|error| error.to_string())?;
+    let y = cursor.read_f64().map_err(|error| error.to_string())?;
+    let z = cursor.read_f64().map_err(|error| error.to_string())?;
+    let yaw = cursor.read_f32().map_err(|error| error.to_string())?;
+    let pitch = cursor.read_f32().map_err(|error| error.to_string())?;
+    let on_ground = cursor.read_bool().map_err(|error| error.to_string())?;
+    if !cursor.is_empty() {
+        return Err(format!(
+            "sync_entity_position has {} trailing bytes",
+            cursor.remaining()
+        ));
+    }
+    if !finite_position((x, y, z)) || !yaw.is_finite() || !pitch.is_finite() {
+        return Err("sync_entity_position contained a non-finite value".to_owned());
+    }
+    Ok(SyncObservation {
+        entity_id,
+        position: (x, y, z),
+        yaw,
+        pitch,
+        on_ground,
+    })
+}
+
+fn finite_position(position: (f64, f64, f64)) -> bool {
+    position.0.is_finite() && position.1.is_finite() && position.2.is_finite()
+}
+
+/// Builds a serverbound `position` (0x1e) body at `spawn + (offset, 0, 0)`.
+///
+/// The decompiled 26.3 `ServerboundMovePlayerPacket.Pos` writes three f64
+/// coordinates followed by one movement-flags byte. Zero clears `onGround` and
+/// `hasHorizontalCollision`; Axion's validation only uses the coordinates.
+fn peer_move_body(spawn: (f64, f64, f64), offset: f64) -> Vec<u8> {
+    let (x, y, z) = spawn;
+    let mut out = Writer::with_capacity(32);
+    out.write_f64(x + offset)
+        .write_f64(y)
+        .write_f64(z)
+        .write_u8(0);
+    out.into_inner()
+}
+
 /// Connects one client and completes login, configuration and the play join.
 fn connect_and_login(
     config: &LoadConfig,
     index: usize,
-) -> Result<(WireClient, ClientOutcome, Vec<u8>), String> {
+) -> Result<(WireClient, ClientOutcome, LoginObservation), String> {
     let stream = TcpStream::connect((config.host.as_str(), config.port))
         .map_err(|error| format!("client {index} connect failed: {error}"))?;
     let mut wire = WireClient::new(stream);
@@ -1086,21 +1201,89 @@ fn wait_for_player_remove(
     }
 }
 
-/// Verifies the TODO §7.1 two-client join and leave flow over the real wire.
+/// Consumes client 0's join-time `sync_entity_position` for the other player.
+///
+/// Axion sends this frame immediately after the two-entry `player_info` broadcast
+/// when client 1 enters play. It carries no UUID, so the id is correlated with
+/// client 1's own play login and tab entry by the caller. Any frame carrying
+/// client 0's own id is skipped.
+fn wait_for_peer_join_sync(
+    wire: &mut WireClient,
+    config: &LoadConfig,
+    outcome: &mut ClientOutcome,
+    own_entity_id: i32,
+) -> Result<SyncObservation, String> {
+    let deadline = Instant::now() + PEER_MOVE_DEADLINE;
+    wire.deadline = deadline;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "join-time sync_entity_position for a peer did not arrive within {PEER_MOVE_DEADLINE:?}"
+            ));
+        }
+        let (id, body) = wire.read_play_frame(config, outcome)?;
+        if id != play::SYNC_ENTITY_POSITION {
+            continue;
+        }
+        let sync = decode_sync_entity_position(&body)?;
+        if sync.entity_id != own_entity_id {
+            return Ok(sync);
+        }
+    }
+}
+
+/// Waits for client 0 to receive the `sync_entity_position` caused by client 1's
+/// serverbound movement.
+///
+/// The join-time sync is consumed first, so a frame only matches when both its
+/// entity id and its position are the newly sent ones.
+fn wait_for_peer_movement(
+    wire: &mut WireClient,
+    config: &LoadConfig,
+    outcome: &mut ClientOutcome,
+    entity_id: i32,
+    expected_position: (f64, f64, f64),
+    sent_at: Instant,
+) -> Result<(SyncObservation, Instant), String> {
+    let deadline = sent_at + PEER_MOVE_DEADLINE;
+    wire.deadline = deadline;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "peer sync_entity_position for entity {entity_id} at {expected_position:?} did not arrive within {PEER_MOVE_DEADLINE:?}"
+            ));
+        }
+        let (id, body) = wire.read_play_frame(config, outcome)?;
+        if id != play::SYNC_ENTITY_POSITION {
+            continue;
+        }
+        let sync = decode_sync_entity_position(&body)?;
+        if sync.entity_id == entity_id && sync.position == expected_position {
+            return Ok((sync, Instant::now()));
+        }
+    }
+}
+
+/// Verifies the TODO §7.1 two-client join, movement and leave flow over the wire.
 ///
 /// Two synthetic clients use indices 0 and 1 of `config` (at least two clients
 /// must be configured). Both complete configuration and the play join, then
 /// each must observe both usernames and their offline UUIDs in `PLAYER_INFO`
-/// tab entries. Client 1 then disconnects and client 1's UUID must appear in a
-/// `PLAYER_REMOVE` (0x46) frame within [`PLAYER_REMOVE_DEADLINE`]. The ordinary
-/// [`run`] workload is untouched; this helper is a bounded, standalone check.
+/// tab entries. Client 0 must also see client 1's join-time
+/// `SYNC_ENTITY_POSITION` (0x23). Client 1 then sends a normal serverbound
+/// `position` (0x1e) at [`PEER_MOVE_OFFSET`] from its spawn position, and client
+/// 0 must receive the matching peer broadcast within [`PEER_MOVE_DEADLINE`]
+/// with the same entity id and new position. Finally client 1 disconnects and
+/// its UUID must appear in a `PLAYER_REMOVE` (0x46) frame within
+/// [`PLAYER_REMOVE_DEADLINE`]. The ordinary [`run`] workload is untouched; this
+/// helper is a bounded, standalone check.
 pub fn verify_two_client_tab_list(config: &LoadConfig) -> Result<TabListVerification, String> {
     config.validate()?;
     if config.clients < 2 {
         return Err("two-client verification requires at least two configured clients".to_owned());
     }
-    let (mut first, mut first_outcome, first_seed) = connect_and_login(config, 0)?;
-    let (mut second, mut second_outcome, second_seed) = match connect_and_login(config, 1) {
+    let (mut first, mut first_outcome, first_login) = connect_and_login(config, 0)?;
+    let (mut second, mut second_outcome, second_login) = match connect_and_login(config, 1) {
         Ok(connected) => connected,
         Err(error) => {
             first.close_gracefully();
@@ -1117,7 +1300,7 @@ pub fn verify_two_client_tab_list(config: &LoadConfig) -> Result<TabListVerifica
             &mut first,
             config,
             &mut first_outcome,
-            &first_seed,
+            &first_login.player_info,
             &expected,
         )
         .map_err(|error| format!("client 0 tab list: {error}"))?;
@@ -1125,10 +1308,47 @@ pub fn verify_two_client_tab_list(config: &LoadConfig) -> Result<TabListVerifica
             &mut second,
             config,
             &mut second_outcome,
-            &second_seed,
+            &second_login.player_info,
             &expected,
         )
         .map_err(|error| format!("client 1 tab list: {error}"))?;
+
+        let join_sync = wait_for_peer_join_sync(
+            &mut first,
+            config,
+            &mut first_outcome,
+            first_login.entity_id,
+        )
+        .map_err(|error| format!("client 0 join-time peer sync: {error}"))?;
+        let sent_position = (
+            second_login.spawn_position.0 + PEER_MOVE_OFFSET,
+            second_login.spawn_position.1,
+            second_login.spawn_position.2,
+        );
+        let sent_at = Instant::now();
+        second.send(
+            play::POSITION_IN,
+            &peer_move_body(second_login.spawn_position, PEER_MOVE_OFFSET),
+        )?;
+        second_outcome.movements += 1;
+        let (moved, received_at) = wait_for_peer_movement(
+            &mut first,
+            config,
+            &mut first_outcome,
+            join_sync.entity_id,
+            sent_position,
+            sent_at,
+        )
+        .map_err(|error| format!("client 0 peer movement: {error}"))?;
+        let movement = PeerMovementVerification {
+            sender_entity_id: second_login.entity_id,
+            observed_entity_id: moved.entity_id,
+            uuid: expected[1].1,
+            sent_position,
+            observed_position: moved.position,
+            latency: received_at.saturating_duration_since(sent_at),
+        };
+
         let removed_uuid = expected[1].1;
         let disconnect_at = Instant::now();
         second.close_gracefully();
@@ -1138,6 +1358,9 @@ pub fn verify_two_client_tab_list(config: &LoadConfig) -> Result<TabListVerifica
         Ok(TabListVerification {
             first_client_tab: first_tab,
             second_client_tab: second_tab,
+            first_entity_id: first_login.entity_id,
+            second_entity_id: second_login.entity_id,
+            movement,
             removed_uuid,
             remove_latency: removed_at.saturating_duration_since(disconnect_at),
         })
@@ -1613,14 +1836,16 @@ fn skip_json_value(bytes: &[u8], mut pos: usize) -> Option<usize> {
 
 /// Completes login, configuration and the play join.
 ///
-/// The returned bytes are the first `PLAYER_INFO` body, which the ordinary
-/// traffic loop ignores but the two-client verification needs as a seed.
+/// The returned observation keeps the first `PLAYER_INFO` body (used as the
+/// two-client tab-list seed), the play-login entity id and the spawn position.
+/// The ordinary traffic loop ignores the observation beyond its thread-local
+/// movement base.
 fn login(
     wire: &mut WireClient,
     config: &LoadConfig,
     username: &str,
     outcome: &mut ClientOutcome,
-) -> Result<Vec<u8>, String> {
+) -> Result<LoginObservation, String> {
     wire.send(HANDSHAKE, &handshake(&config.host, config.port))?;
     wire.send(login::START, &login_start(username))?;
     if config.encryption {
@@ -1701,9 +1926,11 @@ fn login(
     wire.send(config::FINISH, &[])?;
 
     let body = wire.expect(play::LOGIN)?;
-    if Cursor::new(&body).read_i32().is_err() {
-        return Err("invalid play login packet".to_owned());
-    }
+    // The vendored 26.3 `packet_login` schema declares `entityId` as a fixed
+    // i32, followed by the hardcore boolean.
+    let entity_id = Cursor::new(&body)
+        .read_i32()
+        .map_err(|error| format!("invalid play login packet: {error}"))?;
     let mut base = (0.5f64, 64.0f64, 0.5f64);
     let mut player_info = None;
     let deadline = Instant::now() + LOGIN_TIMEOUT;
@@ -1728,7 +1955,11 @@ fn login(
     wire.send(play::PLAYER_LOADED, &[])?;
     // Each client owns its thread; the movement base stays thread-local.
     BASE_POSITION.with(|cell| cell.set(base));
-    Ok(player_info)
+    Ok(LoginObservation {
+        player_info,
+        entity_id,
+        spawn_position: base,
+    })
 }
 
 thread_local! {
@@ -2096,5 +2327,48 @@ report-file = \"acceptance.txt\"\n";
         let mut unknown_action = vec![0x02u8, 1];
         unknown_action.extend_from_slice(&first);
         assert!(decode_player_info(&unknown_action).is_err());
+    }
+
+    #[test]
+    fn sync_entity_position_and_peer_move_bodies_use_26_3_layout() {
+        let sync = axion_protocol::packets::play_sync_entity_position(
+            7, 1.25, 64.0, -2.5, 30.0, -10.0, true,
+        );
+        assert_eq!(
+            decode_sync_entity_position(&sync).unwrap(),
+            SyncObservation {
+                entity_id: 7,
+                position: (1.25, 64.0, -2.5),
+                yaw: 30.0,
+                pitch: -10.0,
+                on_ground: true,
+            }
+        );
+        let mut stepped = Writer::new();
+        stepped.write_varint(7).write_varint(1);
+        assert!(decode_sync_entity_position(stepped.as_slice()).is_err());
+        let mut truncated = sync;
+        truncated.pop();
+        assert!(decode_sync_entity_position(&truncated).is_err());
+
+        let body = peer_move_body((0.5, 64.0, 0.5), PEER_MOVE_OFFSET);
+        let mut cursor = Cursor::new(&body);
+        assert_eq!(cursor.read_f64().unwrap(), 0.5 + PEER_MOVE_OFFSET);
+        assert_eq!(cursor.read_f64().unwrap(), 64.0);
+        assert_eq!(cursor.read_f64().unwrap(), 0.5);
+        assert_eq!(cursor.read_u8().unwrap(), 0);
+        assert!(cursor.is_empty());
+        assert_eq!(
+            axion_protocol::packets::parse_position(&body, false),
+            Some((0.75, 64.0, 0.5, 0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn play_login_entity_id_is_a_fixed_i32() {
+        let mut body = Writer::new();
+        body.write_i32(200).write_bool(false);
+        assert_eq!(body.as_slice(), &[0, 0, 0, 200, 0]);
+        assert_eq!(Cursor::new(body.as_slice()).read_i32().unwrap(), 200);
     }
 }

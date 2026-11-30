@@ -18,7 +18,8 @@ use axion_core::observability::LogLevel;
 use axion_core::{LifecycleState, Server, ServerConfig, SharedState};
 use axion_protocol::offline_uuid;
 use axion_tools::loadgen::{
-    self, LoadConfig, LoadReport, PLAYER_REMOVE_DEADLINE, TAB_VERIFY_DEADLINE,
+    self, LoadConfig, LoadReport, PEER_MOVE_DEADLINE, PEER_MOVE_OFFSET, PLAYER_REMOVE_DEADLINE,
+    TAB_VERIFY_DEADLINE,
 };
 
 fn free_port() -> (u16, TcpListener) {
@@ -207,13 +208,17 @@ fn encrypted_and_compressed_run_completes() {
 }
 
 #[test]
-fn two_clients_see_each_other_and_leave_removes_the_tab_entry() {
+fn two_clients_see_each_other_move_and_leave_removes_the_tab_entry() {
     let mut config = LoadConfig::default();
     config.clients = 2;
     config.ramp_clients_per_second = 2;
     config.duration_seconds = 1;
     config.username_prefix = "LoadPair".to_owned();
     config.report_dir = PathBuf::from("loadgen/results/test-two-clients");
+    assert!(
+        !config.encryption,
+        "peer-position check uses the offline wire"
+    );
     let first_name = config.username(0);
     let second_name = config.username(1);
     let first_uuid = offline_uuid(&first_name);
@@ -238,6 +243,40 @@ fn two_clients_see_each_other_and_leave_removes_the_tab_entry() {
             Some(second_name.as_str())
         );
     }
+
+    // Entity ids come from each client's own play login; the broadcast seen by
+    // client 0 must carry client 1's id, not client 0's.
+    assert!(verification.first_entity_id > 0);
+    assert!(verification.second_entity_id > 0);
+    assert_ne!(verification.first_entity_id, verification.second_entity_id);
+    assert_eq!(
+        verification.movement.sender_entity_id,
+        verification.second_entity_id
+    );
+    assert_eq!(
+        verification.movement.observed_entity_id,
+        verification.second_entity_id
+    );
+    assert_eq!(verification.movement.uuid, second_uuid);
+    // Client 1 sends serverbound 0x1e at spawn + 0.25 x; client 0 must decode
+    // exactly that position from clientbound 0x23.
+    let moved_to = (0.5 + PEER_MOVE_OFFSET, 64.0, 0.5);
+    assert_eq!(verification.movement.sent_position, moved_to);
+    assert_eq!(verification.movement.observed_position, moved_to);
+    assert_eq!(PEER_MOVE_OFFSET, 0.25);
+    assert!(
+        verification.movement.latency < PEER_MOVE_DEADLINE,
+        "peer movement took {:?}",
+        verification.movement.latency
+    );
+    // Ten server ticks rather than one: the broadcast is normally immediate,
+    // but a busy test host must not make the timing assertion flaky.
+    assert!(
+        verification.movement.latency <= Duration::from_millis(500),
+        "peer movement was not prompt: {:?}",
+        verification.movement.latency
+    );
+
     assert_eq!(verification.removed_uuid, second_uuid);
     assert!(
         verification.remove_latency < PLAYER_REMOVE_DEADLINE,
@@ -252,6 +291,7 @@ fn two_clients_see_each_other_and_leave_removes_the_tab_entry() {
         verification.remove_latency
     );
     assert!(PLAYER_REMOVE_DEADLINE < TAB_VERIFY_DEADLINE);
+    assert!(PEER_MOVE_DEADLINE < TAB_VERIFY_DEADLINE);
 
     fs::remove_dir_all(&root).expect("could not remove temporary directory");
 }
