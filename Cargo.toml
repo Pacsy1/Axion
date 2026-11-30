@@ -4,6 +4,7 @@ members = [
     "axion-api",
     "axion-protocol",
     "axion-core",
+    "axion-worldgen",
     "axion-server",
     "axion-tools",
     "examples/hello-plugin",

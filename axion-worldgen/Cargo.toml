@@ -1,0 +1,10 @@
+[package]
+name = "axion-worldgen"
+description = "Simple flat world generation for the Axion Minecraft server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axion-core = { path = "../axion-core" }

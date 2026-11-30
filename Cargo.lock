@@ -47,3 +47,10 @@ dependencies = [
  "axion-core",
  "axion-protocol",
 ]
+
+[[package]]
+name = "axion-worldgen"
+version = "0.1.0"
+dependencies = [
+ "axion-core",
+]
