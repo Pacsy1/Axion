@@ -3,7 +3,8 @@
 //! These exercise the same [`axion_tools::loadgen::run`] path as the binary,
 //! with fewer clients and shorter traffic windows than the 50-client/60-second
 //! acceptance profile. One run uses the plain offline handshake and the other
-//! uses encrypted + compressed login. No external process or interpreted tooling
+//! uses encrypted + compressed login. A third test drives the bounded two-client
+//! tab-list join/leave verification. No external process or interpreted tooling
 //! is needed.
 
 use std::fs;
@@ -15,7 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axion_core::observability::LogLevel;
 use axion_core::{LifecycleState, Server, ServerConfig, SharedState};
-use axion_tools::loadgen::{self, LoadConfig, LoadReport};
+use axion_protocol::offline_uuid;
+use axion_tools::loadgen::{
+    self, LoadConfig, LoadReport, PLAYER_REMOVE_DEADLINE, TAB_VERIFY_DEADLINE,
+};
 
 fn free_port() -> (u16, TcpListener) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("could not reserve loopback port");
@@ -36,13 +40,18 @@ fn temp_root(label: &str) -> PathBuf {
     ))
 }
 
-/// Runs an embedded server on the test thread and the load generator on a
-/// named thread, returning the report and the server's temporary data root.
-fn run_embedded(
+/// Runs an embedded server on the test thread and a synthetic-client workload
+/// on a named thread, returning the workload's result and the data root.
+fn run_embedded<T, F>(
     mut config: LoadConfig,
     encryption: bool,
     scrape_metrics: bool,
-) -> (Result<LoadReport, String>, PathBuf) {
+    work: F,
+) -> (Result<T, String>, PathBuf)
+where
+    T: Send + 'static,
+    F: FnOnce(LoadConfig) -> Result<T, String> + Send + 'static,
+{
     let (port, port_guard) = free_port();
     let (metrics_port, metrics_guard) = free_port();
     let root = temp_root(if encryption { "encrypted" } else { "plain" });
@@ -95,7 +104,7 @@ fn run_embedded(
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-            loadgen::run(&config)
+            work(config)
         })
         .expect("could not start loadgen thread");
 
@@ -114,7 +123,7 @@ fn short_run_completes_login_traffic_and_metrics() {
     config.movement_interval_ms = 200;
     config.username_prefix = "LoadTest".to_owned();
     config.report_dir = PathBuf::from("loadgen/results/test");
-    let (result, root) = run_embedded(config, false, true);
+    let (result, root) = run_embedded(config, false, true, |config| loadgen::run(&config));
     let report: LoadReport = result.expect("load run failed");
 
     assert!(report.is_success(), "unexpected report: {report:?}");
@@ -173,7 +182,7 @@ fn encrypted_and_compressed_run_completes() {
     config.movement_interval_ms = 200;
     config.username_prefix = "LoadCrypt".to_owned();
     config.report_dir = PathBuf::from("loadgen/results/test-encrypted");
-    let (result, root) = run_embedded(config, true, false);
+    let (result, root) = run_embedded(config, true, false, |config| loadgen::run(&config));
     let report: LoadReport = result.expect("encrypted load run failed");
 
     assert!(
@@ -193,6 +202,56 @@ fn encrypted_and_compressed_run_completes() {
     assert!(report.packets_out > 0 && report.bytes_out > 0);
     assert!(report.server_metrics.is_none());
     assert!(report.server_metrics_error.is_none());
+
+    fs::remove_dir_all(&root).expect("could not remove temporary directory");
+}
+
+#[test]
+fn two_clients_see_each_other_and_leave_removes_the_tab_entry() {
+    let mut config = LoadConfig::default();
+    config.clients = 2;
+    config.ramp_clients_per_second = 2;
+    config.duration_seconds = 1;
+    config.username_prefix = "LoadPair".to_owned();
+    config.report_dir = PathBuf::from("loadgen/results/test-two-clients");
+    let first_name = config.username(0);
+    let second_name = config.username(1);
+    let first_uuid = offline_uuid(&first_name);
+    let second_uuid = offline_uuid(&second_name);
+
+    let (result, root) = run_embedded(config, false, false, |config| {
+        loadgen::verify_two_client_tab_list(&config)
+    });
+    let verification = result.expect("two-client verification failed");
+
+    for tab in [
+        &verification.first_client_tab,
+        &verification.second_client_tab,
+    ] {
+        assert_eq!(tab.len(), 2, "tab list has unexpected entries: {tab:?}");
+        assert_eq!(
+            tab.get(&first_uuid).map(String::as_str),
+            Some(first_name.as_str())
+        );
+        assert_eq!(
+            tab.get(&second_uuid).map(String::as_str),
+            Some(second_name.as_str())
+        );
+    }
+    assert_eq!(verification.removed_uuid, second_uuid);
+    assert!(
+        verification.remove_latency < PLAYER_REMOVE_DEADLINE,
+        "player_remove took {:?}",
+        verification.remove_latency
+    );
+    // Ten server ticks rather than one: the broadcast is normally immediate,
+    // but a busy test host must not make the timing assertion flaky.
+    assert!(
+        verification.remove_latency <= Duration::from_millis(500),
+        "player_remove was not prompt: {:?}",
+        verification.remove_latency
+    );
+    assert!(PLAYER_REMOVE_DEADLINE < TAB_VERIFY_DEADLINE);
 
     fs::remove_dir_all(&root).expect("could not remove temporary directory");
 }

@@ -52,6 +52,13 @@ const REPORT_BYTES: usize = 1024 * 1024;
 const CONFIG_PONG: u32 = 0x05;
 const CONFIG_CUSTOM_PAYLOAD: u32 = 0x02;
 const MAX_REASON_LEN: usize = 160;
+/// Maximum time allowed for both synthetic clients to observe both tab entries.
+pub const TAB_VERIFY_DEADLINE: Duration = Duration::from_secs(5);
+/// Maximum time allowed for a leave broadcast to reach the remaining client.
+///
+/// The broadcast is normally delivered in the same server tick; the bound is
+/// deliberately wider so a busy test host cannot make the check flaky.
+pub const PLAYER_REMOVE_DEADLINE: Duration = Duration::from_secs(2);
 
 /// One reproducible synthetic-client workload.
 ///
@@ -885,6 +892,260 @@ pub fn run(config: &LoadConfig) -> Result<LoadReport, String> {
     Ok(report)
 }
 
+/// Observed tab-list state from a bounded two-client join/leave verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabListVerification {
+    /// UUID-to-username entries seen by client 0 after both clients joined.
+    pub first_client_tab: BTreeMap<[u8; 16], String>,
+    /// UUID-to-username entries seen by client 1 after both clients joined.
+    pub second_client_tab: BTreeMap<[u8; 16], String>,
+    /// UUID whose removal was broadcast when client 1 disconnected.
+    pub removed_uuid: [u8; 16],
+    /// Delay from client 1's disconnect to the observed `player_remove` frame.
+    pub remove_latency: Duration,
+}
+
+/// One decoded `player_info` add-player entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabObservation {
+    uuid: [u8; 16],
+    username: String,
+}
+
+// Action bit ids from the vendored 26.3 `ClientboundPlayerInfoUpdatePacket`:
+// ADD_PLAYER(0), INITIALIZE_CHAT(1), UPDATE_GAME_MODE(2), UPDATE_LISTED(3),
+// UPDATE_LATENCY(4), UPDATE_DISPLAY_NAME(5), UPDATE_LIST_ORDER(6), UPDATE_HAT(7).
+const PLAYER_INFO_ADD: u8 = 1 << 0;
+const PLAYER_INFO_GAME_MODE: u8 = 1 << 2;
+const PLAYER_INFO_LISTED: u8 = 1 << 3;
+const PLAYER_INFO_LATENCY: u8 = 1 << 4;
+const PLAYER_INFO_KNOWN: u8 =
+    PLAYER_INFO_ADD | PLAYER_INFO_GAME_MODE | PLAYER_INFO_LISTED | PLAYER_INFO_LATENCY;
+
+/// Decodes the `player_info` fields Axion emits, returning only add-player entries.
+///
+/// The layout follows the decompiled 26.3 `ClientboundPlayerInfoUpdatePacket`:
+/// a one-byte `EnumSet<Action>` mask, a VarInt entry count, then for each entry
+/// a UUID followed by the selected actions' fields in action-id order. Axion's
+/// builder selects ADD_PLAYER, UPDATE_GAME_MODE, UPDATE_LISTED and
+/// UPDATE_LATENCY; any other action bit is rejected instead of guessed.
+fn decode_player_info(body: &[u8]) -> Result<(u8, Vec<TabObservation>), String> {
+    let mut cursor = Cursor::new(body);
+    let actions = cursor.read_u8().map_err(|error| error.to_string())?;
+    let unsupported = actions & !PLAYER_INFO_KNOWN;
+    if unsupported != 0 {
+        return Err(format!(
+            "unsupported player_info action bits 0x{unsupported:02x}"
+        ));
+    }
+    let count = cursor.read_varint().map_err(|error| error.to_string())?;
+    if !(0..=64).contains(&count) {
+        return Err(format!("invalid player_info entry count {count}"));
+    }
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        let uuid = cursor.read_uuid().map_err(|error| error.to_string())?;
+        let mut username = None;
+        if actions & PLAYER_INFO_ADD != 0 {
+            // ADD_PLAYER: player name, then a VarInt-counted property map where
+            // each property has a name, value and nullable signature.
+            username = Some(cursor.read_string().map_err(|error| error.to_string())?);
+            let properties = cursor.read_varint().map_err(|error| error.to_string())?;
+            if !(0..=16).contains(&properties) {
+                return Err(format!("invalid player_info property count {properties}"));
+            }
+            for _ in 0..properties {
+                let _name = cursor.read_string().map_err(|error| error.to_string())?;
+                let _value = cursor.read_string().map_err(|error| error.to_string())?;
+                let _signature = cursor
+                    .read_option(|cursor| cursor.read_string())
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        if actions & PLAYER_INFO_GAME_MODE != 0 {
+            let _game_mode = cursor.read_varint().map_err(|error| error.to_string())?;
+        }
+        if actions & PLAYER_INFO_LISTED != 0 {
+            let _listed = cursor.read_bool().map_err(|error| error.to_string())?;
+        }
+        if actions & PLAYER_INFO_LATENCY != 0 {
+            let _latency = cursor.read_varint().map_err(|error| error.to_string())?;
+        }
+        if let Some(username) = username {
+            entries.push(TabObservation { uuid, username });
+        }
+    }
+    if !cursor.is_empty() {
+        return Err(format!(
+            "player_info has {} trailing bytes",
+            cursor.remaining()
+        ));
+    }
+    Ok((actions, entries))
+}
+
+/// Decodes a `player_remove` body: a VarInt count followed by that many UUIDs.
+fn decode_player_remove(body: &[u8]) -> Result<Vec<[u8; 16]>, String> {
+    let mut cursor = Cursor::new(body);
+    let count = cursor.read_varint().map_err(|error| error.to_string())?;
+    if !(0..=64).contains(&count) {
+        return Err(format!("invalid player_remove entry count {count}"));
+    }
+    let mut uuids = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        uuids.push(cursor.read_uuid().map_err(|error| error.to_string())?);
+    }
+    if !cursor.is_empty() {
+        return Err(format!(
+            "player_remove has {} trailing bytes",
+            cursor.remaining()
+        ));
+    }
+    Ok(uuids)
+}
+
+/// Connects one client and completes login, configuration and the play join.
+fn connect_and_login(
+    config: &LoadConfig,
+    index: usize,
+) -> Result<(WireClient, ClientOutcome, Vec<u8>), String> {
+    let stream = TcpStream::connect((config.host.as_str(), config.port))
+        .map_err(|error| format!("client {index} connect failed: {error}"))?;
+    let mut wire = WireClient::new(stream);
+    let mut outcome = ClientOutcome::new(index);
+    let username = config.username(index);
+    match login(&mut wire, config, &username, &mut outcome) {
+        Ok(player_info) => Ok((wire, outcome, player_info)),
+        Err(error) => {
+            wire.close_gracefully();
+            Err(format!("client {index} login failed: {error}"))
+        }
+    }
+}
+
+/// Accumulates tab-list entries until both expected users are visible.
+fn wait_for_tab_entries(
+    wire: &mut WireClient,
+    config: &LoadConfig,
+    outcome: &mut ClientOutcome,
+    seed: &[u8],
+    expected: &[(String, [u8; 16])],
+) -> Result<BTreeMap<[u8; 16], String>, String> {
+    let deadline = Instant::now() + TAB_VERIFY_DEADLINE;
+    wire.deadline = deadline;
+    let (_, seeded) = decode_player_info(seed)?;
+    let mut tab: BTreeMap<[u8; 16], String> = BTreeMap::new();
+    for entry in seeded {
+        tab.insert(entry.uuid, entry.username);
+    }
+    loop {
+        if expected
+            .iter()
+            .all(|(name, uuid)| tab.get(uuid).is_some_and(|seen| seen == name))
+        {
+            return Ok(tab);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for both tab entries; observed {tab:?}"
+            ));
+        }
+        let (id, body) = wire.read_play_frame(config, outcome)?;
+        if id == play::PLAYER_INFO {
+            let (_, entries) = decode_player_info(&body)?;
+            for entry in entries {
+                tab.insert(entry.uuid, entry.username);
+            }
+        }
+    }
+}
+
+/// Waits for a `player_remove` entry for `uuid` and returns its arrival time.
+fn wait_for_player_remove(
+    wire: &mut WireClient,
+    config: &LoadConfig,
+    outcome: &mut ClientOutcome,
+    uuid: [u8; 16],
+) -> Result<Instant, String> {
+    let deadline = Instant::now() + PLAYER_REMOVE_DEADLINE;
+    wire.deadline = deadline;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "player_remove for {:02x?} did not arrive within {:?}",
+                uuid, PLAYER_REMOVE_DEADLINE
+            ));
+        }
+        let (id, body) = wire.read_play_frame(config, outcome)?;
+        if id == play::PLAYER_REMOVE {
+            let removed = decode_player_remove(&body)?;
+            if removed.contains(&uuid) {
+                return Ok(Instant::now());
+            }
+        }
+    }
+}
+
+/// Verifies the TODO §7.1 two-client join and leave flow over the real wire.
+///
+/// Two synthetic clients use indices 0 and 1 of `config` (at least two clients
+/// must be configured). Both complete configuration and the play join, then
+/// each must observe both usernames and their offline UUIDs in `PLAYER_INFO`
+/// tab entries. Client 1 then disconnects and client 1's UUID must appear in a
+/// `PLAYER_REMOVE` (0x46) frame within [`PLAYER_REMOVE_DEADLINE`]. The ordinary
+/// [`run`] workload is untouched; this helper is a bounded, standalone check.
+pub fn verify_two_client_tab_list(config: &LoadConfig) -> Result<TabListVerification, String> {
+    config.validate()?;
+    if config.clients < 2 {
+        return Err("two-client verification requires at least two configured clients".to_owned());
+    }
+    let (mut first, mut first_outcome, first_seed) = connect_and_login(config, 0)?;
+    let (mut second, mut second_outcome, second_seed) = match connect_and_login(config, 1) {
+        Ok(connected) => connected,
+        Err(error) => {
+            first.close_gracefully();
+            return Err(error);
+        }
+    };
+
+    let expected = [
+        (config.username(0), offline_uuid(&config.username(0))),
+        (config.username(1), offline_uuid(&config.username(1))),
+    ];
+    let verification = (|| {
+        let first_tab = wait_for_tab_entries(
+            &mut first,
+            config,
+            &mut first_outcome,
+            &first_seed,
+            &expected,
+        )
+        .map_err(|error| format!("client 0 tab list: {error}"))?;
+        let second_tab = wait_for_tab_entries(
+            &mut second,
+            config,
+            &mut second_outcome,
+            &second_seed,
+            &expected,
+        )
+        .map_err(|error| format!("client 1 tab list: {error}"))?;
+        let removed_uuid = expected[1].1;
+        let disconnect_at = Instant::now();
+        second.close_gracefully();
+        let removed_at =
+            wait_for_player_remove(&mut first, config, &mut first_outcome, removed_uuid)
+                .map_err(|error| format!("client 0 player_remove: {error}"))?;
+        Ok(TabListVerification {
+            first_client_tab: first_tab,
+            second_client_tab: second_tab,
+            removed_uuid,
+            remove_latency: removed_at.saturating_duration_since(disconnect_at),
+        })
+    })();
+    first.close_gracefully();
+    verification
+}
+
 impl LoadReport {
     fn empty() -> Self {
         Self {
@@ -1147,6 +1408,24 @@ impl WireClient {
         outcome.bytes_in = self.bytes_in;
         outcome.bytes_out = self.bytes_out;
     }
+
+    /// Reads one play frame while keeping the client alive in the verification
+    /// loops: keep-alives are acknowledged and an explicit kick is an error.
+    fn read_play_frame(
+        &mut self,
+        config: &LoadConfig,
+        outcome: &mut ClientOutcome,
+    ) -> Result<(u32, Vec<u8>), String> {
+        let (id, body) = self.read_frame()?;
+        match id {
+            play::KEEP_ALIVE if config.keep_alive_responses => {
+                ack_play_keepalive(self, &body, outcome)?;
+            }
+            play::DISCONNECT => return Err(disconnect_reason(id, &body)),
+            _ => {}
+        }
+        Ok((id, body))
+    }
 }
 
 fn handshake(host: &str, port: u16) -> Vec<u8> {
@@ -1332,12 +1611,16 @@ fn skip_json_value(bytes: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+/// Completes login, configuration and the play join.
+///
+/// The returned bytes are the first `PLAYER_INFO` body, which the ordinary
+/// traffic loop ignores but the two-client verification needs as a seed.
 fn login(
     wire: &mut WireClient,
     config: &LoadConfig,
     username: &str,
     outcome: &mut ClientOutcome,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     wire.send(HANDSHAKE, &handshake(&config.host, config.port))?;
     wire.send(login::START, &login_start(username))?;
     if config.encryption {
@@ -1422,13 +1705,13 @@ fn login(
         return Err("invalid play login packet".to_owned());
     }
     let mut base = (0.5f64, 64.0f64, 0.5f64);
-    let mut saw_player_info = false;
+    let mut player_info = None;
     let deadline = Instant::now() + LOGIN_TIMEOUT;
-    while !saw_player_info && Instant::now() < deadline {
+    while player_info.is_none() && Instant::now() < deadline {
         let (id, body) = wire.read_frame()?;
         match id {
             play::POSITION => base = parse_base_position(&body)?,
-            play::PLAYER_INFO => saw_player_info = true,
+            play::PLAYER_INFO => player_info = Some(body),
             play::KEEP_ALIVE => {
                 if config.keep_alive_responses {
                     ack_play_keepalive(wire, &body, outcome)?;
@@ -1439,13 +1722,13 @@ fn login(
             _ => {}
         }
     }
-    if !saw_player_info {
+    let Some(player_info) = player_info else {
         return Err("play handshake did not reach player_info".to_owned());
-    }
+    };
     wire.send(play::PLAYER_LOADED, &[])?;
     // Each client owns its thread; the movement base stays thread-local.
     BASE_POSITION.with(|cell| cell.set(base));
-    Ok(())
+    Ok(player_info)
 }
 
 thread_local! {
@@ -1766,5 +2049,52 @@ report-file = \"acceptance.txt\"\n";
         );
         assert_eq!(bound_reason("a\tb"), "a b");
         assert!(bound_reason(&"x".repeat(200)).len() <= MAX_REASON_LEN + 3);
+    }
+
+    #[test]
+    fn player_info_and_remove_bodies_decode_with_26_3_layout() {
+        let first = [1u8; 16];
+        let second = [2u8; 16];
+        let entries = [
+            axion_protocol::packets::TabEntry {
+                uuid: &first,
+                name: "LoadPair00",
+                gamemode: 0,
+                latency: 0,
+            },
+            axion_protocol::packets::TabEntry {
+                uuid: &second,
+                name: "LoadPair01",
+                gamemode: 0,
+                latency: 0,
+            },
+        ];
+        let (actions, decoded) =
+            decode_player_info(&axion_protocol::packets::play_player_info_add(&entries)).unwrap();
+        assert_eq!(actions, 0x1d);
+        assert_eq!(
+            decoded,
+            vec![
+                TabObservation {
+                    uuid: first,
+                    username: "LoadPair00".to_owned(),
+                },
+                TabObservation {
+                    uuid: second,
+                    username: "LoadPair01".to_owned(),
+                },
+            ]
+        );
+        let body = axion_protocol::packets::play_player_remove(&[&second]);
+        assert_eq!(decode_player_remove(&body).unwrap(), vec![second]);
+
+        let mut truncated = axion_protocol::packets::play_player_info_add(&entries);
+        truncated.pop();
+        assert!(decode_player_info(&truncated).is_err());
+        assert!(decode_player_remove(&[0x7f]).is_err());
+        // INITIALIZE_CHAT is deliberately not guessed by this decoder.
+        let mut unknown_action = vec![0x02u8, 1];
+        unknown_action.extend_from_slice(&first);
+        assert!(decode_player_info(&unknown_action).is_err());
     }
 }
