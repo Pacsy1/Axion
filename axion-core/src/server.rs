@@ -30,8 +30,10 @@ use crate::console::{
 use crate::metrics_endpoint;
 use crate::observability::HealthStatus;
 use crate::persistence::{
-    prepare_data_paths as prepare_persistent_paths, record_from_connection, save_player,
+    load_player, prepare_data_paths as prepare_persistent_paths, record_from_connection,
+    save_player, PlayerRecord,
 };
+use crate::player::GameMode;
 use crate::plugins::PluginManager;
 use crate::security::ConnectionPermit;
 use crate::state::{
@@ -965,10 +967,76 @@ fn status_server_info(motd: &str, max_players: usize, online: usize) -> Vec<u8> 
     out.into_inner()
 }
 
+/// Maps a persisted game mode onto the numeric join-game field.
+fn game_mode_id(mode: GameMode) -> i8 {
+    match mode {
+        GameMode::Survival => 0,
+        GameMode::Creative => 1,
+        GameMode::Adventure => 2,
+        GameMode::Spectator => 3,
+    }
+}
+
+/// Restores a player's last saved position before join packets are sent.
+///
+/// Corrupt records are reported without blocking the login, so one bad file
+/// cannot prevent a player from connecting.
+fn restored_player(shared: &SharedState, connection: &Connection) -> Option<PlayerRecord> {
+    let profile = connection.profile()?;
+    match load_player(&shared.config().data_root, &profile.uuid) {
+        Ok(Some(record)) => {
+            connection.set_position(
+                record.position.0,
+                record.position.1,
+                record.position.2,
+                record.position.3,
+                record.position.4,
+            );
+            shared.log(
+                3,
+                &format!("restored player {} from disk", profile.username),
+            );
+            Some(record)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            shared.log(
+                1,
+                &format!("could not restore player {}: {error}", profile.username),
+            );
+            None
+        }
+    }
+}
+
 fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), String> {
     let Some(profile) = connection.profile() else {
         return Err("login profile missing".to_owned());
     };
+    let restored = restored_player(shared, connection);
+    let position = restored
+        .as_ref()
+        .map_or((0.5, 64.0, 0.5, 0.0, 0.0), |record| record.position);
+    let (health, food, saturation, game_mode) =
+        restored
+            .as_ref()
+            .map_or((20.0, 20, 5.0, SURVIVAL_GAMEMODE), |record| {
+                (
+                    record.health,
+                    record.food,
+                    record.saturation,
+                    game_mode_id(record.gamemode),
+                )
+            });
+    let previous_game_mode = if restored.is_some() {
+        game_mode as u8
+    } else {
+        PREVIOUS_GAMEMODE
+    };
+    let dimension = restored
+        .as_ref()
+        .map(|record| record.dimension.clone())
+        .unwrap_or_else(|| "minecraft:overworld".to_owned());
     connection.set_state(ClientState::Play);
     shared.add_player(connection.clone());
     if shared.events().emit_player(
@@ -994,10 +1062,10 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
             config.view_distance,
             config.simulation_distance,
             0,
-            "minecraft:overworld",
+            &dimension,
             VANILLA_HASHED_SEED,
-            SURVIVAL_GAMEMODE,
-            PREVIOUS_GAMEMODE,
+            game_mode,
+            previous_game_mode,
             false,
             OVERWORLD_SEA_LEVEL,
             shared.config().online_mode,
@@ -1009,18 +1077,20 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         packets::play::SPAWN_POSITION,
         packets::play_spawn_position("minecraft:overworld", 0, 64, 0, 0.0, 0.0),
     );
-    connection.set_position(0.5, 64.0, 0.5, 0.0, 0.0);
+    connection.set_position(position.0, position.1, position.2, position.3, position.4);
     send(
         shared,
         connection,
         packets::play::POSITION,
-        packets::play_position(1, 0.5, 64.0, 0.5, 0.0, 0.0, 0),
+        packets::play_position(
+            1, position.0, position.1, position.2, position.3, position.4, 0,
+        ),
     );
     send(
         shared,
         connection,
         packets::play::UPDATE_HEALTH,
-        packets::play_update_health(20.0, 20, 5.0),
+        packets::play_update_health(health, food, saturation),
     );
     send(
         shared,
@@ -1044,6 +1114,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     let sections = 24;
     let chunk_data = packets::empty_chunk_data(sections, 0);
     let radius = config.spawn_chunk_radius.clamp(0, 8);
+    let (chunk_x, chunk_z) = ((position.0 as i32) >> 4, (position.2 as i32) >> 4);
     send(
         shared,
         connection,
@@ -1051,8 +1122,8 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         packets::play_chunk_batch_start(),
     );
     let mut chunks = 0i32;
-    for cx in -radius..=radius {
-        for cz in -radius..=radius {
+    for cx in chunk_x - radius..=chunk_x + radius {
+        for cz in chunk_z - radius..=chunk_z + radius {
             send(
                 shared,
                 connection,
@@ -1074,12 +1145,12 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         packets::play::CHUNK_BATCH_FINISHED,
         packets::play_chunk_batch_finished(chunks),
     );
-    connection.set_view_position(0, 0);
+    connection.set_view_position(chunk_x, chunk_z);
     send(
         shared,
         connection,
         packets::play::UPDATE_VIEW_POSITION,
-        packets::play_update_view_position(0, 0),
+        packets::play_update_view_position(chunk_x, chunk_z),
     );
 
     broadcast_player_info(shared);
@@ -1374,6 +1445,102 @@ mod tests {
             }),
             "timing line missing from {history:?}"
         );
+        drop(server);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn graceful_stop_saves_before_stopped_event_and_restart_restores_position() {
+        let root = unique_temp_path("restart-restore");
+        std::fs::create_dir_all(&root).unwrap();
+        let uuid = [7u8; 16];
+        let position = (123.5, 70.0, -42.25, 1.0, -0.5);
+        let mut config = ServerConfig::default();
+        config.data_root = root.clone();
+        config.audit_log = false;
+        config.autosave_ticks = 0;
+        config.backup_keep = 0;
+        config.spawn_chunk_radius = 0;
+
+        let mut first = Server::new(config.clone());
+        let shared = Arc::clone(first.shared());
+        let (socket, _peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:9".parse().unwrap(), 1).unwrap());
+        connection.set_profile(crate::state::PlayerProfile {
+            username: "Alex".to_owned(),
+            uuid,
+            entity_id: 1,
+        });
+        connection.set_state(ClientState::Play);
+        connection.set_position(position.0, position.1, position.2, position.3, position.4);
+        shared.add_player(Arc::clone(&connection));
+
+        let saved_at_stop = Arc::new(Mutex::new(None));
+        let event_root = root.clone();
+        let event_saved = Arc::clone(&saved_at_stop);
+        let subscription = shared
+            .events()
+            .subscribe(EVENT_SERVER_STOPPED, 0, move |_, _| {
+                match load_player(&event_root, &uuid) {
+                    Ok(Some(record)) => *event_saved.lock().unwrap() = Some(record.position),
+                    Ok(None) => {}
+                    Err(error) => panic!("stopped event saw an unreadable save: {error}"),
+                }
+            });
+
+        first.shutdown();
+        drop(subscription);
+        assert_eq!(*saved_at_stop.lock().unwrap(), Some(position));
+        drop(first);
+
+        let second = Server::new(config);
+        let (socket, _peer) = tcp_pair();
+        let rejoined =
+            Arc::new(Connection::new(socket, "127.0.0.1:10".parse().unwrap(), 2).unwrap());
+        rejoined.set_profile(crate::state::PlayerProfile {
+            username: "Alex".to_owned(),
+            uuid,
+            entity_id: 2,
+        });
+        enter_play(second.shared(), &rejoined).unwrap();
+        assert_eq!(rejoined.position(), position);
+        drop(second);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn shutdown_survives_a_player_save_failure() {
+        let root = unique_temp_path("save-failure");
+        std::fs::create_dir_all(&root).unwrap();
+        let uuid = [9u8; 16];
+        let mut config = ServerConfig::default();
+        config.data_root = root.clone();
+        config.audit_log = false;
+        config.autosave_ticks = 0;
+        config.backup_keep = 0;
+        config.save_on_stop = true;
+
+        let mut server = Server::new(config);
+        let (socket, _peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:11".parse().unwrap(), 3).unwrap());
+        connection.set_profile(crate::state::PlayerProfile {
+            username: "Alex".to_owned(),
+            uuid,
+            entity_id: 3,
+        });
+        connection.set_state(ClientState::Play);
+        connection.set_position(1.0, 64.0, 2.0, 0.0, 0.0);
+        server.shared().add_player(Arc::clone(&connection));
+        std::fs::create_dir_all(crate::persistence::player_path(&root, &uuid)).unwrap();
+
+        server.shutdown();
+        assert_eq!(server.shared().lifecycle_state(), LifecycleState::Stopped);
+        let history = server.shared().log_sink().history().snapshot();
+        assert!(history
+            .iter()
+            .any(|record| record.message.contains("autosave shutdown failed for Alex")));
         drop(server);
         std::fs::remove_dir_all(&root).unwrap();
     }
