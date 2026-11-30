@@ -344,6 +344,60 @@ static BLOCK_STATES: &[(&str, i32)] = &[
     ("minecraft:polished_deepslate", 28337),
 ];
 
+/// Produces chunk columns for the world.
+///
+/// Implementations must be deterministic: the same key must always yield the
+/// same column, because columns are regenerated whenever they are streamed.
+/// The server installs one generator via `Server::set_world_generator`; the
+/// default is [`EmptyWorldGenerator`].
+pub trait WorldGenerator: Send + Sync {
+    /// Generates the column at `key`, including its heightmaps.
+    fn generate(&self, key: ChunkKey) -> ChunkColumn;
+
+    /// Overworld block `(x, z)` where new players spawn; the origin by default.
+    ///
+    /// Must be deterministic for a given generator, like [`Self::generate`].
+    fn spawn_point(&self) -> (i32, i32) {
+        (0, 0)
+    }
+}
+
+/// A generator that produces all-air columns (the pre-terrain MVP behaviour).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EmptyWorldGenerator;
+
+impl WorldGenerator for EmptyWorldGenerator {
+    fn generate(&self, key: ChunkKey) -> ChunkColumn {
+        let mut column = ChunkColumn::new(key, 0);
+        for z in 0..16 {
+            for x in 0..16 {
+                let _ = column.heightmaps_mut().set(x, z, 63, 63);
+            }
+        }
+        column
+    }
+}
+
+/// Converts a `level-seed` string to a 64-bit seed with vanilla semantics.
+///
+/// A value that parses as a signed 64-bit integer is used directly; any other
+/// non-empty text uses Java's `String.hashCode()` (sign-extended), and an
+/// empty value maps to `0`.
+pub fn parse_level_seed(text: &str) -> i64 {
+    let text = text.trim();
+    if text.is_empty() {
+        return 0;
+    }
+    if let Ok(seed) = text.parse::<i64>() {
+        return seed;
+    }
+    let mut hash: i32 = 0;
+    for unit in text.encode_utf16() {
+        hash = hash.wrapping_mul(31).wrapping_add(i32::from(unit));
+    }
+    i64::from(hash)
+}
+
 /// Resolves a biome holder id from the vendored `minecraft:worldgen/biome` registry.
 ///
 /// The returned id is the index in the registry sent during configuration, which is

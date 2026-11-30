@@ -2,7 +2,7 @@
 
 Axion is an experimental Minecraft Java **26.3** (protocol **777**) server written in Rust. It is designed to be small, fast to start, and extensible from day one through a stable plugin API. See [COMPATIBILITY.md](COMPATIBILITY.md) for the supported-version policy and data provenance.
 
-> **Status: 0.1 / playable skeleton.** Axion implements the networking handshake, status ping, offline and Mojang-authenticated online login, AES-128-CFB8 encryption, zlib packet compression, configuration/registries, spawn chunks, player list, chat broadcast, keep-alive, tick loop, and plugin loading. It does **not** yet implement world generation/persistence, inventories, survival mechanics or dimensions.
+> **Status: 0.1 / playable skeleton.** Axion implements the networking handshake, status ping, offline and Mojang-authenticated online login, AES-128-CFB8 encryption, zlib packet compression, configuration/registries, spawn chunks, player list, chat broadcast, keep-alive, tick loop, seeded noise terrain generation (overworld), and plugin loading. It does **not** yet implement world persistence, caves/trees/structures, inventories, survival mechanics or dimensions.
 
 ## Highlights
 
@@ -53,6 +53,7 @@ max-players = 20
 view-distance = 8
 simulation-distance = 8
 spawn-chunk-radius = 2
+level-seed = 12345
 plugins-dir = plugins
 online-mode = false
 encryption = false
@@ -78,6 +79,7 @@ The `axion` binary uses `ServerConfig::load`, which warns on unknown keys and in
 | `encryption` | bool | `false` | AES-128-CFB8; forced on by online mode |
 | `compression-threshold` | `i32` | `256` | Strict range `-1..=1048576`; `-1` disables compression |
 | `spawn-chunk-radius` | `i32` | `2` | Strict range `0..=8` |
+| `level-seed` | string | empty (seed `0`); new `server.toml` files get a random seed | Integer used as-is; other text hashed like vanilla (`String.hashCode`). Restart required |
 | `max-connections-per-ip` | `usize` | `8` | Strict range `1..=1000`; simultaneous connections |
 | `connection-rate-window-seconds` | `u64` | `1` | Strict range `1..=3600`; raw accept throttle window |
 | `connection-rate-per-ip` | `usize` | `32` | Strict range `1..=1000`; raw accepts per IP per window |

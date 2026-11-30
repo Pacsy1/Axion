@@ -1,11 +1,20 @@
-//! Simple flat world generation for the Axion Minecraft server.
+//! World generation for the Axion Minecraft server.
 //!
-//! Until the full vanilla noise terrain lands (§6.8 of the workspace `TODO.md`)
-//! the world is a single grounded flat platform: a [`SIMPLE_PLATFORM_SIZE`] by
-//! [`SIMPLE_PLATFORM_SIZE`] footprint of solid blocks topped with grass at
-//! [`SIMPLE_PLATFORM_TOP_Y`], so a player joining has ground to stand on.
+//! [`NoiseWorldGenerator`] is the default overworld generator: seeded
+//! continent/hill/ridge noise for terrain height, temperature/humidity noise
+//! for biomes, a bedrock floor, stone with scattered ores, biome surface
+//! layers (grass, sand, gravel, snow) and oceans filled to sea level 63.
+//!
+//! The older [`generate_simple_world_column`] 3x3 platform is kept for tests
+//! and tooling that want a minimal world.
 
-pub use axion_core::world::{biome_id, BlockState, ChunkColumn, ChunkKey, Dimension, HeightmapSet};
+pub mod noise;
+pub mod terrain;
+
+pub use axion_core::world::{
+    biome_id, BlockState, ChunkColumn, ChunkKey, Dimension, HeightmapSet, WorldGenerator,
+};
+pub use terrain::{Biome, ColumnSample, NoiseWorldGenerator};
 
 /// Overworld sea level used by the simple spawn platform and heightmap fixtures.
 pub const OVERWORLD_SEA_LEVEL: i32 = 63;

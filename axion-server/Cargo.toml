@@ -13,3 +13,4 @@ path = "src/main.rs"
 [dependencies]
 axion-api = { path = "../axion-api" }
 axion-core = { path = "../axion-core" }
+axion-worldgen = { path = "../axion-worldgen" }

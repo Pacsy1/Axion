@@ -1664,22 +1664,27 @@ fn restored_player(shared: &SharedState, connection: &Connection) -> Option<Play
 
 const CHUNK_SECTIONS: usize = 24;
 
-/// Encodes one flat 26.3 column with vanilla-typed heightmaps.
-fn generated_chunk_body(cx: i32, cz: i32) -> Result<Vec<u8>, String> {
-    let mut column = ChunkColumn::new(ChunkKey::new(Dimension::Overworld, cx, cz), 0);
-    for z in 0..16 {
-        for x in 0..16 {
-            let _ = column.heightmaps_mut().set(
-                x,
-                z,
-                OVERWORLD_SEA_LEVEL as i16,
-                OVERWORLD_SEA_LEVEL as i16,
-            );
-        }
-    }
+/// Generates and encodes one 26.3 overworld column with the installed generator.
+fn generated_chunk_body(shared: &SharedState, cx: i32, cz: i32) -> Result<Vec<u8>, String> {
+    let column: ChunkColumn =
+        shared
+            .world_generator()
+            .generate(ChunkKey::new(Dimension::Overworld, cx, cz));
     column
         .encode_map_chunk_body()
         .map_err(|error| format!("could not encode chunk ({cx}, {cz}): {error}"))
+}
+
+/// World spawn block `(x, y, z)`: the generator's spawn column, with `y` one
+/// above its highest non-air block so fresh players land on the ground (or
+/// the water surface, if the generator could only offer an ocean).
+fn world_spawn(shared: &SharedState) -> (i32, i32, i32) {
+    let generator = shared.world_generator();
+    let (x, z) = generator.spawn_point();
+    let column = generator.generate(ChunkKey::new(Dimension::Overworld, x >> 4, z >> 4));
+    let index = ((z & 15) * 16 + (x & 15)) as usize;
+    let surface = i32::from(column.heightmaps().world_surface()[index]);
+    (x, surface.max(OVERWORLD_SEA_LEVEL) + 1, z)
 }
 
 /// Sends one complete `chunk_batch_start`/chunks/`chunk_batch_finished` run.
@@ -1695,7 +1700,7 @@ fn send_chunk_batch(
         packets::play_chunk_batch_start(),
     );
     for &(cx, cz) in chunks {
-        let chunk = generated_chunk_body(cx, cz)?;
+        let chunk = generated_chunk_body(shared, cx, cz)?;
         send(shared, connection, packets::play::MAP_CHUNK, chunk);
         send(
             shared,
@@ -1734,9 +1739,17 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         return Err("login profile missing".to_owned());
     };
     let restored = restored_player(shared, connection);
-    let position = restored
-        .as_ref()
-        .map_or((0.5, 64.0, 0.5, 0.0, 0.0), |record| record.position);
+    let (spawn_x, spawn_y, spawn_z) = world_spawn(shared);
+    let position = restored.as_ref().map_or(
+        (
+            f64::from(spawn_x) + 0.5,
+            f64::from(spawn_y),
+            f64::from(spawn_z) + 0.5,
+            0.0,
+            0.0,
+        ),
+        |record| record.position,
+    );
     let (health, food, saturation, game_mode) =
         restored
             .as_ref()
@@ -1799,7 +1812,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
         shared,
         connection,
         packets::play::SPAWN_POSITION,
-        packets::play_spawn_position("minecraft:overworld", 0, 64, 0, 0.0, 0.0),
+        packets::play_spawn_position("minecraft:overworld", spawn_x, spawn_y, spawn_z, 0.0, 0.0),
     );
     connection.set_position(position.0, position.1, position.2, position.3, position.4);
     update_entity_position(shared, connection);
@@ -1851,7 +1864,11 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     );
 
     let radius = config.spawn_chunk_radius.clamp(0, view_distance);
-    let (chunk_x, chunk_z) = ((position.0 as i32) >> 4, (position.2 as i32) >> 4);
+    // Floor, not truncate: block -0.5 is in chunk -1, not chunk 0.
+    let (chunk_x, chunk_z) = (
+        (position.0.floor() as i32) >> 4,
+        (position.2.floor() as i32) >> 4,
+    );
     let mut ordered = view_chunks(chunk_x, chunk_z, view_distance);
     let initial_count = (2 * radius + 1).pow(2) as usize;
     let initial: Vec<_> = ordered.drain(..initial_count.min(ordered.len())).collect();

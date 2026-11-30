@@ -34,6 +34,7 @@ use crate::persistence::{recover_corrupt_files, BackupStore};
 use crate::player::{EntityKind, EntityRegistry};
 use crate::security::{ConnectionLimiter, IdentityGate, LoginThrottle, ThrottleDecision};
 use crate::timing::TimingSummary;
+use crate::world::{EmptyWorldGenerator, WorldGenerator};
 use crate::ServerConfig;
 
 /// Maximum number of characters kept from one chat or system message.
@@ -1029,6 +1030,7 @@ pub struct SharedState {
     identity_gate: IdentityGate,
     permissions: Mutex<PermissionState>,
     audit: Arc<AuditLog>,
+    world_generator: RwLock<Arc<dyn WorldGenerator>>,
 }
 
 impl SharedState {
@@ -1155,6 +1157,7 @@ impl SharedState {
             identity_gate,
             permissions: Mutex::new(permissions),
             audit,
+            world_generator: RwLock::new(Arc::new(EmptyWorldGenerator)),
         })
     }
 
@@ -1167,6 +1170,22 @@ impl SharedState {
     pub fn rsa_key(&self) -> Result<Arc<RsaKeyPair>, String> {
         self.encryption_key
             .get_or_init(|| RsaKeyPair::generate().map(Arc::new))
+            .clone()
+    }
+
+    /// Installs the generator used for every column streamed to players.
+    pub fn set_world_generator(&self, generator: Arc<dyn WorldGenerator>) {
+        *self
+            .world_generator
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = generator;
+    }
+
+    /// The generator used for every column streamed to players.
+    pub fn world_generator(&self) -> Arc<dyn WorldGenerator> {
+        self.world_generator
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 

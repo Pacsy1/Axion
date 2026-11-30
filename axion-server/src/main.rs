@@ -8,10 +8,12 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axion_core::observability::{HealthMonitor, LogSink};
+use axion_core::world::parse_level_seed;
 use axion_core::{
     atomic_write, Server, ServerConfig, StartupError, EXIT_CONFIG, EXIT_IO, GAME_VERSION,
     PROTOCOL_VERSION, VERSION,
 };
+use axion_worldgen::NoiseWorldGenerator;
 
 fn main() -> ExitCode {
     let handle = thread::Builder::new()
@@ -31,6 +33,7 @@ fn run() -> ExitCode {
         Err(action) => return action,
     };
 
+    let fresh_seed = (!options.config.exists()).then(random_level_seed);
     let config_start = Instant::now();
     let (mut config, warnings) = match load_config(&options.config) {
         Ok(config) => config,
@@ -40,13 +43,14 @@ fn run() -> ExitCode {
         }
     };
     let config_elapsed = config_start.elapsed();
-    if !options.config.exists() {
-        if let Err(error) = write_default_config(&options.config) {
+    if let Some(seed) = fresh_seed {
+        if let Err(error) = write_default_config(&options.config, &seed) {
             eprintln!(
                 "warning: could not write {}: {error}",
                 options.config.display()
             );
         }
+        config.level_seed = seed;
     }
     if config.online_mode && !config.encryption {
         eprintln!("note: online mode requires encryption; enabling encrypted login");
@@ -57,7 +61,11 @@ fn run() -> ExitCode {
     }
 
     let hook_config = config.clone();
+    let seed = parse_level_seed(&config.level_seed);
     let mut server = Server::new(config);
+    server
+        .shared()
+        .set_world_generator(Arc::new(NoiseWorldGenerator::new(seed)));
     server.shared().record_timing("config", config_elapsed);
     server.shared().set_config_path(&options.config);
     install_crash_hook(
@@ -236,7 +244,7 @@ fn redact_addresses(line: &str) -> String {
     out
 }
 
-fn default_config_text() -> String {
+fn default_config_text(level_seed: &str) -> String {
     let mut out = String::new();
     out.push_str("# Axion server configuration\n");
     out.push_str("# key = value (strings may be quoted)\n");
@@ -252,6 +260,8 @@ fn default_config_text() -> String {
     out.push_str("view-distance = 8\n");
     out.push_str("simulation-distance = 8\n");
     out.push_str("spawn-chunk-radius = 2\n");
+    out.push_str("# World seed: an integer, or any text (hashed like vanilla).\n");
+    let _ = writeln!(out, "level-seed = {}", level_seed);
     out.push_str("plugins-dir = plugins\n");
     out.push_str("online-mode = false\n");
     out.push_str("encryption = false\n");
@@ -291,8 +301,20 @@ fn default_config_text() -> String {
     out
 }
 
-fn write_default_config(path: &PathBuf) -> std::io::Result<()> {
-    atomic_write(path, default_config_text().as_bytes())
+/// Picks a fresh world seed for a newly generated `server.toml`.
+///
+/// Only used once, when the config file is first written; the seed is then
+/// persisted so every later start regenerates the same terrain.
+fn random_level_seed() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    let mixed = axion_worldgen::noise::splitmix64(nanos ^ u64::from(std::process::id()));
+    (mixed as i64).to_string()
+}
+
+fn write_default_config(path: &PathBuf, level_seed: &str) -> std::io::Result<()> {
+    atomic_write(path, default_config_text(level_seed).as_bytes())
 }
 
 #[cfg(test)]
@@ -305,7 +327,7 @@ mod tests {
 
     #[test]
     fn default_config_carries_observability_keys() {
-        let text = default_config_text();
+        let text = default_config_text("0");
         assert!(text.contains(&format!(
             "motd = \"Axion {} - fast, lightweight, extensible\"",
             GAME_VERSION
@@ -380,7 +402,7 @@ mod tests {
 
     #[test]
     fn default_config_is_strictly_valid() {
-        let (config, warnings) = ServerConfig::parse_strict(&default_config_text())
+        let (config, warnings) = ServerConfig::parse_strict(&default_config_text("0"))
             .expect("generated config must pass strict validation");
         assert!(warnings.is_empty());
         assert_eq!(config.config_version, 1);

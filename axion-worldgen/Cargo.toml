@@ -1,6 +1,6 @@
 [package]
 name = "axion-worldgen"
-description = "Simple flat world generation for the Axion Minecraft server"
+description = "Seeded noise world generation for the Axion Minecraft server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -88,6 +88,9 @@ pub struct ServerConfig {
     pub compression_threshold: i32,
     /// Number of chunk columns sent around the spawn on join (radius).
     pub spawn_chunk_radius: i32,
+    /// World seed text; integers are used directly, other text is hashed like
+    /// vanilla (`String.hashCode`), and an empty value means seed `0`.
+    pub level_seed: String,
     /// Ticks between automatic player-data saves; zero disables periodic saves.
     pub autosave_ticks: u64,
     /// Tick heartbeat staleness that triggers the watchdog, in milliseconds.
@@ -166,6 +169,7 @@ impl Default for ServerConfig {
             encryption: false,
             compression_threshold: 256,
             spawn_chunk_radius: 2,
+            level_seed: String::new(),
             autosave_ticks: 6000,
             tick_watchdog_ms: 1000,
             save_on_stop: true,
@@ -466,6 +470,7 @@ impl ServerConfig {
                     Err(_) => errors.push(format!("server.toml:{line_number}: invalid port")),
                 },
                 "motd" => config.motd = value,
+                "level-seed" => config.level_seed = value,
                 "max-players" => match value.parse() {
                     Ok(max) => config.max_players = max,
                     Err(_) => {
@@ -852,6 +857,7 @@ fn restart_required_changes(current: &ServerConfig, next: &ServerConfig) -> Vec<
         ("data-root", current.data_root != next.data_root),
         ("bind", current.bind != next.bind),
         ("port", current.port != next.port),
+        ("level-seed", current.level_seed != next.level_seed),
         ("max-players", current.max_players != next.max_players),
         ("view-distance", current.view_distance != next.view_distance),
         (
