@@ -63,6 +63,131 @@ pub fn sanitize_chat_text(input: &str) -> String {
     output
 }
 
+/// Client particle preference from `packet_common_settings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParticleStatus {
+    /// Render all particles.
+    All,
+    /// Render fewer particles.
+    Decreased,
+    /// Render minimal particles.
+    Minimal,
+}
+
+impl ParticleStatus {
+    /// Decodes the protocol 777 particle-status id.
+    pub fn from_id(id: i32) -> Option<Self> {
+        match id {
+            0 => Some(Self::All),
+            1 => Some(Self::Decreased),
+            2 => Some(Self::Minimal),
+            _ => None,
+        }
+    }
+
+    /// Returns the protocol 777 particle-status id.
+    pub fn id(self) -> i32 {
+        match self {
+            Self::All => 0,
+            Self::Decreased => 1,
+            Self::Minimal => 2,
+        }
+    }
+}
+
+/// Parsed `packet_common_settings` shared by configuration and play states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientSettings {
+    /// Client locale, such as `en_us`.
+    pub locale: String,
+    /// Requested view distance clamped to `1..=32`.
+    pub view_distance: i32,
+    /// Chat flags from the client.
+    pub chat_flags: i32,
+    /// Whether the client accepts chat colours.
+    pub chat_colors: bool,
+    /// Bitmask of displayed skin parts.
+    pub skin_parts: u8,
+    /// Main hand: `0` for left, `1` for right.
+    pub main_hand: i32,
+    /// Whether text filtering is enabled.
+    pub text_filtering: bool,
+    /// Whether the client allows server listing.
+    pub server_listing: bool,
+    /// Requested particle density.
+    pub particle_status: ParticleStatus,
+}
+
+impl Default for ClientSettings {
+    fn default() -> Self {
+        Self {
+            locale: "en_us".to_owned(),
+            view_distance: 10,
+            chat_flags: 0,
+            chat_colors: true,
+            skin_parts: 0x7f,
+            main_hand: 1,
+            text_filtering: false,
+            server_listing: true,
+            particle_status: ParticleStatus::All,
+        }
+    }
+}
+
+impl ClientSettings {
+    /// Decodes one protocol 777 `packet_common_settings` body.
+    pub fn decode(body: &[u8]) -> Result<Self, String> {
+        let mut cursor = axion_protocol::Cursor::new(body);
+        let settings = Self {
+            locale: cursor
+                .read_string()
+                .map_err(|error| format!("invalid locale: {error}"))?,
+            view_distance: i32::from(
+                cursor
+                    .read_i8()
+                    .map_err(|error| format!("invalid view distance: {error}"))?,
+            ),
+            chat_flags: cursor
+                .read_varint()
+                .map_err(|error| format!("invalid chat flags: {error}"))?,
+            chat_colors: cursor
+                .read_bool()
+                .map_err(|error| format!("invalid chat colour flag: {error}"))?,
+            skin_parts: cursor
+                .read_u8()
+                .map_err(|error| format!("invalid skin parts: {error}"))?,
+            main_hand: cursor
+                .read_varint()
+                .map_err(|error| format!("invalid main hand: {error}"))?,
+            text_filtering: cursor
+                .read_bool()
+                .map_err(|error| format!("invalid text-filtering flag: {error}"))?,
+            server_listing: cursor
+                .read_bool()
+                .map_err(|error| format!("invalid server-listing flag: {error}"))?,
+            particle_status: ParticleStatus::from_id(
+                cursor
+                    .read_varint()
+                    .map_err(|error| format!("invalid particle status: {error}"))?,
+            )
+            .ok_or_else(|| "unknown particle status".to_owned())?,
+        };
+        if settings.locale.is_empty()
+            || settings.locale.chars().any(|ch| ch.is_control())
+            || settings.locale.len() > 16
+        {
+            return Err("invalid locale".to_owned());
+        }
+        if !(1..=32).contains(&settings.view_distance) {
+            return Err("view distance is outside 1..=32".to_owned());
+        }
+        if !(0..=2).contains(&settings.chat_flags) || !(0..=1).contains(&settings.main_hand) {
+            return Err("invalid settings enum".to_owned());
+        }
+        Ok(settings)
+    }
+}
+
 /// Protocol state of one connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -273,6 +398,7 @@ pub struct Connection {
     closed: AtomicBool,
     view_position: RwLock<(i32, i32)>,
     position: RwLock<(f64, f64, f64, f32, f32)>,
+    settings: RwLock<Option<ClientSettings>>,
 }
 
 impl Connection {
@@ -299,6 +425,7 @@ impl Connection {
             closed: AtomicBool::new(false),
             view_position: RwLock::new((i32::MAX, i32::MAX)),
             position: RwLock::new((0.5, 64.0, 0.5, 0.0, 0.0)),
+            settings: RwLock::new(None),
         })
     }
 
@@ -380,6 +507,19 @@ impl Connection {
     /// Latest known player position and rotation.
     pub fn position(&self) -> (f64, f64, f64, f32, f32) {
         *self.position.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stores the latest client settings, replacing any earlier value.
+    pub fn set_settings(&self, settings: ClientSettings) {
+        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Some(settings);
+    }
+
+    /// Returns the latest parsed client settings.
+    pub fn settings(&self) -> Option<ClientSettings> {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Records a player position update.

@@ -37,8 +37,8 @@ use crate::player::{is_finite_position, normalize_yaw, GameMode};
 use crate::plugins::PluginManager;
 use crate::security::ConnectionPermit;
 use crate::state::{
-    inbound_kind, sanitize_chat_text, ClientState, Connection, LifecycleError, LifecycleState,
-    ReadOutcome, SharedState,
+    inbound_kind, sanitize_chat_text, ClientSettings, ClientState, Connection, LifecycleError,
+    LifecycleState, ReadOutcome, SharedState,
 };
 use crate::ServerConfig;
 
@@ -62,6 +62,7 @@ const CONFIG_PONG: u32 = 0x05;
 const CONFIG_RESOURCE_PACK_RECEIVE: u32 = 0x06;
 const CONFIG_CUSTOM_CLICK_ACTION: u32 = 0x08;
 const CONFIG_ACCEPT_CODE_OF_CONDUCT: u32 = 0x09;
+const PLAY_SETTINGS: u32 = 0x0e;
 
 /// Successful process exit.
 pub const EXIT_OK: u8 = 0;
@@ -820,8 +821,12 @@ fn handle_packet(
                     return Err("invalid configuration payload channel".to_owned());
                 }
             }
-            packets::config::SETTINGS
-            | packets::config::SELECT_KNOWN_PACKS
+            packets::config::SETTINGS => {
+                let settings = ClientSettings::decode(body)
+                    .map_err(|error| format!("invalid configuration settings: {error}"))?;
+                connection.set_settings(settings);
+            }
+            packets::config::SELECT_KNOWN_PACKS
             | CONFIG_COOKIE_RESPONSE
             | CONFIG_RESOURCE_PACK_RECEIVE
             | CONFIG_CUSTOM_CLICK_ACTION
@@ -1341,6 +1346,11 @@ fn handle_play(
     body: &[u8],
 ) -> Result<(), String> {
     match id {
+        PLAY_SETTINGS => {
+            let settings = ClientSettings::decode(body)
+                .map_err(|error| format!("invalid settings: {error}"))?;
+            connection.set_settings(settings);
+        }
         packets::play::TELEPORT_CONFIRM => {
             let Some((teleport_id, x, y, z, y_rot, x_rot)) = packets::parse_teleport_confirm(body)
             else {
@@ -1493,6 +1503,20 @@ mod tests {
         (server, peer)
     }
 
+    fn settings_body() -> Vec<u8> {
+        let mut out = Writer::new();
+        out.write_string("en_us")
+            .write_u8(8)
+            .write_varint(0)
+            .write_bool(true)
+            .write_u8(0x7f)
+            .write_varint(1)
+            .write_bool(false)
+            .write_bool(true)
+            .write_varint(0);
+        out.into_inner()
+    }
+
     fn unique_temp_path(tag: &str) -> PathBuf {
         let sequence = TEST_PATH_SEQUENCE.fetch_add(1, AtomicOrdering::SeqCst);
         std::env::temp_dir().join(format!("axion-{tag}-{}-{sequence}", std::process::id()))
@@ -1605,6 +1629,41 @@ mod tests {
     }
 
     #[test]
+    fn client_settings_are_stored_in_config_and_play_states() {
+        let shared = SharedState::new(ServerConfig::default());
+        let (socket, _peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:42".parse().unwrap(), 42).unwrap());
+        connection.set_state(ClientState::Config);
+        handle_packet(
+            &shared,
+            &connection,
+            packets::config::SETTINGS,
+            &settings_body(),
+        )
+        .unwrap();
+        let settings = connection.settings().unwrap();
+        assert_eq!(settings.locale, "en_us");
+        assert_eq!(settings.view_distance, 8);
+        assert!(settings.chat_colors);
+        assert_eq!(settings.skin_parts, 0x7f);
+        assert_eq!(settings.main_hand, 1);
+        assert!(!settings.text_filtering);
+        assert!(settings.server_listing);
+        assert_eq!(settings.particle_status, crate::state::ParticleStatus::All);
+
+        connection.set_state(ClientState::Play);
+        let mut updated = settings_body();
+        updated[0] = 2; // VarInt locale length prefix before "de".
+        updated.splice(1..6, b"de".iter().copied());
+        handle_packet(&shared, &connection, PLAY_SETTINGS, &updated).unwrap();
+        assert_eq!(connection.settings().unwrap().locale, "de");
+
+        assert!(handle_packet(&shared, &connection, PLAY_SETTINGS, &[1, b'x']).is_err());
+        connection.close();
+    }
+
+    #[test]
     fn vanilla_configuration_packets_are_accepted() {
         let shared = SharedState::new(ServerConfig::default());
         let (socket, _peer) = tcp_pair();
@@ -1624,8 +1683,16 @@ mod tests {
         )
         .unwrap();
 
-        for id in [
+        handle_packet(
+            &shared,
+            &connection,
             packets::config::SETTINGS,
+            &settings_body(),
+        )
+        .unwrap();
+        assert_eq!(connection.settings().unwrap().view_distance, 8);
+
+        for id in [
             packets::config::SELECT_KNOWN_PACKS,
             CONFIG_COOKIE_RESPONSE,
             CONFIG_RESOURCE_PACK_RECEIVE,

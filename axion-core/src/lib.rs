@@ -56,7 +56,8 @@ pub use server::{
     EXIT_PLUGIN, EXIT_SMOKE,
 };
 pub use state::{
-    ClientState, Connection, Lifecycle, LifecycleError, LifecycleState, PlayerProfile, SharedState,
+    ClientSettings, ClientState, Connection, Lifecycle, LifecycleError, LifecycleState,
+    ParticleStatus, PlayerProfile, SharedState,
 };
 pub use timing::TimingSummary;
 
