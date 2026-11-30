@@ -37,7 +37,8 @@ use crate::player::{is_finite_position, normalize_yaw, GameMode};
 use crate::plugins::PluginManager;
 use crate::security::ConnectionPermit;
 use crate::state::{
-    inbound_kind, ClientState, Connection, LifecycleError, LifecycleState, ReadOutcome, SharedState,
+    inbound_kind, sanitize_chat_text, ClientState, Connection, LifecycleError, LifecycleState,
+    ReadOutcome, SharedState,
 };
 use crate::ServerConfig;
 
@@ -1323,8 +1324,12 @@ fn handle_play(
             }
         }
         packets::play::CHAT_MESSAGE => {
-            let message = packets::parse_chat_message(body)
+            let raw = packets::parse_chat_message(body)
                 .ok_or_else(|| "invalid chat message".to_owned())?;
+            let message = sanitize_chat_text(&raw);
+            if message.is_empty() {
+                return Ok(());
+            }
             let profile = connection
                 .profile()
                 .ok_or_else(|| "profile missing".to_owned())?;
@@ -1348,7 +1353,7 @@ fn handle_play(
                 return Ok(());
             }
             if !message.is_empty() {
-                shared.broadcast_message(&format!("<{}> {}", profile.username, message));
+                shared.broadcast_chat(&profile.username, &message);
             }
         }
         packets::play::TICK_END | packets::play::PLAYER_LOADED => {}

@@ -126,7 +126,7 @@ impl CommandSink for ConsoleSink<'_> {
 
     fn broadcast(&self, message: &str) {
         self.shared.log(2, message);
-        self.shared.broadcast_message(message);
+        self.shared.broadcast_system(message);
     }
 }
 
@@ -142,7 +142,7 @@ impl CommandSink for PlayerSink<'_> {
 
     fn broadcast(&self, message: &str) {
         self.shared.log(2, message);
-        self.shared.broadcast_message(message);
+        self.shared.broadcast_system(message);
     }
 }
 

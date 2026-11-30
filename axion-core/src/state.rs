@@ -34,6 +34,35 @@ use crate::security::{ConnectionLimiter, IdentityGate, LoginThrottle, ThrottleDe
 use crate::timing::TimingSummary;
 use crate::ServerConfig;
 
+/// Maximum number of characters kept from one chat or system message.
+pub const MAX_CHAT_MESSAGE_LEN: usize = 256;
+
+/// Removes control characters and legacy colour codes from chat text.
+///
+/// Messages are trimmed before filtering and truncated to
+/// [`MAX_CHAT_MESSAGE_LEN`] characters so plugin replacements cannot smuggle
+/// oversized or terminal-unsafe text into broadcast packets.
+pub fn sanitize_chat_text(input: &str) -> String {
+    let mut chars = input.trim().chars().peekable();
+    let mut output = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '§' {
+            if chars
+                .peek()
+                .is_some_and(|next| next.is_ascii_alphanumeric())
+            {
+                chars.next();
+            }
+            continue;
+        }
+        if ch.is_control() || output.chars().count() >= MAX_CHAT_MESSAGE_LEN {
+            continue;
+        }
+        output.push(ch);
+    }
+    output
+}
+
 /// Protocol state of one connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -1262,6 +1291,41 @@ impl SharedState {
         }
     }
 
+    /// Broadcasts a sanitised system message in normal chat position.
+    pub fn broadcast_system(&self, message: &str) {
+        let message = sanitize_chat_text(message);
+        if message.is_empty() {
+            return;
+        }
+        self.broadcast(
+            packets::play::SYSTEM_CHAT,
+            packets::play_system_chat(&message, false),
+        );
+    }
+
+    /// Broadcasts a sanitised action-bar message without a player prefix.
+    pub fn broadcast_action_bar(&self, message: &str) {
+        let message = sanitize_chat_text(message);
+        if message.is_empty() {
+            return;
+        }
+        self.broadcast(
+            packets::play::SYSTEM_CHAT,
+            packets::play_system_chat(&message, true),
+        );
+    }
+
+    /// Broadcasts a sanitised player chat message with its `<name>` prefix.
+    pub fn broadcast_chat(&self, username: &str, message: &str) -> bool {
+        let name = sanitize_chat_text(username);
+        let message = sanitize_chat_text(message);
+        if name.is_empty() || message.is_empty() {
+            return false;
+        }
+        self.broadcast_system(&format!("<{name}> {message}"));
+        true
+    }
+
     /// Sends a packet to every online player.
     pub fn broadcast(&self, id: u32, body: Vec<u8>) {
         for connection in self.players() {
@@ -1328,12 +1392,9 @@ impl SharedState {
         )
     }
 
-    /// Broadcasts a system chat message to all players.
+    /// Backwards-compatible alias for [`SharedState::broadcast_system`].
     pub fn broadcast_message(&self, message: &str) {
-        self.broadcast(
-            packets::play::SYSTEM_CHAT,
-            packets::play_system_chat(message, false),
-        );
+        self.broadcast_system(message);
     }
 
     /// Kicks an online player with a reason.
@@ -1410,6 +1471,46 @@ mod tests {
         }
         assert_eq!(lifecycle.state(), state);
         lifecycle
+    }
+
+    #[test]
+    fn sanitize_chat_text_strips_unsafe_characters_and_bounds_length() {
+        assert_eq!(sanitize_chat_text("  hello§c world\n"), "hello world");
+        let long = "x".repeat(MAX_CHAT_MESSAGE_LEN + 50);
+        assert_eq!(
+            sanitize_chat_text(&long).chars().count(),
+            MAX_CHAT_MESSAGE_LEN
+        );
+        assert_eq!(
+            sanitize_chat_text(&format!("a\u{7}b\u{1b}[31mc\u{0}d")),
+            "ab[31mcd"
+        );
+        assert!(sanitize_chat_text("§c§l").is_empty());
+    }
+
+    #[test]
+    fn system_chat_bodies_round_trip_the_action_bar_flag() {
+        for action_bar in [false, true] {
+            let message = "server notice";
+            let body = axion_protocol::packets::play_system_chat(message, action_bar);
+            let nbt_len = 1 + 2 + message.len();
+            assert_eq!(
+                axion_protocol::nbt::Nbt::decode(&body[..nbt_len]).unwrap(),
+                axion_protocol::nbt::Nbt::String(message.to_owned())
+            );
+            assert_eq!(body[nbt_len], u8::from(action_bar));
+            assert_eq!(body.len(), nbt_len + 1);
+        }
+    }
+
+    #[test]
+    fn chat_broadcasts_keep_player_prefix_and_drop_empty_text() {
+        let shared = SharedState::new(ServerConfig::default());
+        assert!(shared.broadcast_chat("Alex", "hello"));
+        assert!(!shared.broadcast_chat("Alex", "§c§l"));
+        assert!(!shared.broadcast_chat("", "hello"));
+        shared.broadcast_system("§7server notice\n");
+        shared.broadcast_action_bar("§7action bar\n");
     }
 
     #[test]
