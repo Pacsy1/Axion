@@ -5,10 +5,10 @@
 //! contiguous allocation per array rather than one heap object per block.
 //!
 //! Dimension sizes and biome holder ids come from the vendored 26.3 registry blob
-//! (no JSON is parsed at runtime). The block-state table is a curated subset of the
-//! 26.3 state registry: the configuration registries do not contain block states,
-//! so a full generated table remains a follow-up (§4 of `TODO.md`). Unknown state
-//! ids are rejected instead of being silently accepted or causing a panic.
+//! (no JSON is parsed at runtime). Block states come from the complete 26.3
+//! registry in `axion-data`, extracted from Mojang's server jar at build time.
+//! Unknown state ids are rejected instead of being silently accepted or causing a
+//! panic.
 //!
 //! Wire layout follows the modern paletted-container encoding:
 //!
@@ -45,10 +45,11 @@ pub const BLOCKS_PER_SECTION: usize = 16 * 16 * 16;
 pub const BIOMES_PER_SECTION: usize = 4 * 4 * 4;
 /// Largest inline palette supported by the 26.3 container format.
 pub const MAX_INLINE_PALETTE: usize = 256;
-/// Bits used when block/biome ids are written directly instead of through a palette.
-pub const DIRECT_PALETTE_BITS: u8 = 15;
-/// Largest id representable with [`DIRECT_PALETTE_BITS`].
-pub const MAX_BLOCK_STATE_ID: i32 = (1 << DIRECT_PALETTE_BITS) - 1;
+/// Bits per block-state id in the global (direct) palette: `ceil(log2(35723))`
+/// for 26.3. Biome containers use their own width, see `ContainerKind`.
+pub const DIRECT_PALETTE_BITS: u8 = axion_data::STATE_BITS;
+/// Largest valid block-state id in the vanilla 26.3 registry.
+pub const MAX_BLOCK_STATE_ID: i32 = axion_data::STATE_COUNT as i32 - 1;
 /// Mapper id of the `world_surface` heightmap.
 pub const WORLD_SURFACE_MAPPER: i32 = 1;
 /// Mapper id of the `motion_blocking` heightmap.
@@ -171,67 +172,81 @@ impl fmt::Display for UnknownBlockState {
 
 impl std::error::Error for UnknownBlockState {}
 
-/// A 26.3 block state id, resolved through the curated lookup table.
+/// A 26.3 block state id from the complete vanilla registry in `axion-data`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockState(i32);
 
 impl BlockState {
-    /// `minecraft:air`, state id 0.
-    pub const AIR: Self = Self(0);
-    /// `minecraft:stone`, state id 1.
-    pub const STONE: Self = Self(1);
-    /// `minecraft:grass_block` (default `snowy=false`), state id 9.
-    pub const GRASS_BLOCK: Self = Self(9);
-    /// `minecraft:dirt`, state id 10.
-    pub const DIRT: Self = Self(10);
-    /// `minecraft:water` (default `level=0`), state id 86.
-    pub const WATER: Self = Self(86);
+    /// `minecraft:air`.
+    pub const AIR: Self = Self(axion_data::ids::AIR as i32);
+    /// `minecraft:stone`.
+    pub const STONE: Self = Self(axion_data::ids::STONE as i32);
+    /// `minecraft:grass_block` (default `snowy=false`).
+    pub const GRASS_BLOCK: Self = Self(axion_data::ids::GRASS_BLOCK as i32);
+    /// `minecraft:dirt`.
+    pub const DIRT: Self = Self(axion_data::ids::DIRT as i32);
+    /// `minecraft:water` (default `level=0`).
+    pub const WATER: Self = Self(axion_data::ids::WATER as i32);
+    /// `minecraft:lava` (default `level=0`).
+    pub const LAVA: Self = Self(axion_data::ids::LAVA as i32);
+    /// `minecraft:bedrock`.
+    pub const BEDROCK: Self = Self(axion_data::ids::BEDROCK as i32);
 
     /// Returns the numeric state id used on the wire.
     pub const fn id(self) -> i32 {
         self.0
     }
 
-    /// Whether this state is air.
+    /// Whether this state is air (`air`, `cave_air` or `void_air`).
     pub const fn is_air(self) -> bool {
-        self.0 == 0
+        let id = self.0 as u32;
+        id == axion_data::ids::AIR
+            || id == axion_data::ids::CAVE_AIR
+            || id == axion_data::ids::VOID_AIR
     }
 
     /// Whether this state is water or lava (any level).
     pub const fn is_fluid(self) -> bool {
-        matches!(self.0, 86..=117)
+        let id = self.0 as u32;
+        (id >= axion_data::ids::WATER_FIRST
+            && id < axion_data::ids::WATER_FIRST + axion_data::ids::WATER_COUNT)
+            || (id >= axion_data::ids::LAVA_FIRST
+                && id < axion_data::ids::LAVA_FIRST + axion_data::ids::LAVA_COUNT)
     }
 
-    /// Returns the canonical key of a known state id.
-    pub fn key(self) -> Option<&'static str> {
-        BLOCK_STATES
-            .iter()
-            .find(|(_, id)| *id == self.0)
-            .map(|(key, _)| *key)
+    /// The registry entry of this state's block.
+    pub fn block(self) -> &'static axion_data::BlockDef {
+        axion_data::block_of_state(self.0 as u32).expect("BlockState holds a valid id")
     }
 
-    /// Looks up a state by key, with or without the `minecraft:` prefix.
+    /// Canonical key: the block name for default states, otherwise
+    /// `name[key=value,...]` with every property.
+    pub fn key(self) -> Option<String> {
+        axion_data::block_of_state(self.0 as u32)?.state_key(self.0 as u32)
+    }
+
+    /// Looks up `name` or `name[key=value,...]`, with or without `minecraft:`.
     ///
-    /// Default states are accepted under their plain block name; explicit
-    /// property variants are accepted when present in the table (for example
-    /// `minecraft:grass_block[snowy=true]`).
+    /// Unlisted properties keep their default values.
     pub fn by_key(key: &str) -> Option<Self> {
-        let key = key.strip_prefix("minecraft:").unwrap_or(key);
-        BLOCK_STATES
-            .iter()
-            .find(|(candidate, _)| candidate.strip_prefix("minecraft:").unwrap_or(candidate) == key)
-            .map(|(_, id)| Self(*id))
+        axion_data::state(key).map(|id| Self(id as i32))
     }
 
-    /// Looks up a state by numeric id, rejecting ids outside the curated table.
+    /// Looks up a state by numeric id, rejecting ids outside the registry.
     pub fn from_id(id: i32) -> Option<Self> {
-        if id < 0 || id > MAX_BLOCK_STATE_ID {
-            return None;
-        }
-        BLOCK_STATES
-            .iter()
-            .any(|(_, known)| *known == id)
-            .then_some(Self(id))
+        (0..=MAX_BLOCK_STATE_ID).contains(&id).then_some(Self(id))
+    }
+
+    /// Value of property `key` in this state.
+    pub fn property(self, key: &str) -> Option<&'static str> {
+        self.block().property(self.0 as u32, key)
+    }
+
+    /// This state with property `key` set to `value`.
+    pub fn with_property(self, key: &str, value: &str) -> Option<Self> {
+        self.block()
+            .with_property(self.0 as u32, key, value)
+            .map(|id| Self(id as i32))
     }
 }
 
@@ -248,101 +263,6 @@ impl From<BlockState> for i32 {
         state.0
     }
 }
-
-// Curated 26.3 block states (default state of each listed block, plus a few
-// common property variants). Ids match the 26.x block-state registry layout;
-// a generated full table is a later TODO item.
-static BLOCK_STATES: &[(&str, i32)] = &[
-    ("minecraft:air", 0),
-    ("minecraft:stone", 1),
-    ("minecraft:granite", 2),
-    ("minecraft:polished_granite", 3),
-    ("minecraft:diorite", 4),
-    ("minecraft:polished_diorite", 5),
-    ("minecraft:andesite", 6),
-    ("minecraft:polished_andesite", 7),
-    ("minecraft:grass_block[snowy=true]", 8),
-    ("minecraft:grass_block", 9),
-    ("minecraft:dirt", 10),
-    ("minecraft:coarse_dirt", 11),
-    ("minecraft:podzol", 13),
-    ("minecraft:cobblestone", 14),
-    ("minecraft:oak_planks", 15),
-    ("minecraft:spruce_planks", 16),
-    ("minecraft:birch_planks", 17),
-    ("minecraft:jungle_planks", 18),
-    ("minecraft:acacia_planks", 19),
-    ("minecraft:cherry_planks", 20),
-    ("minecraft:dark_oak_planks", 21),
-    ("minecraft:mangrove_planks", 26),
-    ("minecraft:bedrock", 85),
-    ("minecraft:water", 86),
-    ("minecraft:water[level=1]", 87),
-    ("minecraft:water[level=15]", 101),
-    ("minecraft:lava", 102),
-    ("minecraft:sand", 118),
-    ("minecraft:red_sand", 123),
-    ("minecraft:gravel", 124),
-    ("minecraft:gold_ore", 129),
-    ("minecraft:iron_ore", 131),
-    ("minecraft:coal_ore", 133),
-    ("minecraft:oak_log", 137),
-    ("minecraft:spruce_log", 140),
-    ("minecraft:birch_log", 143),
-    ("minecraft:oak_leaves", 279),
-    ("minecraft:spruce_leaves", 307),
-    ("minecraft:glass", 562),
-    ("minecraft:sandstone", 578),
-    ("minecraft:white_wool", 2293),
-    ("minecraft:dandelion", 2321),
-    ("minecraft:poppy", 2324),
-    ("minecraft:gold_block", 2338),
-    ("minecraft:iron_block", 2339),
-    ("minecraft:bricks", 2340),
-    ("minecraft:bookshelf", 2343),
-    ("minecraft:diamond_block", 5309),
-    ("minecraft:crafting_table", 5310),
-    ("minecraft:wheat", 5311),
-    ("minecraft:farmland", 5319),
-    ("minecraft:furnace", 5328),
-    ("minecraft:obsidian", 3369),
-    ("minecraft:torch", 3370),
-    ("minecraft:chest", 3988),
-    ("minecraft:ice", 6927),
-    ("minecraft:snow_block", 6928),
-    ("minecraft:clay", 6946),
-    ("minecraft:netherrack", 6997),
-    ("minecraft:soul_sand", 6998),
-    ("minecraft:glowstone", 7016),
-    ("minecraft:stone_bricks", 7754),
-    ("minecraft:mossy_stone_bricks", 7755),
-    ("minecraft:packed_mud", 7758),
-    ("minecraft:iron_bars", 7989),
-    ("minecraft:glass_pane", 8331),
-    ("minecraft:pumpkin", 8332),
-    ("minecraft:nether_bricks", 9334),
-    ("minecraft:end_stone", 9477),
-    ("minecraft:emerald_block", 9727),
-    ("minecraft:redstone_block", 11311),
-    ("minecraft:sea_lantern", 12892),
-    ("minecraft:hay_block", 12894),
-    ("minecraft:terracotta", 12912),
-    ("minecraft:coal_block", 12913),
-    ("minecraft:red_sandstone", 13247),
-    ("minecraft:purpur_block", 14712),
-    ("minecraft:end_stone_bricks", 14796),
-    ("minecraft:dirt_path", 14815),
-    ("minecraft:crimson_nylium", 20974),
-    ("minecraft:warped_nylium", 20957),
-    ("minecraft:blackstone", 21831),
-    ("minecraft:tuff", 23452),
-    ("minecraft:calcite", 24687),
-    ("minecraft:moss_block", 27862),
-    ("minecraft:mud", 27922),
-    ("minecraft:deepslate", 27924),
-    ("minecraft:cobbled_deepslate", 27926),
-    ("minecraft:polished_deepslate", 28337),
-];
 
 /// Produces chunk columns for the world.
 ///
@@ -1557,13 +1477,26 @@ mod tests {
             BlockState::by_key("minecraft:grass_block[snowy=true]"),
             Some(BlockState::from_id(8).unwrap())
         );
-        assert!(BLOCK_STATES.len() >= 20);
-        for &(key, id) in BLOCK_STATES {
+        // Ids straight from the 26.3 data generator's blocks report.
+        for (key, id) in [
+            ("minecraft:water", 89),
+            ("minecraft:bedrock", 88),
+            ("minecraft:sand", 121),
+            ("minecraft:calcite", 30517),
+            ("minecraft:deepslate[axis=y]", 33774),
+        ] {
             assert_eq!(BlockState::by_key(key), Some(BlockState(id)));
             assert_eq!(BlockState::from_id(id), Some(BlockState(id)));
-            assert_eq!(BlockState(id).id(), id);
+            assert_eq!(
+                BlockState(id).key().as_deref(),
+                Some(key.split('[').next().unwrap())
+            );
         }
-        assert_eq!(BlockState::AIR.key(), Some("minecraft:air"));
+        assert_eq!(
+            BlockState::GRASS_BLOCK.with_property("snowy", "true"),
+            BlockState::by_key("grass_block[snowy=true]")
+        );
+        assert_eq!(BlockState::AIR.key().as_deref(), Some("minecraft:air"));
         assert!(BlockState::AIR.is_air());
         assert!(BlockState::WATER.is_fluid());
         assert!(!BlockState::STONE.is_fluid());
@@ -1574,7 +1507,8 @@ mod tests {
         assert_eq!(BlockState::from_id(-1), None);
         assert_eq!(BlockState::from_id(i32::MAX), None);
         assert_eq!(BlockState::from_id(MAX_BLOCK_STATE_ID + 1), None);
-        assert_eq!(BlockState::try_from(31_000), Err(UnknownBlockState(31_000)));
+        assert_eq!(BlockState::try_from(40_000), Err(UnknownBlockState(40_000)));
+        assert_eq!(DIRECT_PALETTE_BITS, 16);
         assert_eq!(BlockState::by_key("minecraft:not_a_block"), None);
     }
 
@@ -1657,7 +1591,7 @@ mod tests {
         .unwrap();
         assert_eq!(decoded, values.to_vec());
 
-        let bad = [0, 12]; // id 12 is absent from the curated table
+        let bad = [0, 40_000]; // above the 26.3 registry (35723 states)
         let bad_data = pack_values(&[bad[0] as u32, bad[1] as u32], DIRECT_PALETTE_BITS);
         let mut bad_writer = Writer::new();
         bad_writer.write_varint(i32::from(DIRECT_PALETTE_BITS));
@@ -1895,14 +1829,14 @@ mod tests {
         ];
         let cases: [&[u8]; 9] = [
             &[16],                                                      // bits above direct limit
-            &[15, 1, 1],          // direct data array is truncated
-            &[1, 0],              // empty palette
-            &[1, 129, 2],         // oversized palette (257)
-            &[1, 2, 1, 2, 0],     // truncated data array
-            &bad_index,           // palette index outside palette
-            &[1, 1, 12, 1, 0, 0], // unknown block state id in palette
+            &[15, 1, 1],                     // direct data array is truncated
+            &[1, 0],                         // empty palette
+            &[1, 129, 2],                    // oversized palette (257)
+            &[1, 2, 1, 2, 0],                // truncated data array
+            &bad_index,                      // palette index outside palette
+            &[1, 1, 0xc0, 0xb8, 0x02, 0, 0], // id 40000 (unknown) in palette
             &[1, 1, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // bad index
-            &[1, 1, 1, 0],        // truncated data array
+            &[1, 1, 1, 0],                   // truncated data array
         ];
         for case in cases {
             assert!(

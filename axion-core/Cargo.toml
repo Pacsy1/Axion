@@ -9,3 +9,4 @@ rust-version.workspace = true
 [dependencies]
 axion-api = { path = "../axion-api" }
 axion-protocol = { path = "../axion-protocol" }
+axion-data = { path = "../axion-data" }

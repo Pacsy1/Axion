@@ -19,6 +19,7 @@ Axion is an experimental Minecraft Java **26.3** (protocol **777**) server writt
 - Rust and low-level C only; no Python or other interpreted tooling in the supported workflow
 - System libraries zlib (`libz`), OpenSSL (`libcrypto`) and libcurl, with development headers for linking; dynamic plugin loading also links libdl
 - Linux for dynamic plugin loading via `dlopen` (the test suite itself is portable)
+- **First build only:** `curl`, Java 25+ and network access. `axion-data`'s build script downloads Mojang's official 26.3 `server.jar` (SHA-1 pinned), runs its built-in data generator, and caches the output in `target/vanilla-26.3/`; nothing from Mojang is committed. Offline: set `AXION_VANILLA_JAR=<server.jar>` or `AXION_VANILLA_DATA=<generator output dir>`.
 
 Exact link names, example development packages and verification commands are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
