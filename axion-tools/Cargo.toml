@@ -8,3 +8,6 @@ rust-version.workspace = true
 
 [dependencies]
 axion-protocol = { path = "../axion-protocol" }
+
+[dev-dependencies]
+axion-core = { path = "../axion-core" }

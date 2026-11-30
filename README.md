@@ -106,14 +106,15 @@ cargo run --release -p axion-server -- -c configs/offline.toml
 | `axion-protocol` | VarInt framing, Java NBT, 26.3 packet ids/builders/parsers, vendored registry blob |
 | `axion-core` | Server runtime, TCP state machine, tick loop, shared state, plugin managers |
 | `axion-server` | Thin binary and CLI |
-| `axion-tools` | Rust registry generator and end-to-end smoke test binaries |
+| `axion-tools` | Rust registry generator, end-to-end smoke test and synthetic-client load generator binaries |
 | `examples/hello-plugin` | `cdylib` using `export_plugin!` and registering `/helloplugin` |
 | `examples/event-plugin` | `cdylib` using the C ABI host table to subscribe to an event |
 
 Supporting files:
 
 - `data/26.3/` — snapshots of the protocol schema and a captured vanilla login packet.
-- `axion-tools` owns registry generation, packet-id verification and end-to-end smoke testing; see [TODO.md](TODO.md) §§4 and 13.
+- `axion-tools` owns registry generation, packet-id verification, end-to-end smoke testing and load generation; see [TODO.md](TODO.md) §§4, 11 and 13.
+- `axion-tools/configs/loadgen.toml` captures the reproducible `smoke` and `acceptance` client profiles; `axion-tools/configs/loadgen-server.toml` is the matching offline server configuration.
 - `CONTRIBUTING.md` — local verification commands and the frozen ABI v1 rules.
 - `COMPATIBILITY.md` — supported client version, data provenance and upgrade checklist.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — build/link, bind, wire-frame, auth and plugin failures.
@@ -138,11 +139,24 @@ cargo run --release -p axion-tools --bin smoke_test
 
 `gen_registries --check` compares the regenerated registry blob byte-for-byte (159,541 bytes, 32 captured registries, 432 entries); `packet_ids` verifies all 49 compiled packet ids against `data/26.3/protocol.json`. Run the smoke test only after the release build: it starts `target/release/axion` and the two release `cdylib`s on ports 25596–25601.
 
+### Load testing
+
+The `axion-loadgen` binary drives real 26.3 frames with dependency-free synthetic clients. Start the matching offline server in an empty directory first, then run the checked-in smoke profile:
+
+```sh
+mkdir -p /tmp/axion-loadgen-target/plugins
+cp axion-tools/configs/loadgen-server.toml /tmp/axion-loadgen-target/server.toml
+(cd /tmp/axion-loadgen-target && /path/to/axion --config server.toml)
+cargo run --release -p axion-tools --bin axion-loadgen -- --profile smoke
+```
+
+Use `--profile acceptance` for the §11 P0.8 case: 50 clients, 10 clients/s ramp, 60 s of chat/movement traffic per client and keep-alive acknowledgement. A release run on 2026-11-30 completed 50/50 logins and 60 s of traffic with zero unexpected disconnects (600 keep-alive acknowledgements, 3,000 chat messages and 5,978 movement packets); reports are regenerated locally rather than committed. Every client completes handshake, login, configuration, play join and traffic; the tool reports connect successes, sorted disconnect reasons, client-loop ticks, observed server-tick spans and byte counters in text, JSON and Prometheus-style form under `loadgen/results/`. The checked-in config also enables scraping the server's `metrics-port` endpoint so §10 counters can be compared with the client view. `--config` and `--report` override paths; `--help` documents all options. Keep-alive responses can be disabled in the config to exercise the server's 30-second timeout path. `cargo test -p axion-tools --test loadgen` runs the same code against an embedded server with short unencrypted and encrypted+compressed runs.
+
 ### Rustdoc API reference
 
 The public Rust API reference is generated from `///` docs in the source; this README and [PLUGINS.md](PLUGINS.md) intentionally do not duplicate signatures. Generate and browse it with `cargo doc --no-deps --workspace --open`, or open `target/doc/axion_api/index.html` for the plugin API, `target/doc/axion_core/index.html` for the runtime, `target/doc/axion_protocol/index.html` for the codec and `target/doc/axion_tools/index.html` for the Rust tooling. C ABI layout and lifecycle rules, which Rustdoc cannot express as Rust signatures, are in [PLUGINS.md](PLUGINS.md); long-tail `[?]` work is in [RESEARCH.md](RESEARCH.md).
 
-Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers status ping/pong, uncompressed, compressed and encrypted+compressed logins, all 30 synchronized registry packets (and rejects the two codec-only ids), play join and chat broadcast, dynamic plugin loading, and protocol/state/crypto disconnect paths.
+Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers status ping/pong, uncompressed, compressed and encrypted+compressed logins, all 30 synchronized registry packets (and rejects the two codec-only ids), play join and chat broadcast, dynamic plugin loading, and protocol/state/crypto disconnect paths. The load generator reuses `axion-protocol` framing for synthetic traffic and emits §10-shaped metrics without adding crates.
 
 ## Known limitations
 

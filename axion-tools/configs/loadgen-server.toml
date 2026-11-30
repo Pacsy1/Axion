@@ -1,0 +1,46 @@
+# Target server for axion-loadgen. Copy this file into an empty directory and run:
+#   mkdir -p <dir>/plugins
+#   cp axion-tools/configs/loadgen-server.toml <dir>/server.toml
+#   (cd <dir> && /path/to/axion --config server.toml)
+#
+# The limits are raised above the defaults so 50 loopback clients can log in
+# without being rate-limited; all other settings stay offline and deterministic.
+config-version = 1
+bind = "127.0.0.1"
+port = 25565
+motd = "Axion loadgen target"
+max-players = 64
+view-distance = 8
+simulation-distance = 8
+spawn-chunk-radius = 0
+plugins-dir = "plugins"
+online-mode = false
+encryption = false
+compression-threshold = 256
+autosave-ticks = 0
+tick-watchdog-ms = 1000
+save-on-stop = false
+backup-keep = 0
+data-root = "loadgen-state"
+log-level = warn
+log-format = text
+log-history = 100
+log-destination = stdout
+color = never
+metrics-prefix = "axion"
+metrics-port = 25566
+metrics-token = ""
+login-window-seconds = 60
+login-max-attempts = 256
+login-max-failures = 256
+login-backoff-seconds = 0
+security-max-tracked-ips = 4096
+max-connections-per-ip = 64
+connection-rate-window-seconds = 1
+connection-rate-per-ip = 64
+allowlist-uuids = ""
+allowlist-usernames = ""
+denylist-uuids = ""
+denylist-usernames = ""
+audit-log = false
+debug-mode = false

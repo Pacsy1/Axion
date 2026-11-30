@@ -1,4 +1,6 @@
 /target
 /server.toml
 /plugins/*.so
+/loadgen/results/
+/loadgen-state/
 *.log

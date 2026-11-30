@@ -521,7 +521,7 @@ Baseline: the workspace is dependency-free, and `[profile.release]` already sets
   - **AC:** 1000 rapid connects cause no OOM or tick stall; excess clients get a clean "server full" response; thread count stays bounded and fairness is asserted by test.
 - [ ] **P0.7 Release profile tuning (verify, then adjust).** Keep `panic = "abort"`, `strip = true`, `codegen-units = 1`; evaluate `lto = "fat"`, `debug = 0`, `incremental = false`; record binary size, cold start and benchmark deltas without breaking §10 crash reports.
   - **AC:** release builds with `--locked --offline`; size/startup/timing changes are documented and within budget; no debug sections in the shipped binary.
-- [ ] **P0.8 Load test harness with synthetic clients.** Rust `axion-loadgen` binary using `axion-protocol` framing: configurable client count, ramp rate, chat/movement rate and keep-alive responses; reports connect success, disconnect reasons and tick/bytes stats feeding §10 metrics.
+- [x] **P0.8 Load test harness with synthetic clients.** Rust `axion-loadgen` binary using `axion-protocol` framing: configurable client count, ramp rate, chat/movement rate and keep-alive responses; reports connect success, disconnect reasons, client-loop ticks, observed server-tick spans and byte counters feeding §10 metrics. The checked-in smoke/acceptance config reproduces the workload; the integration test covers short unencrypted and encrypted+compressed runs against an embedded server.
   - **AC:** 50 synthetic clients complete login + 60 s of traffic with zero unexpected disconnects; no external crates; results reproduce from a checked-in config.
 
 **Follow-up / P1–P2:**

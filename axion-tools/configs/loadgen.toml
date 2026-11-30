@@ -1,0 +1,40 @@
+# Reproducible Axion load-generator configuration (std-only key = value TOML subset).
+#
+# Start the target with axion-tools/configs/loadgen-server.toml, then:
+#   cargo run --release -p axion-tools --bin axion-loadgen -- --profile smoke
+#   cargo run --release -p axion-tools --bin axion-loadgen -- --profile acceptance
+#
+# Root keys are shared by all profiles. Profile keys may override report-file.
+# Intervals are per client and measured in milliseconds; 0 disables that traffic.
+schema = 1
+host = "127.0.0.1"
+port = 25565
+profile = "smoke"
+seed = 485755839197663950
+encryption = false
+metrics-prefix = "axion_loadgen"
+server-metrics-port = 25566
+server-metrics-token = ""
+report-dir = "loadgen/results"
+
+[smoke]
+# Bounded default for routine validation: about 3 seconds.
+clients = 4
+ramp-clients-per-second = 4
+duration-seconds = 3
+chat-interval-ms = 1000
+movement-interval-ms = 500
+keep-alive-responses = true
+username-prefix = "LoadSmoke"
+report-file = "smoke.txt"
+
+[acceptance]
+# TODO §11 P0.8 acceptance: 50 clients, login + 60 s of traffic, zero unexpected disconnects.
+clients = 50
+ramp-clients-per-second = 10
+duration-seconds = 60
+chat-interval-ms = 1000
+movement-interval-ms = 500
+keep-alive-responses = true
+username-prefix = "LoadAcc"
+report-file = "acceptance.txt"

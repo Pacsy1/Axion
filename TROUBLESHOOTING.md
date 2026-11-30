@@ -200,6 +200,38 @@ so identity is **not** verified. For untrusted networks keep `online-mode = true
 encryption. See [SECURITY.md](SECURITY.md) for the auth model and reporting channel if a failure
 looks like a vulnerability rather than configuration.
 
+## Load-generator failures
+
+`axion-loadgen` exits non-zero when a client cannot connect, cannot complete login or disconnects
+before its configured traffic window ends. The report is written to `loadgen/results/` (text and
+JSON) even on failure; `disconnect-reasons` and
+`axion_loadgen_disconnects_total{reason="..."}` explain why. Common cases:
+
+| Report symptom | Meaning / fix |
+| --- | --- |
+| `connect: ... Connection refused` | The server is not listening on `host:port`; start it with `axion-tools/configs/loadgen-server.toml`. |
+| `connect: ... Cannot assign requested address` | Too many short-lived sockets; lower `clients`/`ramp-clients-per-second` or raise the server's `max-connections-per-ip`. |
+| `client: connection rate limit for ...` | Server `connection-rate-per-ip` is below the ramp; use the checked-in server config. |
+| `client: too many login attempts` | Server `login-max-attempts` is below the client count; use the checked-in server config. |
+| `client: timed out` / `server closed the connection` | Server did not send the next login/config/play packet within 10 s; check the server log and protocol drift. |
+| `client: Timed out` after ~30 s | `keep-alive-responses = false` with a long run; the server correctly disconnects idle clients. |
+| `client: invalid configuration pong` | Protocol drift in config PING `0x05` / PONG `0x05` (both i32); `0x04` is the i64 keep-alive, not a pong. |
+| `server-metrics-error=metrics endpoint returned HTTP 401` | Set `server-metrics-token` in `loadgen.toml` to the server's `metrics-token`, or leave both empty. |
+
+Checks:
+
+```sh
+cargo run --release -p axion-tools --bin axion-loadgen -- --help
+cargo test -p axion-tools --test loadgen
+```
+
+The focused tests run short unencrypted and encrypted+compressed workloads against an embedded
+server and assert zero unexpected disconnects. The acceptance profile (50 clients, 60 s each) is
+opt-in because it is intentionally long-running; both profiles are defined in the checked-in
+`loadgen.toml`. Reports carry a stable schema and Prometheus-style counters (`client_ticks_total`
+counts synthetic client-loop ticks, while `server_ticks_total` spans observed `update_time` ids),
+so a changed `disconnect-reasons` set is the first signal to investigate after a protocol change.
+
 ## Plugin load errors
 
 Dynamic plugins are Linux `.so` `cdylib`s loaded one level deep from `plugins-dir` with

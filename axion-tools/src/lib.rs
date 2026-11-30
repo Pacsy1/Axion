@@ -14,6 +14,8 @@ pub mod changelog;
 pub mod generate;
 /// Small order-preserving JSON reader used by the registry generator.
 pub mod json;
+/// Synthetic multi-client load generator driven by a checked-in configuration.
+pub mod loadgen;
 /// Verification of protocol packet ids against the vendored 26.3 JSON.
 pub mod packet_ids;
 /// Release manifest and layout verification helpers.

@@ -44,5 +44,6 @@ dependencies = [
 name = "axion-tools"
 version = "0.1.0"
 dependencies = [
+ "axion-core",
  "axion-protocol",
 ]
