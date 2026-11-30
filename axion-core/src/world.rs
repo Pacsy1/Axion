@@ -1315,9 +1315,10 @@ impl ChunkColumn {
         self.heightmaps.encode(&mut out)?;
         out.write_byte_array(&self.encode_chunk_data()?);
         self.encode_block_entities(&mut out);
-        // Light masks are BitSets; zero longs means an empty mask.
+        // Vanilla BitSet masks are VarInt byte arrays; an empty Java BitSet
+        // serialises as a zero-length byte array (a single `00` byte).
         for _ in 0..4 {
-            out.write_varint(0); // empty light mask
+            out.write_byte_array(&[]); // empty light mask
         }
         out.write_varint(0).write_varint(0); // no light arrays
         Ok(out.into_inner())
@@ -1347,15 +1348,10 @@ impl ChunkColumn {
         }
         column.block_entities = block_entities;
 
-        // Light masks and arrays - consume to validate framing.
+        // Light masks and arrays - consume to validate framing. Vanilla
+        // encodes BitSets as byte arrays, matching ByteBufCodecs.BIT_SET.
         for _ in 0..4 {
-            let longs = cursor.read_varint()?;
-            if longs < 0 {
-                return Err(DecodeError::InvalidValue("light mask length"));
-            }
-            for _ in 0..longs {
-                cursor.read_i64()?;
-            }
+            cursor.read_byte_array()?;
         }
         for _ in 0..2 {
             let arrays = cursor.read_varint()?;
@@ -1927,8 +1923,7 @@ mod tests {
         assert_eq!(decoded.block_entities()[0].type_id(), chest_type);
         assert_eq!(decoded.block_at(1, 64, 2).unwrap(), BlockState::STONE);
 
-        // Verify light masks are still BitSets (4 empty masks = 4 varints of 0)
-        // by checking the tail of the encoded body.
+        // Verify the tail uses vanilla empty BitSet byte arrays.
         let mut cursor = Cursor::new(&body);
         cursor.read_i32().unwrap();
         cursor.read_i32().unwrap();
@@ -1949,11 +1944,10 @@ mod tests {
         cursor.read_u16().unwrap();
         cursor.read_varint().unwrap();
         let _ = decode_optional_nbt(&mut cursor).unwrap();
-        // 4 light masks as BitSets: varint 0 each
-        assert_eq!(cursor.read_varint().unwrap(), 0);
-        assert_eq!(cursor.read_varint().unwrap(), 0);
-        assert_eq!(cursor.read_varint().unwrap(), 0);
-        assert_eq!(cursor.read_varint().unwrap(), 0);
+        // Four empty vanilla BitSet masks: zero-length byte arrays.
+        for _ in 0..4 {
+            assert!(cursor.read_byte_array().unwrap().is_empty());
+        }
         // no light arrays
         assert_eq!(cursor.read_varint().unwrap(), 0);
         assert_eq!(cursor.read_varint().unwrap(), 0);
