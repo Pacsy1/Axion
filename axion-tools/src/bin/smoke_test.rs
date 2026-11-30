@@ -696,6 +696,119 @@ fn validate_player_info(body: &[u8], name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Verifies the update-tags packet the vanilla client requires before it will
+/// accept Finish Configuration.
+fn validate_config_tags(body: &[u8]) -> Result<(), String> {
+    let mut cursor = Cursor::new(body);
+    let groups = wire(cursor.read_varint())?;
+    ensure(
+        groups == 6,
+        format!("expected 6 tagged registries, got {groups}"),
+    )?;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..groups {
+        let registry = wire(cursor.read_string())?;
+        let count = wire(cursor.read_varint())?;
+        ensure(count > 0, format!("tagged registry {registry} has no tags"))?;
+        for _ in 0..count {
+            let tag = wire(cursor.read_string())?;
+            let entries = wire(cursor.read_varint())?;
+            ensure(
+                entries == 0,
+                format!("tag {tag} unexpectedly has {entries} entries"),
+            )?;
+            seen.insert((registry.to_owned(), tag.to_owned()));
+        }
+    }
+    expect_empty(&cursor, "update_tags")?;
+
+    const REQUIRED: &[(&str, &[&str])] = &[
+        (
+            "minecraft:banner_pattern",
+            &[
+                "minecraft:pattern_item/bordure_indented",
+                "minecraft:pattern_item/creeper",
+                "minecraft:pattern_item/field_masoned",
+                "minecraft:pattern_item/flow",
+                "minecraft:pattern_item/flower",
+                "minecraft:pattern_item/globe",
+                "minecraft:pattern_item/guster",
+                "minecraft:pattern_item/mojang",
+                "minecraft:pattern_item/piglin",
+                "minecraft:pattern_item/skull",
+            ],
+        ),
+        (
+            "minecraft:block_transformer",
+            &["minecraft:axe", "minecraft:hoe", "minecraft:shovel"],
+        ),
+        (
+            "minecraft:damage_type",
+            &[
+                "minecraft:bypasses_shield",
+                "minecraft:is_explosion",
+                "minecraft:is_fire",
+            ],
+        ),
+        (
+            "minecraft:jukebox_song",
+            &[
+                "minecraft:11",
+                "minecraft:13",
+                "minecraft:5",
+                "minecraft:blocks",
+                "minecraft:bounce",
+                "minecraft:cat",
+                "minecraft:chirp",
+                "minecraft:creator",
+                "minecraft:creator_music_box",
+                "minecraft:far",
+                "minecraft:lava_chicken",
+                "minecraft:mall",
+                "minecraft:mellohi",
+                "minecraft:otherside",
+                "minecraft:pigstep",
+                "minecraft:precipice",
+                "minecraft:relic",
+                "minecraft:stal",
+                "minecraft:strad",
+                "minecraft:tears",
+                "minecraft:wait",
+                "minecraft:ward",
+            ],
+        ),
+        (
+            "minecraft:trim_material",
+            &[
+                "minecraft:amethyst",
+                "minecraft:copper",
+                "minecraft:diamond",
+                "minecraft:emerald",
+                "minecraft:gold",
+                "minecraft:iron",
+                "minecraft:lapis",
+                "minecraft:netherite",
+                "minecraft:quartz",
+                "minecraft:redstone",
+                "minecraft:resin",
+            ],
+        ),
+        (
+            "minecraft:chicken_variant",
+            &["minecraft:cold", "minecraft:temperate", "minecraft:warm"],
+        ),
+    ];
+    for (registry, tags) in REQUIRED {
+        for tag in *tags {
+            ensure(
+                seen.contains(&((*registry).to_owned(), (*tag).to_owned())),
+                format!("missing required tag {registry}:{tag}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn finish_login_and_play(
     client: &mut TestClient,
     name: &str,
@@ -706,6 +819,7 @@ fn finish_login_and_play(
     let mut compressed_registries = 0usize;
     let mut flags = false;
     let mut packs = false;
+    let mut tags = false;
     loop {
         let frame = client.read_frame()?;
         match frame.id {
@@ -717,13 +831,19 @@ fn finish_login_and_play(
             }
             config::FEATURE_FLAGS => flags = true,
             config::KNOWN_PACKS => packs = true,
+            config::TAGS => {
+                validate_config_tags(&frame.body)?;
+                tags = true;
+            }
             config::FINISH => break,
             other => return Err(format!("unexpected configuration packet 0x{other:02x}")),
         }
     }
     ensure(
-        registries == REGISTRY_COUNT && flags && packs,
-        format!("expected {REGISTRY_COUNT} registries, flags and packs; got {registries}/{flags}/{packs}"),
+        registries == REGISTRY_COUNT && flags && packs && tags,
+        format!(
+            "expected {REGISTRY_COUNT} registries, flags, packs and tags; got {registries}/{flags}/{packs}/{tags}"
+        ),
     )?;
     if expect_compression {
         ensure(

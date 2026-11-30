@@ -53,6 +53,8 @@ pub mod config {
     pub const PING: u32 = 0x05;
     /// Clientbound registry data.
     pub const REGISTRY_DATA: u32 = 0x07;
+    /// Clientbound and play-state update tags.
+    pub const TAGS: u32 = 0x0e;
     /// Clientbound feature flags.
     pub const FEATURE_FLAGS: u32 = 0x0d;
     /// Clientbound known packs.
@@ -254,6 +256,13 @@ pub const PACKET_ID_MAPPINGS: &[PacketIdMapping] = &[
         name: "registry_data",
         id: config::REGISTRY_DATA,
         constant: "config::REGISTRY_DATA",
+    },
+    PacketIdMapping {
+        state: "configuration",
+        direction: "toClient",
+        name: "tags",
+        id: config::TAGS,
+        constant: "config::TAGS",
     },
     PacketIdMapping {
         state: "configuration",
@@ -626,6 +635,100 @@ pub fn config_registry_data(registry: &Registry) -> Vec<u8> {
 pub fn config_select_known_packs() -> Vec<u8> {
     let mut out = Writer::with_capacity(1);
     out.write_varint(0);
+    out.into_inner()
+}
+
+/// Builds the configuration `update_tags` body (26.3 packet `0x0e`).
+///
+/// The vanilla client refuses `Finish Configuration` unless the tags used by
+/// default item component values are defined. Axion has no custom items yet, so
+/// the required tags are present with empty entry lists; the client resolves
+/// them during configuration and does not need any member ids.
+pub fn config_update_tags() -> Vec<u8> {
+    const GROUPS: &[(&str, &[&str])] = &[
+        (
+            "minecraft:banner_pattern",
+            &[
+                "minecraft:pattern_item/bordure_indented",
+                "minecraft:pattern_item/creeper",
+                "minecraft:pattern_item/field_masoned",
+                "minecraft:pattern_item/flow",
+                "minecraft:pattern_item/flower",
+                "minecraft:pattern_item/globe",
+                "minecraft:pattern_item/guster",
+                "minecraft:pattern_item/mojang",
+                "minecraft:pattern_item/piglin",
+                "minecraft:pattern_item/skull",
+            ],
+        ),
+        (
+            "minecraft:block_transformer",
+            &["minecraft:axe", "minecraft:hoe", "minecraft:shovel"],
+        ),
+        (
+            "minecraft:damage_type",
+            &[
+                "minecraft:bypasses_shield",
+                "minecraft:is_explosion",
+                "minecraft:is_fire",
+            ],
+        ),
+        (
+            "minecraft:jukebox_song",
+            &[
+                "minecraft:11",
+                "minecraft:13",
+                "minecraft:5",
+                "minecraft:blocks",
+                "minecraft:bounce",
+                "minecraft:cat",
+                "minecraft:chirp",
+                "minecraft:creator",
+                "minecraft:creator_music_box",
+                "minecraft:far",
+                "minecraft:lava_chicken",
+                "minecraft:mall",
+                "minecraft:mellohi",
+                "minecraft:otherside",
+                "minecraft:pigstep",
+                "minecraft:precipice",
+                "minecraft:relic",
+                "minecraft:stal",
+                "minecraft:strad",
+                "minecraft:tears",
+                "minecraft:wait",
+                "minecraft:ward",
+            ],
+        ),
+        (
+            "minecraft:trim_material",
+            &[
+                "minecraft:amethyst",
+                "minecraft:copper",
+                "minecraft:diamond",
+                "minecraft:emerald",
+                "minecraft:gold",
+                "minecraft:iron",
+                "minecraft:lapis",
+                "minecraft:netherite",
+                "minecraft:quartz",
+                "minecraft:redstone",
+                "minecraft:resin",
+            ],
+        ),
+        (
+            "minecraft:chicken_variant",
+            &["minecraft:cold", "minecraft:temperate", "minecraft:warm"],
+        ),
+    ];
+    let mut out = Writer::with_capacity(512);
+    out.write_varint(GROUPS.len() as i32);
+    for (registry, tags) in GROUPS {
+        out.write_string(registry).write_varint(tags.len() as i32);
+        for tag in *tags {
+            out.write_string(tag).write_varint(0);
+        }
+    }
     out.into_inner()
 }
 
@@ -1172,5 +1275,29 @@ mod tests {
         assert_eq!(parsed.0, 42);
         assert_eq!(parsed.1, 1.5);
         assert_eq!(parsed.4, 90.0);
+    }
+
+    #[test]
+    fn update_tags_body_declares_required_groups() {
+        let body = config_update_tags();
+        let mut cursor = Cursor::new(&body);
+        assert_eq!(cursor.read_varint().unwrap(), 6);
+        let mut damage_tags = Vec::new();
+        for _ in 0..6 {
+            let registry = cursor.read_string().unwrap();
+            let count = cursor.read_varint().unwrap();
+            assert!(count > 0);
+            for _ in 0..count {
+                let tag = cursor.read_string().unwrap();
+                assert_eq!(cursor.read_varint().unwrap(), 0);
+                if registry == "minecraft:damage_type" {
+                    damage_tags.push(tag.to_owned());
+                }
+            }
+        }
+        assert!(cursor.is_empty());
+        assert!(damage_tags.contains(&"minecraft:bypasses_shield".to_owned()));
+        assert!(damage_tags.contains(&"minecraft:is_explosion".to_owned()));
+        assert!(damage_tags.contains(&"minecraft:is_fire".to_owned()));
     }
 }

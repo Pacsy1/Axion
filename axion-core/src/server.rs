@@ -867,14 +867,6 @@ fn handle_packet(
             }
             packets::login::ACKNOWLEDGED => {
                 connection.set_state(ClientState::Config);
-                for registry in registries() {
-                    send(
-                        shared,
-                        connection,
-                        packets::config::REGISTRY_DATA,
-                        packets::config_registry_data(registry),
-                    );
-                }
                 let mut flags = axion_protocol::Writer::new();
                 flags.write_varint(1).write_string("minecraft:vanilla");
                 send(
@@ -883,11 +875,27 @@ fn handle_packet(
                     packets::config::FEATURE_FLAGS,
                     flags.into_inner(),
                 );
+                // Empty known packs mean the client must use the registry NBT
+                // we send below; the vanilla client accepts this mode.
                 send(
                     shared,
                     connection,
                     packets::config::KNOWN_PACKS,
                     packets::config_select_known_packs(),
+                );
+                for registry in registries() {
+                    send(
+                        shared,
+                        connection,
+                        packets::config::REGISTRY_DATA,
+                        packets::config_registry_data(registry),
+                    );
+                }
+                send(
+                    shared,
+                    connection,
+                    packets::config::TAGS,
+                    packets::config_update_tags(),
                 );
                 send(shared, connection, packets::config::FINISH, Vec::new());
             }
