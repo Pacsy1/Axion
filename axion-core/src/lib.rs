@@ -29,6 +29,8 @@ pub mod server;
 pub mod state;
 /// Startup and shutdown phase timing summaries.
 pub mod timing;
+/// Tick-loop heartbeat monitor.
+pub mod watchdog;
 pub mod world;
 
 pub use config::{atomic_write, ReloadReport, ReloadableConfig, ServerConfig};
@@ -60,6 +62,7 @@ pub use state::{
     ParticleStatus, PlayerProfile, SharedState,
 };
 pub use timing::TimingSummary;
+pub use watchdog::{ClientTaskPhase, StuckClient, TickPhase, Watchdog, WatchdogSnapshot};
 
 #[cfg(test)]
 mod tests {

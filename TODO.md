@@ -50,7 +50,7 @@ MVP acceptance criteria: server starts, accepts clients, ticks at 20 TPS, and st
 - [~] Signal handling (`SIGINT`, `SIGTERM`) with graceful stop. Handlers only set atomics; one signal requests graceful stop and closes the listener on exit, a second forces exit. Actual save hooks remain owned by §5 P0.5.
 - [x] Server lifecycle state machine: loading → starting → running → stopping → stopped with compare-and-swap transitions and `EVENT_SERVER_*` events; invalid transitions return `LifecycleError`.
 - [x] Startup diagnostics: bind (3), plugin (4) and data (5) failures return `StartupError` with actionable messages and stable exit codes (0 ok, 1 I/O, 2 config, 6 smoke codes reserved for their owners).
-- [ ] Watchdog for stalled ticks and stuck client tasks. Criteria: tick stalls beyond a configurable threshold are logged with a sampled reason.
+- [x] Watchdog for stalled ticks and stuck client tasks. `tick-watchdog-ms` (default 1000, `0` disables) drives a dedicated `axion-watchdog` thread that samples the tick heartbeat's phase and reports stalls in logs, health and Prometheus metrics; per-client task heartbeats detect tasks blocked in plugin callbacks or socket writes.
 - [ ] Clean shutdown of client tasks and plugin callbacks. Criteria: no client/plugin thread remains 5 seconds after stop.
 - [ ] Backpressure and per-client write queues. Criteria: a slow client cannot block the tick loop or other clients.
 - [ ] Connection rate limiting and accept-loop fairness. Criteria: burst floods are rejected without starving normal accepts.

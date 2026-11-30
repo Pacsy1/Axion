@@ -90,6 +90,10 @@ pub struct ServerConfig {
     pub spawn_chunk_radius: i32,
     /// Ticks between automatic player-data saves; zero disables periodic saves.
     pub autosave_ticks: u64,
+    /// Tick heartbeat staleness that triggers the watchdog, in milliseconds.
+    ///
+    /// Zero disables the watchdog; otherwise the value must be at least 100.
+    pub tick_watchdog_ms: u64,
     /// Whether connected player data is saved during graceful shutdown.
     pub save_on_stop: bool,
     /// Number of backup manifests/snapshots to retain.
@@ -157,6 +161,7 @@ impl Default for ServerConfig {
             compression_threshold: 256,
             spawn_chunk_radius: 2,
             autosave_ticks: 6000,
+            tick_watchdog_ms: 1000,
             save_on_stop: true,
             backup_keep: 3,
             log_level: LogLevel::Info,
@@ -279,6 +284,12 @@ impl ServerConfig {
             errors.push(format!(
                 "autosave-ticks {} must be 0 or within 20..=1000000",
                 self.autosave_ticks
+            ));
+        }
+        if self.tick_watchdog_ms != 0 && !(100..=600_000).contains(&self.tick_watchdog_ms) {
+            errors.push(format!(
+                "tick-watchdog-ms {} must be 0 or within 100..=600000",
+                self.tick_watchdog_ms
             ));
         }
         if self.backup_keep > 100 {
@@ -480,6 +491,12 @@ impl ServerConfig {
                     Err(_) => {
                         errors.push(format!("server.toml:{line_number}: invalid autosave-ticks"))
                     }
+                },
+                "tick-watchdog-ms" => match value.parse::<u64>() {
+                    Ok(ms) => config.tick_watchdog_ms = ms,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid tick-watchdog-ms"
+                    )),
                 },
                 "save-on-stop" => match value.parse() {
                     Ok(enabled) => config.save_on_stop = enabled,
@@ -819,6 +836,10 @@ fn restart_required_changes(current: &ServerConfig, next: &ServerConfig) -> Vec<
             "autosave-ticks",
             current.autosave_ticks != next.autosave_ticks,
         ),
+        (
+            "tick-watchdog-ms",
+            current.tick_watchdog_ms != next.tick_watchdog_ms,
+        ),
         ("save-on-stop", current.save_on_stop != next.save_on_stop),
         ("log-history", current.log_history != next.log_history),
         (
@@ -898,6 +919,36 @@ mod tests {
         assert_eq!(config.motd, "Hello, world");
         assert_eq!(config.max_players, 4);
         assert_eq!(config.bind, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn parses_and_validates_tick_watchdog_threshold() {
+        assert_eq!(ServerConfig::default().tick_watchdog_ms, 1000);
+        let (config, warnings) = ServerConfig::parse("tick-watchdog-ms = 250\n");
+        assert!(warnings.is_empty());
+        assert_eq!(config.tick_watchdog_ms, 250);
+        assert!(config.validate().is_empty());
+
+        let (disabled, _) = ServerConfig::parse("tick-watchdog-ms = 0\n");
+        assert_eq!(disabled.tick_watchdog_ms, 0);
+        assert!(disabled.validate().is_empty());
+
+        let (too_low, _) = ServerConfig::parse("tick-watchdog-ms = 10\n");
+        assert!(too_low
+            .validate()
+            .iter()
+            .any(|error| error.contains("tick-watchdog-ms")));
+        let (invalid, warnings) = ServerConfig::parse("tick-watchdog-ms = fast\n");
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("invalid tick-watchdog-ms")));
+        assert!(invalid.validate().is_empty());
+
+        let mut next = ServerConfig::default();
+        next.tick_watchdog_ms = 250;
+        assert!(
+            restart_required_changes(&ServerConfig::default(), &next).contains(&"tick-watchdog-ms")
+        );
     }
 
     #[test]

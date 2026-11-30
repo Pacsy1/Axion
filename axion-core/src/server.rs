@@ -40,6 +40,7 @@ use crate::state::{
     inbound_kind, sanitize_chat_text, ClientSettings, ClientState, Connection, LifecycleError,
     LifecycleState, ReadOutcome, SharedState,
 };
+use crate::watchdog::{spawn as spawn_watchdog, ClientTaskPhase, TickPhase, Watchdog};
 use crate::ServerConfig;
 
 const TICK_DURATION: Duration = Duration::from_millis(50);
@@ -206,6 +207,8 @@ pub struct Server {
     shared: Arc<SharedState>,
     plugins: PluginManager,
     metrics_handle: Option<JoinHandle<()>>,
+    watchdog: Arc<Watchdog>,
+    watchdog_handle: Option<JoinHandle<()>>,
     tick_time_sum_ns: u128,
     tick_time_count: u64,
     tick_time_max_ns: u128,
@@ -220,6 +223,8 @@ impl Server {
             shared,
             plugins,
             metrics_handle: None,
+            watchdog: Arc::new(Watchdog::new()),
+            watchdog_handle: None,
             tick_time_sum_ns: 0,
             tick_time_count: 0,
             tick_time_max_ns: 0,
@@ -305,11 +310,16 @@ impl Server {
         if let Err(error) = self.shared.transition_lifecycle(LifecycleState::Running) {
             return self.fail_startup(StartupError::from(error));
         }
+        let watchdog_ms = self.shared.config().tick_watchdog_ms;
+        self.watchdog.beat(TickPhase::Idle);
+        self.watchdog_handle =
+            spawn_watchdog(self.shared.clone(), self.watchdog.clone(), watchdog_ms);
 
         let mut last_tick = Instant::now();
         let mut first_tick_recorded = false;
         while self.shared.running() {
             self.check_force_exit();
+            self.watchdog.beat(TickPhase::Accept);
             while let Ok((stream, addr)) = listener.accept() {
                 let shared = self.shared.clone();
                 let id = shared.next_connection_id();
@@ -330,9 +340,10 @@ impl Server {
                         let name = format!("axion-client-{id}");
                         let client_shared = shared.clone();
                         let client_connection = connection.clone();
-                        let _ = thread::Builder::new()
-                            .name(name)
-                            .spawn(move || handle_client(client_shared, client_connection, permit));
+                        let client_watchdog = self.watchdog.clone();
+                        let _ = thread::Builder::new().name(name).spawn(move || {
+                            handle_client(client_shared, client_connection, client_watchdog, permit)
+                        });
                     }
                     Err(error) => {
                         shared.health().metrics().rejected_connections.increment();
@@ -341,6 +352,7 @@ impl Server {
                 }
             }
 
+            self.watchdog.beat(TickPhase::Idle);
             self.poll_config_reload();
             let elapsed = last_tick.elapsed();
             if elapsed >= TICK_DURATION {
@@ -369,6 +381,7 @@ impl Server {
 
     /// Applies safe configuration changes detected through mtime polling.
     fn poll_config_reload(&self) {
+        self.watchdog.beat(TickPhase::ConfigReload);
         if let Some(result) = self.shared.poll_config_reload() {
             match result {
                 Ok(report) => self
@@ -398,24 +411,28 @@ impl Server {
         if delta_ns > (TICK_DURATION * 5).as_nanos() as u64 {
             health.degrade(&format!("tick stalled {} ms", delta_ns / 1_000_000));
         } else if health.status() == HealthStatus::Degraded
-            && health
-                .reason()
-                .is_some_and(|reason| reason.starts_with("tick stalled"))
+            && health.reason().is_some_and(|reason| {
+                reason.starts_with("tick stalled") || reason.starts_with("tick watchdog:")
+            })
         {
             health.begin_running();
         }
+        self.watchdog.beat(TickPhase::TickStart);
         self.shared
             .events()
             .emit_tick(EVENT_TICK_START, tick, delta_ns);
+        self.watchdog.beat(TickPhase::Plugins);
         self.plugins.tick(tick);
 
         if tick % 20 == 0 {
+            self.watchdog.beat(TickPhase::Broadcast);
             self.shared.broadcast(
                 packets::play::UPDATE_TIME,
                 packets::play_update_time(tick as i64),
             );
         }
         if tick % 100 == 0 {
+            self.watchdog.beat(TickPhase::KeepAlive);
             for connection in self.shared.players() {
                 if connection.state() != ClientState::Play {
                     continue;
@@ -438,15 +455,19 @@ impl Server {
 
         let autosave_ticks = self.shared.config().autosave_ticks;
         if autosave_ticks != 0 && tick % autosave_ticks == 0 {
+            self.watchdog.beat(TickPhase::Autosave);
             self.autosave("interval");
         }
 
+        self.watchdog.beat(TickPhase::TickEnd);
         self.shared
             .events()
             .emit_tick(EVENT_TICK_END, tick, delta_ns);
         if tick % 100 == 0 {
+            self.watchdog.beat(TickPhase::HealthFiles);
             self.write_health_files();
         }
+        self.watchdog.beat(TickPhase::Idle);
     }
 
     /// Atomically writes `logs/health.txt` and `logs/metrics.txt`.
@@ -558,6 +579,7 @@ impl Server {
     /// Disconnects players, stops plugins and emits shutdown events.
     fn shutdown(&mut self) {
         self.check_force_exit();
+        self.watchdog.beat(TickPhase::Shutdown);
         self.shared.stop();
         if self.shared.config().save_on_stop {
             self.autosave("shutdown");
@@ -579,6 +601,9 @@ impl Server {
         self.plugins.shutdown();
         self.shared
             .record_timing("plugin-shutdown", plugin_shutdown_start.elapsed());
+        if let Some(handle) = self.watchdog_handle.take() {
+            let _ = handle.join();
+        }
         self.check_force_exit();
         self.shared.log(
             2,
@@ -596,12 +621,19 @@ impl Server {
     }
 }
 
-fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>, _permit: ConnectionPermit) {
+fn handle_client(
+    shared: Arc<SharedState>,
+    connection: Arc<Connection>,
+    watchdog: Arc<Watchdog>,
+    _permit: ConnectionPermit,
+) {
     let mut joined = false;
+    watchdog.register_client(connection.id, connection.addr);
     loop {
         if !shared.running() {
             break;
         }
+        watchdog.client_beat(connection.id, ClientTaskPhase::Reading);
         match connection.read_packet() {
             Ok(ReadOutcome::Packet(id, body)) => {
                 let metrics = shared.health().metrics();
@@ -610,6 +642,7 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>, _permit:
                 let state = connection.state();
                 let kind = inbound_kind(state, id);
                 let player = connection.player_handle();
+                watchdog.client_beat(connection.id, ClientTaskPhase::PluginEvent);
                 let replacement = shared.events().emit_packet(
                     EVENT_PACKET_INBOUND,
                     connection.id,
@@ -626,8 +659,10 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>, _permit:
                     None if state == ClientState::Play => continue,
                     None => body,
                 };
+                watchdog.client_beat(connection.id, ClientTaskPhase::HandlingPacket);
                 if let Err(reason) = handle_packet(&shared, &connection, id, &body) {
                     shared.log(1, &format!("{}: {reason}", connection.addr));
+                    watchdog.client_beat(connection.id, ClientTaskPhase::Writing);
                     disconnect(&connection, &shared, &reason);
                     break;
                 }
@@ -639,11 +674,13 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>, _permit:
             Ok(ReadOutcome::Closed) => break,
             Err(error) => {
                 shared.log(0, &format!("{}: packet error: {error}", connection.addr));
+                watchdog.client_beat(connection.id, ClientTaskPhase::Writing);
                 disconnect(&connection, &shared, "Malformed packet");
                 break;
             }
         }
     }
+    watchdog.client_beat(connection.id, ClientTaskPhase::Cleanup);
     if joined {
         if let Some(profile) = connection.profile() {
             shared.events().emit_player(
@@ -671,6 +708,7 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>, _permit:
     remove_player_entity(&shared, &connection);
     shared.remove_player(connection.id);
     connection.close();
+    watchdog.unregister_client(connection.id);
     shared.log(2, &format!("{} disconnected", connection.addr));
 }
 
@@ -1558,6 +1596,23 @@ mod tests {
         assert_eq!(shared.health().snapshot().health_line(), "ok");
         let _ = std::fs::remove_dir_all(&shared.config().data_root);
         shared.stop();
+    }
+
+    #[test]
+    fn tick_updates_the_watchdog_heartbeat_and_phase() {
+        let mut config = ServerConfig::default();
+        config.data_root = unique_temp_path("watchdog-phase");
+        config.port = 0;
+        let mut server = Server::new(config);
+        server.watchdog.beat(TickPhase::Accept);
+        assert_eq!(server.watchdog.snapshot().phase, TickPhase::Accept);
+
+        server.tick(TICK_DURATION.as_nanos() as u64);
+        let snapshot = server.watchdog.snapshot();
+        assert_eq!(snapshot.phase, TickPhase::Idle);
+        assert!(snapshot.last_beat_ms <= server.watchdog.elapsed_ms());
+
+        let _ = std::fs::remove_dir_all(&server.shared.config().data_root);
     }
 
     #[test]

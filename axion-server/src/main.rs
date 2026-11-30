@@ -257,6 +257,8 @@ fn default_config_text() -> String {
     out.push_str("encryption = false\n");
     out.push_str("compression-threshold = 256\n");
     out.push_str("autosave-ticks = 6000\n");
+    out.push_str("# 0 disables the tick watchdog; otherwise at least 100 ms.\n");
+    out.push_str("tick-watchdog-ms = 1000\n");
     out.push_str("save-on-stop = true\n");
     out.push_str("backup-keep = 3\n");
     out.push_str("log-level = info\n");
@@ -304,6 +306,7 @@ mod tests {
             GAME_VERSION
         )));
         for key in [
+            "tick-watchdog-ms = 1000",
             "log-level = info",
             "log-format = text",
             "log-history = 100",

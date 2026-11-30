@@ -1430,6 +1430,8 @@ pub struct Metrics {
     pub auth_failures: Counter,
     /// Failed plugin loads or callbacks.
     pub plugin_failures: Counter,
+    /// Tick stall episodes reported by the watchdog.
+    pub watchdog_stalls: Counter,
     /// Currently connected players; may be temporarily negative during races.
     pub connected_players: Gauge,
 }
@@ -1530,6 +1532,8 @@ pub struct HealthSnapshot {
     pub auth_failures: u64,
     /// Failed plugin loads or callbacks.
     pub plugin_failures: u64,
+    /// Tick stall episodes reported by the watchdog.
+    pub watchdog_stalls: u64,
     /// Monotonic uptime in milliseconds.
     pub uptime_ms: u128,
     /// Optional explanation, normally set when status becomes degraded.
@@ -1589,6 +1593,11 @@ impl HealthSnapshot {
             out,
             "{prefix}_plugin_failures_total {}",
             self.plugin_failures
+        );
+        let _ = writeln!(
+            out,
+            "{prefix}_watchdog_stalls_total {}",
+            self.watchdog_stalls
         );
         out
     }
@@ -1748,6 +1757,7 @@ impl HealthMonitor {
             saves: self.metrics.saves.get(),
             auth_failures: self.metrics.auth_failures.get(),
             plugin_failures: self.metrics.plugin_failures.get(),
+            watchdog_stalls: self.metrics.watchdog_stalls.get(),
             uptime_ms: self.uptime_ms(),
             reason,
         }
@@ -2059,6 +2069,7 @@ mod tests {
         monitor.metrics().rejected_connections.increment();
         monitor.metrics().bytes_in.add(42);
         monitor.metrics().plugin_failures.increment();
+        monitor.metrics().watchdog_stalls.increment();
         monitor.metrics().connected_players.set(3);
 
         let snapshot = monitor.snapshot();
@@ -2069,7 +2080,9 @@ mod tests {
         let text = snapshot.prometheus("axion\nunsafe");
         assert!(text.contains("axion_unsafe_bytes_in_total 42\n"));
         assert!(text.contains("axion_unsafe_connections_accepted_total 1\n"));
-        assert_eq!(text.lines().count(), 13);
+        assert!(text.contains("axion_unsafe_watchdog_stalls_total 1\n"));
+        assert_eq!(text.lines().count(), 14);
+        assert_eq!(snapshot.watchdog_stalls, 1);
 
         monitor.begin_running();
         assert_eq!(monitor.snapshot().health_line(), "ok");
