@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use axion_protocol::compression::decode_compressed;
 use axion_protocol::crypto::CipherStream;
+use axion_protocol::nbt::Nbt;
 use axion_protocol::packets::{config, login, play, status};
 use axion_protocol::{
     frame_packet_compressed, offline_uuid, Cursor, Writer, MAX_FRAME_LEN, PROTOCOL_VERSION,
@@ -279,6 +280,32 @@ fn ensure(condition: bool, message: impl Into<String>) -> Result<(), String> {
     }
 }
 
+fn expect_empty(cursor: &Cursor<'_>, label: &str) -> Result<(), String> {
+    ensure(
+        cursor.is_empty(),
+        format!("{label} has {} trailing bytes", cursor.remaining()),
+    )
+}
+
+/// Reads one unnamed NBT tag by finding the shortest decodable prefix.
+fn read_nbt(cursor: &mut Cursor<'_>, body: &[u8], label: &str) -> Result<Nbt, String> {
+    let start = cursor.position();
+    let remaining = &body[start..];
+    for len in 1..=remaining.len() {
+        if let Ok(tag) = Nbt::decode(&remaining[..len]) {
+            for _ in 0..len {
+                wire(cursor.read_u8())?;
+            }
+            return Ok(tag);
+        }
+    }
+    Err(format!("{label} is not a valid NBT tag"))
+}
+
+fn read_byte_array(cursor: &mut Cursor<'_>, label: &str) -> Result<Vec<u8>, String> {
+    wire(cursor.read_byte_array()).map_err(|error| format!("{label}: {error}"))
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -431,6 +458,243 @@ fn system_chat_text(body: &[u8]) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Strictly validates the full initial play packet stream a vanilla client
+/// receives after configuration. Any extra field, missing field or wrong
+/// value fails the smoke test with the offending packet named.
+fn validate_play_handshake(client: &mut TestClient, name: &str) -> Result<(), String> {
+    let body = client.expect(play::SPAWN_POSITION)?;
+    let mut cursor = Cursor::new(&body);
+    ensure(
+        wire(cursor.read_string())? == "minecraft:overworld",
+        "unexpected spawn dimension",
+    )?;
+    wire(cursor.read_i64())?; // packed block position
+    wire(cursor.read_f32())?;
+    wire(cursor.read_f32())?;
+    expect_empty(&cursor, "spawn_position")?;
+
+    let body = client.expect(play::POSITION)?;
+    let mut cursor = Cursor::new(&body);
+    wire(cursor.read_varint())?; // teleport id
+    for _ in 0..6 {
+        wire(cursor.read_f64())?;
+    }
+    wire(cursor.read_f32())?;
+    wire(cursor.read_f32())?;
+    wire(cursor.read_u32())?; // relative flags
+    expect_empty(&cursor, "position")?;
+
+    let body = client.expect(play::UPDATE_HEALTH)?;
+    let mut cursor = Cursor::new(&body);
+    wire(cursor.read_f32())?;
+    wire(cursor.read_varint())?;
+    wire(cursor.read_f32())?;
+    expect_empty(&cursor, "update_health")?;
+
+    let body = client.expect(play::SET_TICKING_STATE)?;
+    let mut cursor = Cursor::new(&body);
+    ensure(
+        wire(cursor.read_f32())? == 20.0,
+        "server did not advertise 20 TPS",
+    )?;
+    ensure(!wire(cursor.read_bool())?, "server tick rate is frozen")?;
+    expect_empty(&cursor, "set_ticking_state")?;
+
+    let body = client.expect(play::PLAYERLIST_HEADER)?;
+    let mut cursor = Cursor::new(&body);
+    let _header = read_nbt(&mut cursor, &body, "playerlist header")?;
+    let _footer = read_nbt(&mut cursor, &body, "playerlist footer")?;
+    expect_empty(&cursor, "playerlist_header")?;
+
+    let body = client.expect(play::SYSTEM_CHAT)?;
+    let mut cursor = Cursor::new(&body);
+    let _content = read_nbt(&mut cursor, &body, "system chat content")?;
+    ensure(
+        !wire(cursor.read_bool())?,
+        "welcome chat was sent as an action-bar message",
+    )?;
+    expect_empty(&cursor, "system_chat")?;
+
+    let body = client.expect(play::CHUNK_BATCH_START)?;
+    ensure(body.is_empty(), "chunk_batch_start has a body")?;
+
+    let body = client.expect(play::MAP_CHUNK)?;
+    validate_map_chunk(&body)?;
+
+    let body = client.expect(play::UPDATE_LIGHT)?;
+    validate_update_light(&body)?;
+
+    let body = client.expect(play::CHUNK_BATCH_FINISHED)?;
+    let mut cursor = Cursor::new(&body);
+    ensure(
+        wire(cursor.read_varint())? == 1,
+        "spawn chunk batch size is not 1",
+    )?;
+    expect_empty(&cursor, "chunk_batch_finished")?;
+
+    let body = client.expect(play::UPDATE_VIEW_POSITION)?;
+    let mut cursor = Cursor::new(&body);
+    ensure(wire(cursor.read_varint())? == 0, "unexpected view chunk x")?;
+    ensure(wire(cursor.read_varint())? == 0, "unexpected view chunk z")?;
+    expect_empty(&cursor, "update_view_position")?;
+
+    let body = client.expect(play::PLAYER_INFO)?;
+    validate_player_info(&body, name)?;
+    Ok(())
+}
+
+fn validate_map_chunk(body: &[u8]) -> Result<(), String> {
+    let mut cursor = Cursor::new(body);
+    ensure(wire(cursor.read_i32())? == 0, "unexpected chunk x")?;
+    ensure(wire(cursor.read_i32())? == 0, "unexpected chunk z")?;
+    ensure(
+        wire(cursor.read_varint())? == 2,
+        "map_chunk is missing typed heightmaps",
+    )?;
+    for expected in [1, 4] {
+        let mapper = wire(cursor.read_varint())?;
+        ensure(
+            mapper == expected,
+            format!("expected heightmap mapper {expected}, got {mapper}"),
+        )?;
+        let longs = wire(cursor.read_varint())?;
+        ensure(
+            longs == 36,
+            format!("expected 36 heightmap longs, got {longs}"),
+        )?;
+        for _ in 0..longs {
+            wire(cursor.read_i64())?;
+        }
+    }
+
+    let data = read_byte_array(&mut cursor, "chunk data")?;
+    let mut sections = Cursor::new(&data);
+    for index in 0..24 {
+        let label = format!("chunk section {index}");
+        ensure(
+            wire(sections.read_u16())? == 0,
+            format!("{label} non-air count"),
+        )?;
+        ensure(
+            wire(sections.read_u16())? == 0,
+            format!("{label} fluid count"),
+        )?;
+        ensure(
+            wire(sections.read_u8())? == 0,
+            format!("{label} block palette"),
+        )?;
+        ensure(
+            wire(sections.read_varint())? == 0,
+            format!("{label} block id"),
+        )?;
+        ensure(
+            wire(sections.read_u8())? == 0,
+            format!("{label} biome palette"),
+        )?;
+        ensure(
+            wire(sections.read_varint())? == 0,
+            format!("{label} biome id"),
+        )?;
+    }
+    expect_empty(&sections, "chunk data")?;
+
+    ensure(
+        wire(cursor.read_varint())? == 0,
+        "map_chunk has unexpected block entities",
+    )?;
+    for label in [
+        "sky light mask",
+        "block light mask",
+        "empty sky light mask",
+        "empty block light mask",
+    ] {
+        ensure(
+            read_byte_array(&mut cursor, label)?.is_empty(),
+            format!("map_chunk {label} is not empty"),
+        )?;
+    }
+    for label in ["sky light arrays", "block light arrays"] {
+        ensure(
+            wire(cursor.read_varint())? == 0,
+            format!("map_chunk {label} are not empty"),
+        )?;
+    }
+    expect_empty(&cursor, "map_chunk")?;
+    Ok(())
+}
+
+fn validate_update_light(body: &[u8]) -> Result<(), String> {
+    let mut cursor = Cursor::new(body);
+    ensure(wire(cursor.read_varint())? == 0, "unexpected light chunk x")?;
+    ensure(wire(cursor.read_varint())? == 0, "unexpected light chunk z")?;
+    for label in [
+        "sky light mask",
+        "block light mask",
+        "empty sky light mask",
+        "empty block light mask",
+    ] {
+        ensure(
+            !read_byte_array(&mut cursor, label)?.is_empty(),
+            format!("update_light {label} is empty"),
+        )?;
+    }
+    for label in ["sky light", "block light"] {
+        let arrays = wire(cursor.read_varint())?;
+        ensure(
+            arrays == 24,
+            format!("update_light {label} has {arrays} arrays"),
+        )?;
+        for index in 0..24 {
+            let bytes = read_byte_array(&mut cursor, label)?;
+            ensure(
+                bytes.len() == 2048,
+                format!(
+                    "update_light {label} array {index} has {} bytes",
+                    bytes.len()
+                ),
+            )?;
+        }
+    }
+    expect_empty(&cursor, "update_light")?;
+    Ok(())
+}
+
+fn validate_player_info(body: &[u8], name: &str) -> Result<(), String> {
+    let mut cursor = Cursor::new(body);
+    let action = wire(cursor.read_u8())?;
+    ensure(
+        action == 0x1d,
+        format!("unexpected player info action mask 0x{action:02x}"),
+    )?;
+    ensure(
+        wire(cursor.read_varint())? == 1,
+        "player info entry count is not 1",
+    )?;
+    wire(cursor.read_uuid())?;
+    ensure(
+        wire(cursor.read_string())? == name,
+        "unexpected player info name",
+    )?;
+    ensure(
+        wire(cursor.read_varint())? == 0,
+        "unexpected player info properties",
+    )?;
+    ensure(
+        wire(cursor.read_varint())? == 0,
+        "unexpected player info gamemode",
+    )?;
+    ensure(
+        wire(cursor.read_varint())? == 1,
+        "player is not listed in tab list",
+    )?;
+    ensure(
+        wire(cursor.read_varint())? == 0,
+        "unexpected player info latency",
+    )?;
+    expect_empty(&cursor, "player_info")?;
+    Ok(())
+}
+
 fn finish_login_and_play(
     client: &mut TestClient,
     name: &str,
@@ -478,45 +742,36 @@ fn finish_login_and_play(
     let body = client.expect(play::LOGIN)?;
     let mut login = Cursor::new(&body);
     ensure(wire(login.read_i32())? > 0, "invalid entity id")?;
-    ensure(wire(login.read_u8())? == 0, "server reported hardcore mode")?;
-    ensure(wire(login.read_varint())? == 3, "unexpected world count")?;
-
-    // `map_chunk` must carry typed heightmaps. An empty heightmap array is a
-    // protocol decode error on vanilla clients (GitHub issue #2).
-    let mut chunk_frame = None;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let frame = client.read_frame()?;
-        if frame.id == play::MAP_CHUNK {
-            chunk_frame = Some(frame.body);
-            break;
-        }
+    ensure(!wire(login.read_bool())?, "server reported hardcore mode")?;
+    let worlds = wire(login.read_varint())?;
+    ensure(worlds == 3, format!("unexpected world count: {worlds}"))?;
+    for _ in 0..worlds {
+        wire(login.read_string())?;
     }
-    let chunk = chunk_frame.ok_or("map_chunk was not sent after join game")?;
-    let mut chunk = Cursor::new(&chunk);
-    wire(chunk.read_i32())?;
-    wire(chunk.read_i32())?;
-    let heightmaps = wire(chunk.read_varint())?;
+    wire(login.read_varint())?; // max players
+    wire(login.read_varint())?; // view distance
+    wire(login.read_varint())?; // simulation distance
+    wire(login.read_bool())?; // reduced debug info
+    wire(login.read_bool())?; // enable respawn screen
+    wire(login.read_bool())?; // do limited crafting
+    wire(login.read_varint())?; // spawn dimension id
     ensure(
-        heightmaps == 2,
-        format!("expected 2 heightmaps, got {heightmaps}"),
+        wire(login.read_string())? == "minecraft:overworld",
+        "unexpected spawn dimension name",
     )?;
-    for expected in [1, 4] {
-        let mapper = wire(chunk.read_varint())?;
-        ensure(
-            mapper == expected,
-            format!("expected heightmap mapper {expected}, got {mapper}"),
-        )?;
-        let columns = wire(chunk.read_varint())?;
-        let longs = wire(chunk.read_varint())?;
-        ensure(
-            columns == 256 && longs == 36,
-            format!("unexpected heightmap layout: {columns} columns, {longs} longs"),
-        )?;
-        for _ in 0..longs {
-            wire(chunk.read_i64())?;
-        }
-    }
+    wire(login.read_i64())?; // hashed seed
+    ensure(wire(login.read_i8())? == 0, "unexpected game mode")?;
+    wire(login.read_u8())?; // previous game mode
+    wire(login.read_bool())?; // debug world
+    wire(login.read_bool())?; // flat world
+    ensure(!wire(login.read_bool())?, "unexpected death location")?;
+    wire(login.read_varint())?; // portal cooldown
+    wire(login.read_varint())?; // sea level
+    wire(login.read_bool())?; // online mode
+    wire(login.read_bool())?; // enforces secure chat
+    expect_empty(&login, "login")?;
+
+    validate_play_handshake(client, name)?;
 
     // Long enough that the 256-byte threshold compresses the client's frame,
     // proving the server accepts compressed serverbound packets after login.

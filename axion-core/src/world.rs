@@ -767,9 +767,11 @@ impl HeightmapSet {
             })
             .collect::<DecodeResult<_>>()?;
         let data = pack_values(&offsets, bits);
-        out.write_varint(mapper)
-            .write_varint(HEIGHTMAP_COLUMNS as i32)
-            .write_varint(data.len() as i32);
+        // 26.3 `heightmaps` entries are `container { type, data: [i64] }`.
+        // There is no separate column count on the wire: the long count is
+        // the only length prefix. Adding one shifts the whole chunk body and
+        // produces a client-side Network Protocol Error.
+        out.write_varint(mapper).write_varint(data.len() as i32);
         for long in data {
             out.write_i64(long);
         }
@@ -797,12 +799,8 @@ impl HeightmapSet {
         if mapper != expected_mapper {
             return Err(DecodeError::InvalidValue("heightmap mapper"));
         }
-        let count = cursor.read_varint()?;
-        if count as usize != HEIGHTMAP_COLUMNS {
-            return Err(DecodeError::InvalidValue("heightmap length"));
-        }
-        let bits = bits_needed((self.height + 1) as usize);
         let longs = cursor.read_varint()?;
+        let bits = bits_needed((self.height + 1) as usize);
         if longs < 0 || longs as usize != long_count(HEIGHTMAP_COLUMNS, bits) {
             return Err(DecodeError::InvalidValue("heightmap data length"));
         }
@@ -1288,9 +1286,9 @@ mod tests {
         let encoded = writer.into_inner();
         let bits = bits_needed(385);
         assert_eq!(bits, 9);
-        // One count byte, two mapper bytes, two 2-byte counts (256 columns),
-        // two long-array lengths and 2 * 36 big-endian i64 values.
-        assert_eq!(encoded.len(), 1 + 2 * (1 + 2 + 1 + 36 * 8));
+        // One entry-count byte, then two entries of mapper varint, long-array
+        // length varint and 36 big-endian i64 values. No column-count field.
+        assert_eq!(encoded.len(), 1 + 2 * (1 + 1 + 36 * 8));
 
         let mut cursor = Cursor::new(&encoded);
         let decoded = HeightmapSet::decode(&mut cursor, Dimension::Overworld).unwrap();
@@ -1298,7 +1296,7 @@ mod tests {
         assert_eq!(decoded, *column.heightmaps());
         assert_eq!(decoded.motion_blocking()[2 * 16 + 1], 62);
         let body = column.encode_map_chunk_body().unwrap();
-        assert!(body.starts_with(&[0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 128, 2]));
+        assert!(body.starts_with(&[0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 36]));
     }
 
     #[test]
