@@ -908,7 +908,7 @@ fn validate_config_tags(body: &[u8]) -> Result<(), String> {
             ],
         ),
         (
-            "minecraft:worldgen/biome",
+            "minecraft:timeline",
             &[
                 "minecraft:in_end",
                 "minecraft:in_nether",

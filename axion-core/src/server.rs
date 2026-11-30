@@ -1008,8 +1008,11 @@ fn handle_client(
 ///
 /// The six minimum groups are required by default item components, but the
 /// captured registry NBT also contains unbound `#minecraft:` references. The
-/// client resolves those when it receives Finish Configuration, so every
-/// referenced tag must be defined with the registry type it belongs to.
+/// client freezes each registry while loading it, before it acknowledges
+/// Finish Configuration, so every referenced tag must be defined under the
+/// registry type that consumes it. In particular, `DimensionType` has a
+/// `HolderSet<Timeline>` field named `timelines`, and the `in_*` tags live in
+/// `minecraft:timeline` rather than `minecraft:worldgen/biome`.
 fn config_update_tags_body() -> Vec<u8> {
     const GROUPS: &[(&str, &[&str])] = &[
         (
@@ -1168,7 +1171,7 @@ fn config_update_tags_body() -> Vec<u8> {
             ],
         ),
         (
-            "minecraft:worldgen/biome",
+            "minecraft:timeline",
             &[
                 "minecraft:in_end",
                 "minecraft:in_nether",
@@ -3390,6 +3393,10 @@ mod tests {
             "minecraft:is_fire".to_owned()
         )));
         assert!(pairs.contains(&(
+            "minecraft:timeline".to_owned(),
+            "minecraft:in_end".to_owned()
+        )));
+        assert!(!pairs.contains(&(
             "minecraft:worldgen/biome".to_owned(),
             "minecraft:in_end".to_owned()
         )));
