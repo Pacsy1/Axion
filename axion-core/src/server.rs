@@ -1740,16 +1740,30 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     };
     let restored = restored_player(shared, connection);
     let (spawn_x, spawn_y, spawn_z) = world_spawn(shared);
-    let position = restored.as_ref().map_or(
-        (
-            f64::from(spawn_x) + 0.5,
-            f64::from(spawn_y),
-            f64::from(spawn_z) + 0.5,
-            0.0,
-            0.0,
-        ),
-        |record| record.position,
+    let spawn = (
+        f64::from(spawn_x) + 0.5,
+        f64::from(spawn_y),
+        f64::from(spawn_z) + 0.5,
+        0.0,
+        0.0,
     );
+    // Saves from before terrain existed can hold a player who fell through
+    // the empty world; never restore anyone below the world floor.
+    let min_y = f64::from(Dimension::Overworld.info().min_y);
+    let position = match restored.as_ref() {
+        Some(record) if record.position.1 >= min_y => record.position,
+        Some(record) => {
+            shared.log(
+                2,
+                &format!(
+                    "player {} was saved below the world (y={:.1}); moving to spawn",
+                    profile.username, record.position.1
+                ),
+            );
+            spawn
+        }
+        None => spawn,
+    };
     let (health, food, saturation, game_mode) =
         restored
             .as_ref()
