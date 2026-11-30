@@ -1308,7 +1308,8 @@ impl ChunkColumn {
 
     /// Builds the complete `map_chunk` (0x2e) body, including heightmaps and block entities.
     ///
-    /// Light arrays remain empty placeholders for a later P0 item.
+    /// Light arrays are empty here; vanilla carries per-section light data in
+    /// the separate `update_light` (0x31) packet sent immediately after this one.
     pub fn encode_map_chunk_body(&self) -> DecodeResult<Vec<u8>> {
         let mut out = Writer::new();
         out.write_i32(self.key.x).write_i32(self.key.z);

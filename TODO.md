@@ -214,8 +214,8 @@ Priority order: P0 data model and 26.3 wire format -> P1 playable deterministic 
 - [x] **6.5 Block entities (P0).** Encode the varint-counted `chunkBlockEntity` list (packed 4-bit x/z + 12-bit y, varint type, optional unnamed NBT) and keep block-entity state attached to the owning column.
   - **Acceptance:** a chest at a known local coordinate produces correct packed coordinates and NBT; unsupported types are skipped with a warning instead of corrupting the packet.
   - **Status:** encoded from column-owned state, round-trip decoded from `map_chunk`, and covered by bounds/packed-coordinate/NBT/skip tests. Rust implementation derived from the decompiled 26.3 `ClientboundLevelChunkPacketData` codec without copying Java source.
-- [ ] **6.6 Light serialization (P0).** Replace the all-lit placeholder with real `update_light` (0x31) payloads: byte-array masks covering sections `-1..=24` for the overworld (bit `n` = section `n - 1`), empty-sentinel masks, and one 2048-byte packed 4-bit array per flagged section.
-  - **Acceptance:** a vanilla client renders non-empty terrain without black or permanently bright chunks; unit tests assert mask length, bit mapping and array count/count ordering.
+- [~] **6.6 Light serialization (P0).** `update_light` (0x31) now uses vanilla `BitSet` byte-array masks covering sections `-1..=sections` (bit `n` = section `n - 1`), empty-sentinel masks, and one 2048-byte packed 4-bit array per flagged section. The MVP flat chunks send full sky light and zero block light, which is wire-valid and avoids black chunks; heightmap-derived sky light and emissive block light remain §6.12 until terrain generation exists.
+  - **Acceptance:** unit tests assert mask bytes, bit mapping, array counts and sky/block ordering; real non-empty terrain lighting is tracked by §6.12.
 
 ### P1 - playable world
 
