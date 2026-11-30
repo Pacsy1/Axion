@@ -101,6 +101,9 @@ Supporting files:
 - `axion-tools` owns registry generation, packet-id verification and end-to-end smoke testing; see [TODO.md](TODO.md) §§4 and 13.
 - `CONTRIBUTING.md` — local verification commands and the frozen ABI v1 rules.
 - `COMPATIBILITY.md` — supported client version, data provenance and upgrade checklist.
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — build/link, bind, wire-frame, auth and plugin failures.
+- [SECURITY.md](SECURITY.md) — supported versions, vulnerability reporting and the crypto/auth model.
+- [RELEASE_NOTES_TEMPLATE.md](RELEASE_NOTES_TEMPLATE.md) — protocol, auth, config, ABI and library checklist.
 - `RESEARCH.md` — `[?]` research items, not implemented features.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [PLUGINS.md](PLUGINS.md), [PROTOCOL.md](PROTOCOL.md) and [NOTICE](NOTICE).
