@@ -53,6 +53,16 @@ const PREVIOUS_GAMEMODE: u8 = 0;
 /// headroom for vehicles and latency bursts while bounding teleport hacks.
 const MAX_MOVEMENT_PER_TICK: f64 = 64.0;
 
+// Configuration-state serverbound packet ids from protocol 777. These stay
+// local until the protocol crate's generated mapping is merged; the values are
+// pinned by `data/26.3/protocol.json`.
+const CONFIG_COOKIE_RESPONSE: u32 = 0x01;
+const CONFIG_CUSTOM_PAYLOAD: u32 = 0x02;
+const CONFIG_PONG: u32 = 0x05;
+const CONFIG_RESOURCE_PACK_RECEIVE: u32 = 0x06;
+const CONFIG_CUSTOM_CLICK_ACTION: u32 = 0x08;
+const CONFIG_ACCEPT_CODE_OF_CONDUCT: u32 = 0x09;
+
 /// Successful process exit.
 pub const EXIT_OK: u8 = 0;
 /// Generic I/O or lifecycle failure.
@@ -790,6 +800,35 @@ fn handle_packet(
                     packets::config::PING,
                     packets::config_ping(value as i32),
                 );
+            }
+            CONFIG_PONG => {
+                let value = axion_protocol::Cursor::new(body)
+                    .read_i32()
+                    .map_err(|error| format!("invalid configuration pong: {error}"))?;
+                connection.acknowledge_keepalive(value as i64, shared.tick());
+            }
+            CONFIG_CUSTOM_PAYLOAD => {
+                // Vanilla sends its brand as a custom payload during
+                // configuration. The channel is VarInt-prefixed and the
+                // remainder is an opaque rest buffer, so validate the channel
+                // and accept the packet without acting on plugin payloads.
+                let mut cursor = axion_protocol::Cursor::new(body);
+                let channel = cursor
+                    .read_string()
+                    .map_err(|error| format!("invalid configuration payload channel: {error}"))?;
+                if channel.is_empty() || channel.len() > 256 {
+                    return Err("invalid configuration payload channel".to_owned());
+                }
+            }
+            packets::config::SETTINGS
+            | packets::config::SELECT_KNOWN_PACKS
+            | CONFIG_COOKIE_RESPONSE
+            | CONFIG_RESOURCE_PACK_RECEIVE
+            | CONFIG_CUSTOM_CLICK_ACTION
+            | CONFIG_ACCEPT_CODE_OF_CONDUCT => {
+                // Known vanilla configuration packets that need no server
+                // action. Dropping them prevents a vanilla client from being
+                // kicked before it can finish configuration.
             }
             other => return Err(format!("unexpected configuration packet 0x{other:02x}")),
         },
@@ -1563,6 +1602,60 @@ mod tests {
         );
         drop(server);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn vanilla_configuration_packets_are_accepted() {
+        let shared = SharedState::new(ServerConfig::default());
+        let (socket, _peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:40".parse().unwrap(), 40).unwrap());
+        connection.set_state(ClientState::Config);
+
+        let mut payload = Writer::new();
+        payload
+            .write_string("minecraft:brand")
+            .write_bytes(b"vanilla");
+        handle_packet(
+            &shared,
+            &connection,
+            CONFIG_CUSTOM_PAYLOAD,
+            &payload.into_inner(),
+        )
+        .unwrap();
+
+        for id in [
+            packets::config::SETTINGS,
+            packets::config::SELECT_KNOWN_PACKS,
+            CONFIG_COOKIE_RESPONSE,
+            CONFIG_RESOURCE_PACK_RECEIVE,
+            CONFIG_CUSTOM_CLICK_ACTION,
+            CONFIG_ACCEPT_CODE_OF_CONDUCT,
+        ] {
+            handle_packet(&shared, &connection, id, &[]).unwrap();
+        }
+
+        connection.request_keepalive(42);
+        let mut pong = Writer::new();
+        pong.write_i32(42);
+        handle_packet(&shared, &connection, CONFIG_PONG, &pong.into_inner()).unwrap();
+        assert!(!connection.acknowledge_keepalive(42, shared.tick()));
+
+        assert_eq!(connection.state(), ClientState::Config);
+        assert!(!connection.is_closed());
+        connection.close();
+    }
+
+    #[test]
+    fn malformed_configuration_custom_payload_is_rejected() {
+        let shared = SharedState::new(ServerConfig::default());
+        let (socket, _peer) = tcp_pair();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:41".parse().unwrap(), 41).unwrap());
+        connection.set_state(ClientState::Config);
+        assert!(handle_packet(&shared, &connection, CONFIG_CUSTOM_PAYLOAD, &[5, b'a']).is_err());
+        assert!(handle_packet(&shared, &connection, CONFIG_CUSTOM_PAYLOAD, &[0]).is_err());
+        connection.close();
     }
 
     #[test]

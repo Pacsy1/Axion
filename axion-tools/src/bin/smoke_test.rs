@@ -28,6 +28,8 @@ const BASE_PORT: u16 = 25599;
 const DISCONNECT_BASE_PORT: u16 = BASE_PORT - 3;
 const COMPRESSION_THRESHOLD: i32 = 256;
 const REGISTRY_COUNT: usize = 32;
+const CONFIG_CUSTOM_PAYLOAD: u32 = 0x02;
+const MAX_CHAT_CHARS: usize = 256;
 const PLUGIN_NAMES: [&str; 2] = [
     "libaxion_example_hello_plugin.so",
     "libaxion_example_event_plugin.so",
@@ -465,6 +467,13 @@ fn finish_login_and_play(
         )?;
     }
 
+    // Vanilla sends its brand during configuration. Sending the same packet
+    // here proves the server no longer disconnects a client for 0x02.
+    let mut brand = Writer::new();
+    brand
+        .write_string("minecraft:brand")
+        .write_bytes(b"vanilla");
+    client.send(CONFIG_CUSTOM_PAYLOAD, &brand.into_inner())?;
     client.send(config::FINISH, &[])?;
     let body = client.expect(play::LOGIN)?;
     let mut login = Cursor::new(&body);
@@ -475,6 +484,10 @@ fn finish_login_and_play(
     // Long enough that the 256-byte threshold compresses the client's frame,
     // proving the server accepts compressed serverbound packets after login.
     let message = format!("hello from {name} Rust smoke test {}", "x".repeat(320));
+    let expected: String = format!("<{name}> {message}")
+        .chars()
+        .take(MAX_CHAT_CHARS)
+        .collect();
     let before = client.compressed_sent;
     client.send(play::CHAT_MESSAGE, &chat_body(&message))?;
     if expect_compression {
@@ -490,7 +503,7 @@ fn finish_login_and_play(
             return Err("chat broadcast was not received".to_owned());
         }
         let frame = client.read_frame()?;
-        if frame.id == play::SYSTEM_CHAT && system_chat_text(&frame.body)?.contains(&message) {
+        if frame.id == play::SYSTEM_CHAT && system_chat_text(&frame.body)? == expected {
             break;
         }
     }
