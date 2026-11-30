@@ -635,6 +635,7 @@ fn handle_client(shared: Arc<SharedState>, connection: Arc<Connection>, _permit:
                 &profile.username,
                 profile.uuid,
             );
+            broadcast_player_remove(&shared, &profile.uuid, Some(connection.id));
             let tick = shared.tick();
             if let Some(record) = record_from_connection(&connection, tick) {
                 let root = &shared.config().data_root;
@@ -1230,6 +1231,22 @@ fn broadcast_player_info(shared: &SharedState) {
     );
 }
 
+/// Removes one tab-list entry from every remaining play-state client.
+fn broadcast_player_remove(shared: &SharedState, uuid: &[u8; 16], except_id: Option<u64>) {
+    let body = packets::play_player_remove(&[uuid]);
+    for connection in shared.players() {
+        if Some(connection.id) == except_id || connection.state() != ClientState::Play {
+            continue;
+        }
+        send(
+            shared,
+            &connection,
+            packets::play::PLAYER_REMOVE,
+            body.clone(),
+        );
+    }
+}
+
 fn handle_play(
     shared: &SharedState,
     connection: &Connection,
@@ -1469,6 +1486,57 @@ mod tests {
         );
         drop(server);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn leave_removes_the_tab_entry_from_remaining_clients() {
+        let shared = SharedState::new(ServerConfig::default());
+        let (socket_a, mut peer_a) = tcp_pair();
+        peer_a
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let player_a =
+            Arc::new(Connection::new(socket_a, "127.0.0.1:20".parse().unwrap(), 20).unwrap());
+        player_a.set_profile(crate::state::PlayerProfile {
+            username: "Alex".to_owned(),
+            uuid: [1; 16],
+            entity_id: 20,
+        });
+        player_a.set_state(ClientState::Play);
+        shared.add_player(Arc::clone(&player_a));
+
+        let (socket_b, _peer_b) = tcp_pair();
+        let player_b =
+            Arc::new(Connection::new(socket_b, "127.0.0.1:21".parse().unwrap(), 21).unwrap());
+        player_b.set_profile(crate::state::PlayerProfile {
+            username: "Steve".to_owned(),
+            uuid: [2; 16],
+            entity_id: 21,
+        });
+        player_b.set_state(ClientState::Play);
+        shared.add_player(Arc::clone(&player_b));
+
+        broadcast_player_remove(&shared, &[2; 16], Some(player_b.id));
+
+        let mut decoder = FrameDecoder::new(MAX_FRAME_LEN);
+        let mut buffer = [0u8; 512];
+        let frame = loop {
+            if let Some(frame) = decoder.next_frame().unwrap() {
+                break frame;
+            }
+            let count = peer_a.read(&mut buffer).unwrap();
+            assert!(count > 0, "no player_remove frame received");
+            decoder.push(&buffer[..count]);
+        };
+        assert_eq!(frame.0, packets::play::PLAYER_REMOVE);
+        let mut cursor = axion_protocol::Cursor::new(&frame.1);
+        assert_eq!(cursor.read_varint().unwrap(), 1);
+        assert_eq!(cursor.read_uuid().unwrap(), [2; 16]);
+
+        shared.remove_player(player_a.id);
+        shared.remove_player(player_b.id);
+        player_a.close();
+        player_b.close();
     }
 
     #[test]

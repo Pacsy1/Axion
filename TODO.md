@@ -260,7 +260,7 @@ Scope: P0 is the first playable MVP (join, move, chat, break/place, survive); P1
 
 ### P0 — MVP (playable loop)
 
-- [~] 7.1 Player join/leave flow into play state. Current: `enter_play` sends login/spawn/chunks/player-info and fires `EVENT_PLAYER_JOIN`/`EVENT_PLAYER_LEAVE`. Finish: clientbound tab removal on leave (`player_remove` 0x46 or `player_info` remove action), entity deregistration, and no writes after `Connection::close`.
+- [~] 7.1 Player join/leave flow into play state. `enter_play` sends login/spawn/chunks/player-info and fires `EVENT_PLAYER_JOIN`; leave emits `EVENT_PLAYER_LEAVE`, broadcasts `player_remove` (0x46) to remaining clients, saves, deregisters the entity, removes the player and only then closes the socket. Plugin-cancelled joins never enter `SharedState::players`. Still pending: a two-vanilla-client interoperability run.
   - AC: two vanilla 26.3 clients see each other in tab list and at synced positions; a leave removes the tab entry within one tick on the remaining client; a plugin-cancelled join leaves no entry in `SharedState::players`; unit test covers join/leave event ordering.
   - Deps: §2 play state, §8 events; no gameplay prerequisite.
 - [~] 7.2 Position/rotation tracking and movement validation. Current: `Connection::position`, `parse_position`, `parse_teleport_confirm`, outbound `sync_entity_position`. Finish: pending teleport-id tracking, finite-value checks, yaw/pitch normalisation, and a documented per-tick movement bound with resync instead of panic/kick.
