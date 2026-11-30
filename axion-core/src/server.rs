@@ -4,7 +4,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -45,6 +45,18 @@ use crate::world::{ChunkColumn, ChunkKey, Dimension};
 use crate::ServerConfig;
 
 const TICK_DURATION: Duration = Duration::from_millis(50);
+/// Maximum number of pending connections handled in one accept-loop pass.
+///
+/// A steady flood can fill this budget every pass, but the run loop still
+/// reaches the tick scheduler, reaping and reload checks after each pass.
+const MAX_ACCEPTS_PER_PASS: usize = 64;
+/// Maximum logical ticks executed in one run-loop pass.
+///
+/// Larger backlogs are logged and resynchronised instead of being replayed, so
+/// a stalled process cannot turn into a long busy-spinning catch-up burst.
+const MAX_CATCHUP_TICKS: usize = 4;
+/// Minimum spacing between repeated accept/tick warning logs.
+const WARNING_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const OVERWORLD_SEA_LEVEL: i32 = 63;
 const VANILLA_HASHED_SEED: i64 = -2_885_373_439_924_820_622;
 const SURVIVAL_GAMEMODE: i8 = 0;
@@ -209,6 +221,111 @@ struct ClientTaskHandle {
     handle: JoinHandle<()>,
 }
 
+/// A connection that passed admission but has not been given a task yet.
+struct AcceptedClient {
+    connection: Arc<Connection>,
+    permit: ConnectionPermit,
+}
+
+/// Result of one bounded pass over the listener.
+#[derive(Default)]
+struct AcceptBatch {
+    accepted: Vec<AcceptedClient>,
+    rejected: usize,
+    processed: usize,
+}
+
+/// Suppresses repeated warning logs while leaving counters untouched.
+#[derive(Debug)]
+struct WarningGate {
+    last: Option<Instant>,
+}
+
+impl WarningGate {
+    fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// Whether a warning may be logged at `now`.
+    fn allow(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < WARNING_LOG_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+/// Fixed 20 TPS schedule anchored to a deadline rather than the previous tick's
+/// completion time, so short loop delays do not accumulate into clock drift.
+#[derive(Debug)]
+struct TickSchedule {
+    deadline: Instant,
+}
+
+impl TickSchedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + TICK_DURATION,
+        }
+    }
+
+    /// Number of logical ticks whose deadline has passed by `now`.
+    fn due(&self, now: Instant) -> u128 {
+        Self::due_from(self.deadline, now)
+    }
+
+    fn due_from(deadline: Instant, now: Instant) -> u128 {
+        if now < deadline {
+            return 0;
+        }
+        (now.saturating_duration_since(deadline).as_nanos() / TICK_DURATION.as_nanos()) + 1
+    }
+
+    /// Advances by at most [`MAX_CATCHUP_TICKS`], returning `(ran, dropped)`.
+    ///
+    /// When even the capped catch-up leaves the deadline in the past, the
+    /// schedule resynchronises to `now` so the next loop does not spin through
+    /// more ticks immediately.
+    fn advance(&mut self, requested: u128, now: Instant) -> (u128, u128) {
+        let steps = requested.min(MAX_CATCHUP_TICKS as u128);
+        let ticks = u32::try_from(steps).unwrap_or(MAX_CATCHUP_TICKS as u32);
+        let span = TICK_DURATION
+            .checked_mul(ticks)
+            .unwrap_or(TICK_DURATION.saturating_mul(MAX_CATCHUP_TICKS as u32));
+        let resync = || now.checked_add(TICK_DURATION).unwrap_or(now);
+        match self.deadline.checked_add(span) {
+            Some(next) if next > now => {
+                self.deadline = next;
+                (steps, 0)
+            }
+            Some(next) => {
+                let dropped = Self::due_from(next, now);
+                self.deadline = resync();
+                (steps, dropped)
+            }
+            None => {
+                self.deadline = resync();
+                (steps, steps)
+            }
+        }
+    }
+}
+
+/// Bounded, single-line diagnostic for a tick backlog.
+fn tick_lag_message(backlog: u128, ran: u128, dropped: u128) -> String {
+    if dropped > 0 {
+        format!(
+            "tick lag: {backlog} tick(s) behind schedule, ran {ran} catch-up tick(s), dropped {dropped}"
+        )
+    } else {
+        format!("tick lag: {backlog} tick(s) behind schedule, running {ran} catch-up tick(s)")
+    }
+}
+
 /// An Axion server instance.
 pub struct Server {
     shared: Arc<SharedState>,
@@ -324,60 +441,54 @@ impl Server {
         self.watchdog_handle =
             spawn_watchdog(self.shared.clone(), self.watchdog.clone(), watchdog_ms);
 
-        let mut last_tick = Instant::now();
+        let schedule_start = Instant::now();
+        let mut schedule = TickSchedule::new(schedule_start);
+        let mut last_tick_at = schedule_start;
+        let mut accept_warnings = WarningGate::new();
+        let mut lag_warnings = WarningGate::new();
         let mut first_tick_recorded = false;
         while self.shared.running() {
             self.check_force_exit();
             self.watchdog.beat(TickPhase::Accept);
-            while let Ok((stream, addr)) = listener.accept() {
-                let shared = self.shared.clone();
-                let id = shared.next_connection_id();
-                let permit = match shared.connection_limiter().acquire(addr.ip()) {
-                    Ok(permit) => permit,
-                    Err(limit) => {
-                        shared.health().metrics().rejected_connections.increment();
-                        shared.log(1, &format!("rejected {addr}: {limit}"));
-                        drop(stream);
-                        continue;
-                    }
-                };
-                match Connection::new(stream, addr, id) {
-                    Ok(connection) => {
-                        shared.health().metrics().accepted_connections.increment();
-                        shared.log(2, &format!("connection from {addr} (client {id})"));
-                        let connection = Arc::new(connection);
-                        let name = format!("axion-client-{id}");
-                        let client_shared = shared.clone();
-                        let client_connection = connection.clone();
-                        let client_watchdog = self.watchdog.clone();
-                        if let Ok(handle) = thread::Builder::new().name(name).spawn(move || {
-                            handle_client(client_shared, client_connection, client_watchdog, permit)
-                        }) {
-                            self.client_handles.push(ClientTaskHandle {
-                                connection: connection.clone(),
-                                handle,
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        shared.health().metrics().rejected_connections.increment();
-                        shared.log(0, &format!("accept from {addr} failed: {error}"));
-                    }
-                }
+            let batch = self.drain_accepts(&listener, &mut accept_warnings);
+            for accepted in batch.accepted {
+                self.spawn_client(accepted);
             }
 
             self.reap_client_tasks();
             self.watchdog.beat(TickPhase::Idle);
             self.poll_config_reload();
-            let elapsed = last_tick.elapsed();
-            if elapsed >= TICK_DURATION {
-                last_tick = Instant::now();
-                let tick_start = Instant::now();
-                self.tick(elapsed.as_nanos() as u64);
-                if !first_tick_recorded {
-                    self.shared
-                        .record_timing("first-tick", tick_start.elapsed());
-                    first_tick_recorded = true;
+
+            let now = Instant::now();
+            let due = schedule.due(now);
+            if due > 0 {
+                let (steps, dropped) = schedule.advance(due, now);
+                let backlog = due.saturating_sub(1);
+                if backlog > 0 || dropped > 0 {
+                    if lag_warnings.allow(now) {
+                        self.shared
+                            .log(1, &tick_lag_message(backlog, steps, dropped));
+                    }
+                }
+                for index in 0..steps {
+                    // The first catch-up tick carries the real delay so the
+                    // existing stall detection still sees a long pause; the
+                    // rest advance the logical 20 TPS clock.
+                    let elapsed_ns = if index == 0 {
+                        now.saturating_duration_since(last_tick_at)
+                            .as_nanos()
+                            .min(u128::from(u64::MAX)) as u64
+                    } else {
+                        TICK_DURATION.as_nanos() as u64
+                    };
+                    let tick_start = Instant::now();
+                    self.tick(elapsed_ns);
+                    if !first_tick_recorded {
+                        self.shared
+                            .record_timing("first-tick", tick_start.elapsed());
+                        first_tick_recorded = true;
+                    }
+                    last_tick_at = Instant::now();
                 }
             }
             thread::sleep(Duration::from_millis(5));
@@ -391,6 +502,118 @@ impl Server {
     fn check_force_exit(&self) {
         if !cfg!(test) {
             force_exit_if_requested();
+        }
+    }
+
+    /// Handles at most [`MAX_ACCEPTS_PER_PASS`] pending connections.
+    ///
+    /// Every accepted socket consumes a slot even when it is rejected, so a
+    /// flood cannot keep the run loop inside this function indefinitely.
+    fn drain_accepts(&self, listener: &TcpListener, warnings: &mut WarningGate) -> AcceptBatch {
+        let mut batch = AcceptBatch::default();
+        while batch.processed < MAX_ACCEPTS_PER_PASS {
+            match listener.accept() {
+                Ok((stream, addr)) => {
+                    batch.processed += 1;
+                    self.admit_connection(stream, addr, warnings, &mut batch);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    let now = Instant::now();
+                    if warnings.allow(now) {
+                        self.shared.log(1, &format!("accept failed: {error}"));
+                    }
+                    // A persistent non-WouldBlock error should not spin the loop.
+                    break;
+                }
+            }
+        }
+        batch
+    }
+
+    /// Applies the raw-connection throttle and the simultaneous-connection
+    /// limiter before a client task is created.
+    fn admit_connection(
+        &self,
+        stream: TcpStream,
+        addr: SocketAddr,
+        warnings: &mut WarningGate,
+        batch: &mut AcceptBatch,
+    ) {
+        let shared = &self.shared;
+        {
+            let mut throttle = shared
+                .accept_throttle()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Err(decision) = throttle.admit(addr.ip()) {
+                batch.rejected += 1;
+                shared.health().metrics().rejected_connections.increment();
+                let now = Instant::now();
+                if warnings.allow(now) {
+                    shared.log(
+                        1,
+                        &format!(
+                            "connection rate limit for {addr}; retry in {} s",
+                            decision.retry_after().as_secs().max(1)
+                        ),
+                    );
+                }
+                drop(stream);
+                return;
+            }
+        }
+
+        let permit = match shared.connection_limiter().acquire(addr.ip()) {
+            Ok(permit) => permit,
+            Err(limit) => {
+                batch.rejected += 1;
+                shared.health().metrics().rejected_connections.increment();
+                let now = Instant::now();
+                if warnings.allow(now) {
+                    shared.log(1, &format!("rejected {addr}: {limit}"));
+                }
+                drop(stream);
+                return;
+            }
+        };
+
+        let id = shared.next_connection_id();
+        match Connection::new(stream, addr, id) {
+            Ok(connection) => {
+                shared.health().metrics().accepted_connections.increment();
+                shared.log(2, &format!("connection from {addr} (client {id})"));
+                batch.accepted.push(AcceptedClient {
+                    connection: Arc::new(connection),
+                    permit,
+                });
+            }
+            Err(error) => {
+                batch.rejected += 1;
+                shared.health().metrics().rejected_connections.increment();
+                shared.log(0, &format!("accept from {addr} failed: {error}"));
+            }
+        }
+    }
+
+    /// Starts the client task for an already admitted connection.
+    fn spawn_client(&mut self, accepted: AcceptedClient) {
+        let AcceptedClient { connection, permit } = accepted;
+        let id = connection.id;
+        let name = format!("axion-client-{id}");
+        let client_shared = self.shared.clone();
+        let client_connection = connection.clone();
+        let client_watchdog = self.watchdog.clone();
+        match thread::Builder::new()
+            .name(name)
+            .spawn(move || handle_client(client_shared, client_connection, client_watchdog, permit))
+        {
+            Ok(handle) => self
+                .client_handles
+                .push(ClientTaskHandle { connection, handle }),
+            Err(error) => self
+                .shared
+                .log(1, &format!("could not spawn client task {id}: {error}")),
         }
     }
 
@@ -1686,7 +1909,7 @@ mod tests {
     use axion_api::{EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING};
     use axion_protocol::{Cursor, FrameDecoder, Writer, MAX_FRAME_LEN};
     use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{IpAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use std::sync::Mutex;
@@ -1718,6 +1941,210 @@ mod tests {
     fn unique_temp_path(tag: &str) -> PathBuf {
         let sequence = TEST_PATH_SEQUENCE.fetch_add(1, AtomicOrdering::SeqCst);
         std::env::temp_dir().join(format!("axion-{tag}-{}-{sequence}", std::process::id()))
+    }
+
+    fn accept_test_server(tag: &str, configure: impl FnOnce(&mut ServerConfig)) -> Server {
+        let mut config = ServerConfig::default();
+        config.data_root = unique_temp_path(tag);
+        config.port = 0;
+        config.audit_log = false;
+        config.save_on_stop = false;
+        config.backup_keep = 0;
+        configure(&mut config);
+        let server = Server::new(config);
+        server
+            .shared
+            .transition_lifecycle(LifecycleState::Starting)
+            .unwrap();
+        server
+            .shared
+            .transition_lifecycle(LifecycleState::Running)
+            .unwrap();
+        server
+    }
+
+    fn local_listener() -> (TcpListener, SocketAddr) {
+        // Dual-stack loopback listener: IPv4 peers arrive as ::ffff:127.0.0.1
+        // and IPv6 peers as ::1, giving two distinct per-IP throttle buckets.
+        let listener = TcpListener::bind("[::]:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    fn loopback_v4(address: SocketAddr) -> SocketAddr {
+        format!("127.0.0.1:{}", address.port()).parse().unwrap()
+    }
+
+    fn loopback_v6(address: SocketAddr) -> SocketAddr {
+        format!("[::1]:{}", address.port()).parse().unwrap()
+    }
+
+    fn warning_count(shared: &SharedState, needle: &str) -> usize {
+        shared
+            .log_sink()
+            .history()
+            .snapshot()
+            .iter()
+            .filter(|record| record.message.contains(needle))
+            .count()
+    }
+
+    #[test]
+    fn accept_batch_is_capped_and_rate_limits_a_burst() {
+        let server = accept_test_server("accept-flood", |config| {
+            config.connection_rate_per_ip = 2;
+        });
+        let (listener, address) = local_listener();
+        let mut peers = Vec::new();
+        for _ in 0..(MAX_ACCEPTS_PER_PASS + 6) {
+            peers.push(TcpStream::connect(loopback_v4(address)).unwrap());
+        }
+
+        let mut warnings = WarningGate::new();
+        let first = server.drain_accepts(&listener, &mut warnings);
+        assert_eq!(first.processed, MAX_ACCEPTS_PER_PASS);
+        assert_eq!(first.accepted.len(), 2);
+        assert_eq!(first.rejected, MAX_ACCEPTS_PER_PASS - 2);
+        assert_eq!(
+            server.shared.health().metrics().accepted_connections.get(),
+            2
+        );
+        assert_eq!(
+            server.shared.health().metrics().rejected_connections.get(),
+            (MAX_ACCEPTS_PER_PASS - 2) as u64
+        );
+
+        // The remaining sockets stay pending for the next pass, after the run
+        // loop has had a chance to tick, reap and reload configuration.
+        let second = server.drain_accepts(&listener, &mut warnings);
+        assert_eq!(second.processed, 6);
+        assert!(second.accepted.is_empty());
+        assert_eq!(second.rejected, 6);
+        assert_eq!(
+            warning_count(&server.shared, "connection rate limit for"),
+            1
+        );
+
+        server.shared.stop();
+        let _ = std::fs::remove_dir_all(&server.shared.config().data_root);
+    }
+
+    #[test]
+    fn rate_limited_flood_does_not_starve_normal_accepts() {
+        let server = accept_test_server("accept-fairness", |config| {
+            config.connection_rate_per_ip = 2;
+        });
+        let (listener, address) = local_listener();
+        let normal_peer = TcpStream::connect(loopback_v6(address)).unwrap();
+        let mut flood_peers = Vec::new();
+        for _ in 0..MAX_ACCEPTS_PER_PASS {
+            flood_peers.push(TcpStream::connect(loopback_v4(address)).unwrap());
+        }
+
+        let mut warnings = WarningGate::new();
+        let first = server.drain_accepts(&listener, &mut warnings);
+        assert_eq!(first.processed, MAX_ACCEPTS_PER_PASS);
+        assert_eq!(first.accepted.len(), 3);
+        assert!(first
+            .accepted
+            .iter()
+            .any(|accepted| accepted.connection.addr.ip() == "::1".parse::<IpAddr>().unwrap()));
+        assert_eq!(first.rejected, MAX_ACCEPTS_PER_PASS - 3);
+
+        let second = server.drain_accepts(&listener, &mut warnings);
+        assert_eq!(second.processed, 1);
+        assert!(second.accepted.is_empty());
+        assert_eq!(second.rejected, 1);
+        assert_eq!(
+            server.shared.health().metrics().accepted_connections.get(),
+            3
+        );
+
+        drop((normal_peer, flood_peers));
+        server.shared.stop();
+        let _ = std::fs::remove_dir_all(&server.shared.config().data_root);
+    }
+
+    #[test]
+    fn simultaneous_connection_limit_still_applies_during_accepts() {
+        let server = accept_test_server("accept-limiter", |config| {
+            config.connection_rate_per_ip = 100;
+            config.max_connections_per_ip = 2;
+        });
+        let (listener, address) = local_listener();
+        let peers: Vec<_> = (0..4)
+            .map(|_| TcpStream::connect(loopback_v4(address)).unwrap())
+            .collect();
+
+        let mut warnings = WarningGate::new();
+        let batch = server.drain_accepts(&listener, &mut warnings);
+        assert_eq!(batch.processed, 4);
+        assert_eq!(batch.accepted.len(), 2);
+        assert_eq!(batch.rejected, 2);
+        assert_eq!(
+            server.shared.health().metrics().rejected_connections.get(),
+            2
+        );
+        assert!(warning_count(&server.shared, "connection limit reached") >= 1);
+
+        drop(peers);
+        server.shared.stop();
+        let _ = std::fs::remove_dir_all(&server.shared.config().data_root);
+    }
+
+    #[test]
+    fn tick_schedule_preserves_phase_without_drift() {
+        let base = Instant::now();
+        let mut schedule = TickSchedule::new(base);
+        let mut now = base;
+        let mut due_total = 0u128;
+        for _ in 0..200 {
+            now += Duration::from_millis(5);
+            let due = schedule.due(now);
+            assert!(due <= 1, "unexpected backlog {due} at {now:?}");
+            if due > 0 {
+                let (ran, dropped) = schedule.advance(due, now);
+                assert_eq!(dropped, 0);
+                due_total += ran;
+            }
+        }
+        assert_eq!(due_total, 20);
+        // The last simulated loop lands exactly on the 1 s deadline; after
+        // running that tick the next deadline is one full period later.
+        assert_eq!(schedule.deadline, base + Duration::from_millis(1_050));
+        assert_eq!(schedule.due(now), 0);
+    }
+
+    #[test]
+    fn tick_schedule_catches_up_only_a_bounded_number_of_ticks() {
+        let base = Instant::now();
+        let mut schedule = TickSchedule::new(base);
+        let now = base + Duration::from_millis(1_050);
+        let due = schedule.due(now);
+        assert_eq!(due, 21);
+
+        let (ran, dropped) = schedule.advance(due, now);
+        assert_eq!(ran, MAX_CATCHUP_TICKS as u128);
+        assert_eq!(dropped, 17);
+        assert_eq!(schedule.deadline, now + TICK_DURATION);
+        // Resynchronising prevents a far-behind loop from spinning on the same
+        // backlog on its very next iteration.
+        assert_eq!(schedule.due(now), 0);
+    }
+
+    #[test]
+    fn tick_lag_warnings_report_backlog_and_are_rate_limited() {
+        let message = tick_lag_message(7, MAX_CATCHUP_TICKS as u128, 3);
+        assert!(message.contains("7 tick(s) behind schedule"));
+        assert!(message.contains("dropped 3"));
+        assert!(message.len() < 160);
+
+        let base = Instant::now();
+        let mut warnings = WarningGate::new();
+        assert!(warnings.allow(base));
+        assert!(!warnings.allow(base + Duration::from_millis(500)));
+        assert!(warnings.allow(base + WARNING_LOG_INTERVAL));
     }
 
     #[test]

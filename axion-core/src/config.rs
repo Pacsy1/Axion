@@ -132,6 +132,10 @@ pub struct ServerConfig {
     pub security_max_tracked_ips: usize,
     /// Maximum simultaneous connections from one IP.
     pub max_connections_per_ip: usize,
+    /// Sliding window for raw TCP connection admissions, in seconds.
+    pub connection_rate_window_seconds: u64,
+    /// Maximum TCP connections admitted from one IP inside the window.
+    pub connection_rate_per_ip: usize,
     /// Comma-separated allowed player UUIDs; empty allows every UUID.
     pub allowlist_uuids: String,
     /// Comma-separated allowed usernames; empty allows every name.
@@ -183,6 +187,8 @@ impl Default for ServerConfig {
             login_backoff_seconds: 30,
             security_max_tracked_ips: 4096,
             max_connections_per_ip: 8,
+            connection_rate_window_seconds: 1,
+            connection_rate_per_ip: 32,
             allowlist_uuids: String::new(),
             allowlist_usernames: String::new(),
             denylist_uuids: String::new(),
@@ -372,6 +378,18 @@ impl ServerConfig {
             errors.push(format!(
                 "max-connections-per-ip {} is outside 1..=1000",
                 self.max_connections_per_ip
+            ));
+        }
+        if !(1..=3_600).contains(&self.connection_rate_window_seconds) {
+            errors.push(format!(
+                "connection-rate-window-seconds {} is outside 1..=3600",
+                self.connection_rate_window_seconds
+            ));
+        }
+        if !(1..=1_000).contains(&self.connection_rate_per_ip) {
+            errors.push(format!(
+                "connection-rate-per-ip {} is outside 1..=1000",
+                self.connection_rate_per_ip
             ));
         }
         validate_identity_list(&mut errors, "allowlist-uuids", &self.allowlist_uuids, true);
@@ -599,6 +617,18 @@ impl ServerConfig {
                     Ok(limit) => config.max_connections_per_ip = limit,
                     Err(_) => errors.push(format!(
                         "server.toml:{line_number}: invalid max-connections-per-ip"
+                    )),
+                },
+                "connection-rate-window-seconds" => match value.parse::<u64>() {
+                    Ok(seconds) => config.connection_rate_window_seconds = seconds,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid connection-rate-window-seconds"
+                    )),
+                },
+                "connection-rate-per-ip" => match value.parse::<usize>() {
+                    Ok(limit) => config.connection_rate_per_ip = limit,
+                    Err(_) => errors.push(format!(
+                        "server.toml:{line_number}: invalid connection-rate-per-ip"
                     )),
                 },
                 "allowlist-uuids" => config.allowlist_uuids = value,
@@ -888,6 +918,14 @@ fn restart_required_changes(current: &ServerConfig, next: &ServerConfig) -> Vec<
             current.max_connections_per_ip != next.max_connections_per_ip,
         ),
         (
+            "connection-rate-window-seconds",
+            current.connection_rate_window_seconds != next.connection_rate_window_seconds,
+        ),
+        (
+            "connection-rate-per-ip",
+            current.connection_rate_per_ip != next.connection_rate_per_ip,
+        ),
+        (
             "allowlist-uuids",
             current.allowlist_uuids != next.allowlist_uuids,
         ),
@@ -995,6 +1033,7 @@ mod tests {
         let (config, warnings) = ServerConfig::parse(
             "login-window-seconds = 30\nlogin-max-attempts = 4\nlogin-max-failures = 2\n\
              login-backoff-seconds = 15\nsecurity-max-tracked-ips = 128\nmax-connections-per-ip = 3\n\
+             connection-rate-window-seconds = 2\nconnection-rate-per-ip = 16\n\
              allowlist-uuids = f84c6a7957954618b8a5c6f838b1f0d8\nallowlist-usernames = Notch\n",
         );
         assert!(warnings.is_empty());
@@ -1004,6 +1043,8 @@ mod tests {
         assert_eq!(config.login_backoff_seconds, 15);
         assert_eq!(config.security_max_tracked_ips, 128);
         assert_eq!(config.max_connections_per_ip, 3);
+        assert_eq!(config.connection_rate_window_seconds, 2);
+        assert_eq!(config.connection_rate_per_ip, 16);
         assert_eq!(config.allowlist_uuids, "f84c6a7957954618b8a5c6f838b1f0d8");
         assert_eq!(config.allowlist_usernames, "Notch");
     }
@@ -1084,6 +1125,7 @@ mod tests {
              metrics-port = 70000\nmetrics-token = \"bad\u{1}token\"\n\
              login-window-seconds = 0\nlogin-max-attempts = 0\nlogin-max-failures = 0\n\
              login-backoff-seconds = 90000\nsecurity-max-tracked-ips = 0\nmax-connections-per-ip = 0\n\
+             connection-rate-window-seconds = 0\nconnection-rate-per-ip = 0\n\
              allowlist-uuids = nonsense\n",
         )
         .expect_err("invalid values must fail strict parsing");
@@ -1108,6 +1150,10 @@ mod tests {
             .iter()
             .any(|e| e.contains("security-max-tracked-ips")));
         assert!(errors.iter().any(|e| e.contains("max-connections-per-ip")));
+        assert!(errors
+            .iter()
+            .any(|e| e.contains("connection-rate-window-seconds")));
+        assert!(errors.iter().any(|e| e.contains("connection-rate-per-ip")));
         assert!(errors.iter().any(|e| e.contains("allowlist-uuids")));
     }
 

@@ -1004,6 +1004,7 @@ pub struct SharedState {
     metrics_text: RwLock<String>,
     timing: Mutex<TimingSummary>,
     login_throttle: Mutex<LoginThrottle>,
+    accept_throttle: Mutex<LoginThrottle>,
     connection_limiter: ConnectionLimiter,
     identity_gate: IdentityGate,
     permissions: Mutex<PermissionState>,
@@ -1069,6 +1070,15 @@ impl SharedState {
             Duration::from_secs(config.login_backoff_seconds),
             config.security_max_tracked_ips,
         ));
+        // Raw accepts use a separate short-window throttle so a rapid
+        // connect/disconnect flood is rejected before a client task spawns.
+        let accept_throttle = Mutex::new(LoginThrottle::new(
+            Duration::from_secs(config.connection_rate_window_seconds),
+            config.connection_rate_per_ip,
+            1,
+            Duration::ZERO,
+            config.security_max_tracked_ips,
+        ));
         let connection_limiter = ConnectionLimiter::new(config.max_connections_per_ip);
         let mut identity_gate = IdentityGate::new();
         for value in config.allowlist_uuids.split(',') {
@@ -1120,6 +1130,7 @@ impl SharedState {
             metrics_text: RwLock::new(initial_metrics),
             timing: Mutex::new(TimingSummary::default()),
             login_throttle,
+            accept_throttle,
             connection_limiter,
             identity_gate,
             permissions: Mutex::new(permissions),
@@ -1343,6 +1354,11 @@ impl SharedState {
     /// Per-IP login throttle.
     pub fn login_throttle(&self) -> &Mutex<LoginThrottle> {
         &self.login_throttle
+    }
+
+    /// Short-window throttle for raw TCP accepts, shared with the accept loop.
+    pub fn accept_throttle(&self) -> &Mutex<LoginThrottle> {
+        &self.accept_throttle
     }
 
     /// Simultaneous connection limiter.

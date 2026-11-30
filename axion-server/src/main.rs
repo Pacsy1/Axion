@@ -278,6 +278,9 @@ fn default_config_text() -> String {
     out.push_str("login-backoff-seconds = 30\n");
     out.push_str("security-max-tracked-ips = 4096\n");
     out.push_str("max-connections-per-ip = 8\n");
+    out.push_str("# Raw TCP connections admitted per IP inside the window.\n");
+    out.push_str("connection-rate-window-seconds = 1\n");
+    out.push_str("connection-rate-per-ip = 32\n");
     out.push_str("allowlist-uuids = \"\"\n");
     out.push_str("allowlist-usernames = \"\"\n");
     out.push_str("denylist-uuids = \"\"\n");
@@ -318,6 +321,8 @@ mod tests {
             "log-keep = 3",
             "color = auto",
             "metrics-prefix = axion",
+            "connection-rate-window-seconds = 1",
+            "connection-rate-per-ip = 32",
             "metrics-port = 0",
             "metrics-token = \"\"",
             "audit-log = true",
