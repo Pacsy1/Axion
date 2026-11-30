@@ -1197,6 +1197,53 @@ fn config_update_tags_body() -> Vec<u8> {
     out.into_inner()
 }
 
+/// Encodes one vanilla `BitSet` light mask as long words.
+///
+/// The vendored schema labels light masks as `ByteArray`, but the vanilla 26.3
+/// client reads them as `BitSet`: a VarInt long count followed by big-endian
+/// long words. Sending a byte array makes the client consume the following
+/// fields as mask words and disconnect with a decode error.
+fn write_light_bitset(out: &mut axion_protocol::Writer, sections: usize, empty_edges: bool) {
+    const BITS_PER_WORD: usize = 64;
+    let bit_count = sections + 2;
+    let mut words = vec![0u64; bit_count.div_ceil(BITS_PER_WORD)];
+
+    if empty_edges {
+        words[0] |= 1;
+        let top = sections + 1;
+        words[top / BITS_PER_WORD] |= 1u64 << (top % BITS_PER_WORD);
+    } else {
+        for section in 0..sections {
+            let bit = section + 1;
+            words[bit / BITS_PER_WORD] |= 1u64 << (bit % BITS_PER_WORD);
+        }
+    }
+
+    out.write_varint(words.len() as i32);
+    for word in words {
+        out.write_u64(word);
+    }
+}
+
+/// Builds a `update_light` body with vanilla `BitSet` masks.
+fn play_update_light_body(cx: i32, cz: i32, sections: usize) -> Vec<u8> {
+    let mut out = axion_protocol::Writer::with_capacity(sections * 4112 + 64);
+    out.write_varint(cx).write_varint(cz);
+    write_light_bitset(&mut out, sections, false);
+    write_light_bitset(&mut out, sections, false);
+    write_light_bitset(&mut out, sections, true);
+    write_light_bitset(&mut out, sections, true);
+    out.write_varint(sections as i32);
+    for _ in 0..sections {
+        out.write_byte_array(&[0xff; 2048]);
+    }
+    out.write_varint(sections as i32);
+    for _ in 0..sections {
+        out.write_byte_array(&[0; 2048]);
+    }
+    out.into_inner()
+}
+
 /// Sends the registry burst after the client answers Clientbound Known Packs.
 fn send_configuration_data(shared: &SharedState, connection: &Arc<Connection>) {
     for registry in registries() {
@@ -1804,7 +1851,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
                 shared,
                 connection,
                 packets::play::UPDATE_LIGHT,
-                packets::play_update_light(cx, cz, sections),
+                play_update_light_body(cx, cz, sections),
             );
             chunks += 1;
         }
@@ -3268,5 +3315,40 @@ mod tests {
             "minecraft:enchantment".to_owned(),
             "minecraft:exclusive_set/damage".to_owned()
         )));
+    }
+
+    #[test]
+    fn update_light_uses_vanilla_bitset_masks() {
+        fn read_mask(cursor: &mut axion_protocol::Cursor<'_>) -> Vec<u64> {
+            let words = cursor.read_varint().unwrap();
+            assert!(words >= 0, "negative BitSet word count");
+            (0..words).map(|_| cursor.read_u64().unwrap()).collect()
+        }
+
+        let body = play_update_light_body(-3, 7, 24);
+        let mut cursor = axion_protocol::Cursor::new(&body);
+        assert_eq!(cursor.read_varint().unwrap(), -3);
+        assert_eq!(cursor.read_varint().unwrap(), 7);
+
+        let sky = read_mask(&mut cursor);
+        let block = read_mask(&mut cursor);
+        let empty_sky = read_mask(&mut cursor);
+        let empty_block = read_mask(&mut cursor);
+        assert_eq!(sky.len(), 1);
+        assert_eq!(block.len(), 1);
+        assert_eq!(empty_sky.len(), 1);
+        assert_eq!(empty_block.len(), 1);
+        assert_eq!(sky[0], (1u64 << 25) - 2);
+        assert_eq!(block[0], (1u64 << 25) - 2);
+        assert_eq!(empty_sky[0], (1u64 << 25) | 1);
+        assert_eq!(empty_block[0], (1u64 << 25) | 1);
+
+        for label in ["sky light", "block light"] {
+            assert_eq!(cursor.read_varint().unwrap(), 24, "{label} array count");
+            for _ in 0..24 {
+                assert_eq!(cursor.read_byte_array().unwrap().len(), 2048);
+            }
+        }
+        assert_eq!(cursor.remaining(), 0);
     }
 }

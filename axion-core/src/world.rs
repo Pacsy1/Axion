@@ -979,7 +979,7 @@ impl ChunkColumn {
         out.write_byte_array(&self.encode_chunk_data()?);
         out.write_varint(0); // block entities
         for _ in 0..4 {
-            out.write_byte_array(&[]); // empty light masks
+            out.write_byte_array(&[]); // empty light BitSets (zero longs)
         }
         out.write_varint(0).write_varint(0); // no light arrays
         Ok(out.into_inner())

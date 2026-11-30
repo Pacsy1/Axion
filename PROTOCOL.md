@@ -112,7 +112,7 @@ u8 0 + varint block id (air)
 u8 0 + varint biome id
 ```
 
-Light data is sent separately with one `update_light` packet per chunk column. The packet starts with varint chunk coordinates. In 26.3 the four light masks are byte-array bitsets covering sections `-1..=24` (four bytes for 24 generated sections), not arrays of `u64`. Each non-empty light array contains one packed 4-bit-per-block array of 2048 bytes per flagged section.
+Light data is sent separately with one `update_light` packet per chunk column. The packet starts with varint chunk coordinates. In 26.3 the four light masks are vanilla `BitSet` values: a varint long count followed by big-endian long words, covering sections `-1..=24` (one word for 24 generated sections). Each non-empty light array contains one packed 4-bit-per-block array of 2048 bytes per flagged section.
 
 Other 26.3 details handled by the codec: `player_info.listed` is a varint, and `position.flags` is a fixed big-endian `u32`, not a varint.
 

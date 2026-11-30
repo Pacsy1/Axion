@@ -311,49 +311,59 @@ fn read_byte_array(cursor: &mut Cursor<'_>, label: &str) -> Result<Vec<u8>, Stri
     wire(cursor.read_byte_array()).map_err(|error| format!("{label}: {error}"))
 }
 
-/// Protocol 777 light masks are ByteArray bit flags covering sections `-1..=24`.
-fn byte_mask_has(bytes: &[u8], bit: usize) -> bool {
-    bytes
-        .get(bit / 8)
-        .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+/// Protocol 777 light masks are `BitSet` long arrays covering sections `-1..=24`.
+fn read_bitset(cursor: &mut Cursor<'_>, label: &str) -> Result<Vec<u64>, String> {
+    let words = wire(cursor.read_varint())?;
+    ensure(
+        words >= 0 && words <= 1024,
+        format!("{label} has invalid BitSet word count {words}"),
+    )?;
+    let mut out = Vec::with_capacity(words as usize);
+    for _ in 0..words {
+        out.push(wire(cursor.read_u64())?);
+    }
+    Ok(out)
 }
 
-fn assert_section_byte_mask(bytes: &[u8], label: &str) -> Result<(), String> {
+fn bitset_has(words: &[u64], bit: usize) -> bool {
+    words
+        .get(bit / 64)
+        .is_some_and(|word| word & (1u64 << (bit % 64)) != 0)
+}
+
+fn assert_section_bitset(words: &[u64], label: &str) -> Result<(), String> {
     ensure(
-        bytes.len() == 4,
-        format!("{label} has {} bytes, expected 4", bytes.len()),
+        words.len() == 1,
+        format!("{label} has {} words, expected 1", words.len()),
     )?;
-    ensure(!byte_mask_has(bytes, 0), format!("{label} sets section -1"))?;
+    ensure(!bitset_has(words, 0), format!("{label} sets section -1"))?;
     for section in 0..24 {
         ensure(
-            byte_mask_has(bytes, section + 1),
+            bitset_has(words, section + 1),
             format!("{label} is missing section {section}"),
         )?;
     }
-    ensure(
-        !byte_mask_has(bytes, 25),
-        format!("{label} sets section 24"),
-    )?;
+    ensure(!bitset_has(words, 25), format!("{label} sets section 24"))?;
     Ok(())
 }
 
-fn assert_empty_section_byte_mask(bytes: &[u8], label: &str) -> Result<(), String> {
+fn assert_empty_section_bitset(words: &[u64], label: &str) -> Result<(), String> {
     ensure(
-        bytes.len() == 4,
-        format!("{label} has {} bytes, expected 4", bytes.len()),
+        words.len() == 1,
+        format!("{label} has {} words, expected 1", words.len()),
     )?;
     ensure(
-        byte_mask_has(bytes, 0),
+        bitset_has(words, 0),
         format!("{label} is missing section -1"),
     )?;
     for section in 0..24 {
         ensure(
-            !byte_mask_has(bytes, section + 1),
+            !bitset_has(words, section + 1),
             format!("{label} sets section {section}"),
         )?;
     }
     ensure(
-        byte_mask_has(bytes, 25),
+        bitset_has(words, 25),
         format!("{label} is missing section 24"),
     )?;
     Ok(())
@@ -676,7 +686,7 @@ fn validate_map_chunk(body: &[u8]) -> Result<(), String> {
         "empty block light mask",
     ] {
         ensure(
-            read_byte_array(&mut cursor, label)?.is_empty(),
+            read_bitset(&mut cursor, label)?.is_empty(),
             format!("map_chunk {label} is not empty"),
         )?;
     }
@@ -694,14 +704,14 @@ fn validate_update_light(body: &[u8]) -> Result<(), String> {
     let mut cursor = Cursor::new(body);
     ensure(wire(cursor.read_varint())? == 0, "unexpected light chunk x")?;
     ensure(wire(cursor.read_varint())? == 0, "unexpected light chunk z")?;
-    let sky_mask = read_byte_array(&mut cursor, "sky light mask")?;
-    let block_mask = read_byte_array(&mut cursor, "block light mask")?;
-    let empty_sky = read_byte_array(&mut cursor, "empty sky light mask")?;
-    let empty_block = read_byte_array(&mut cursor, "empty block light mask")?;
-    assert_section_byte_mask(&sky_mask, "update_light sky light mask")?;
-    assert_section_byte_mask(&block_mask, "update_light block light mask")?;
-    assert_empty_section_byte_mask(&empty_sky, "update_light empty sky light mask")?;
-    assert_empty_section_byte_mask(&empty_block, "update_light empty block light mask")?;
+    let sky_mask = read_bitset(&mut cursor, "sky light mask")?;
+    let block_mask = read_bitset(&mut cursor, "block light mask")?;
+    let empty_sky = read_bitset(&mut cursor, "empty sky light mask")?;
+    let empty_block = read_bitset(&mut cursor, "empty block light mask")?;
+    assert_section_bitset(&sky_mask, "update_light sky light mask")?;
+    assert_section_bitset(&block_mask, "update_light block light mask")?;
+    assert_empty_section_bitset(&empty_sky, "update_light empty sky light mask")?;
+    assert_empty_section_bitset(&empty_block, "update_light empty block light mask")?;
     for label in ["sky light", "block light"] {
         let arrays = wire(cursor.read_varint())?;
         ensure(
