@@ -306,6 +306,62 @@ fn read_byte_array(cursor: &mut Cursor<'_>, label: &str) -> Result<Vec<u8>, Stri
     wire(cursor.read_byte_array()).map_err(|error| format!("{label}: {error}"))
 }
 
+/// Reads a protocol 777 BitSet: a VarInt long count followed by `i64` words.
+fn read_bit_set(cursor: &mut Cursor<'_>, label: &str) -> Result<Vec<u64>, String> {
+    let longs = wire(cursor.read_varint()).map_err(|error| format!("{label}: {error}"))?;
+    ensure(
+        (0..=1024).contains(&longs),
+        format!("{label} has invalid BitSet length {longs}"),
+    )?;
+    let mut words = Vec::with_capacity(longs as usize);
+    for index in 0..longs {
+        let word =
+            wire(cursor.read_i64()).map_err(|error| format!("{label} word {index}: {error}"))?;
+        words.push(word as u64);
+    }
+    Ok(words)
+}
+
+fn bit_set_has(words: &[u64], bit: usize) -> bool {
+    words
+        .get(bit / 64)
+        .is_some_and(|word| word & (1u64 << (bit % 64)) != 0)
+}
+
+fn bit_set_count(words: &[u64]) -> usize {
+    words.iter().map(|word| word.count_ones() as usize).sum()
+}
+
+fn assert_section_mask(words: &[u64], label: &str) -> Result<(), String> {
+    ensure(!bit_set_has(words, 0), format!("{label} sets section -1"))?;
+    for section in 0..24 {
+        ensure(
+            bit_set_has(words, section + 1),
+            format!("{label} is missing section {section}"),
+        )?;
+    }
+    ensure(!bit_set_has(words, 25), format!("{label} sets section 24"))?;
+    Ok(())
+}
+
+fn assert_empty_section_mask(words: &[u64], label: &str) -> Result<(), String> {
+    ensure(
+        bit_set_has(words, 0),
+        format!("{label} is missing section -1"),
+    )?;
+    for section in 0..24 {
+        ensure(
+            !bit_set_has(words, section + 1),
+            format!("{label} sets section {section}"),
+        )?;
+    }
+    ensure(
+        bit_set_has(words, 25),
+        format!("{label} is missing section 24"),
+    )?;
+    Ok(())
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -610,7 +666,7 @@ fn validate_map_chunk(body: &[u8]) -> Result<(), String> {
         "empty block light mask",
     ] {
         ensure(
-            read_byte_array(&mut cursor, label)?.is_empty(),
+            read_bit_set(&mut cursor, label)?.is_empty(),
             format!("map_chunk {label} is not empty"),
         )?;
     }
@@ -628,24 +684,22 @@ fn validate_update_light(body: &[u8]) -> Result<(), String> {
     let mut cursor = Cursor::new(body);
     ensure(wire(cursor.read_varint())? == 0, "unexpected light chunk x")?;
     ensure(wire(cursor.read_varint())? == 0, "unexpected light chunk z")?;
-    for label in [
-        "sky light mask",
-        "block light mask",
-        "empty sky light mask",
-        "empty block light mask",
-    ] {
-        ensure(
-            !read_byte_array(&mut cursor, label)?.is_empty(),
-            format!("update_light {label} is empty"),
-        )?;
-    }
-    for label in ["sky light", "block light"] {
+    let sky_mask = read_bit_set(&mut cursor, "sky light mask")?;
+    let block_mask = read_bit_set(&mut cursor, "block light mask")?;
+    let empty_sky = read_bit_set(&mut cursor, "empty sky light mask")?;
+    let empty_block = read_bit_set(&mut cursor, "empty block light mask")?;
+    assert_section_mask(&sky_mask, "update_light sky light mask")?;
+    assert_section_mask(&block_mask, "update_light block light mask")?;
+    assert_empty_section_mask(&empty_sky, "update_light empty sky light mask")?;
+    assert_empty_section_mask(&empty_block, "update_light empty block light mask")?;
+    for (label, mask) in [("sky light", &sky_mask), ("block light", &block_mask)] {
         let arrays = wire(cursor.read_varint())?;
+        let expected = bit_set_count(mask) as i32;
         ensure(
-            arrays == 24,
-            format!("update_light {label} has {arrays} arrays"),
+            arrays == expected,
+            format!("update_light {label} has {arrays} arrays; expected {expected}"),
         )?;
-        for index in 0..24 {
+        for index in 0..arrays {
             let bytes = read_byte_array(&mut cursor, label)?;
             ensure(
                 bytes.len() == 2048,
