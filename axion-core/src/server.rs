@@ -58,6 +58,16 @@ const MAX_CATCHUP_TICKS: usize = 4;
 /// Minimum spacing between repeated accept/tick warning logs.
 const WARNING_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const OVERWORLD_SEA_LEVEL: i32 = 63;
+/// Registry ids present in the captured 26.3 login codec but absent from the
+/// vanilla synchronized-registry list.
+///
+/// The client validates the registry set when it receives Finish Configuration.
+/// Sending either id triggers a generic Network Protocol Error before play,
+/// so they are filtered even though the captured blob still contains them.
+const UNSYNCHRONIZED_REGISTRIES: &[&str] = &[
+    "minecraft:decorated_pot_pattern",
+    "minecraft:worldgen/block_state_provider",
+];
 const VANILLA_HASHED_SEED: i64 = -2_885_373_439_924_820_622;
 const SURVIVAL_GAMEMODE: i8 = 0;
 const PREVIOUS_GAMEMODE: u8 = 0;
@@ -1007,6 +1017,9 @@ fn handle_client(
 /// Sends the registry burst after the client answers Clientbound Known Packs.
 fn send_configuration_data(shared: &SharedState, connection: &Arc<Connection>) {
     for registry in registries() {
+        if UNSYNCHRONIZED_REGISTRIES.contains(&registry.id.as_str()) {
+            continue;
+        }
         send(
             shared,
             connection,
@@ -2970,12 +2983,13 @@ mod tests {
         assert_eq!(client.read_frame().0, packets::config::FEATURE_FLAGS);
         assert_eq!(client.read_frame().0, packets::config::KNOWN_PACKS);
         client.send(packets::config::SELECT_KNOWN_PACKS, Vec::new());
-        let mut registry_count = 0;
+        let mut registry_ids = Vec::new();
         let mut tags = false;
         loop {
-            let (id, _) = client.read_frame();
+            let (id, body) = client.read_frame();
             if id == packets::config::REGISTRY_DATA {
-                registry_count += 1;
+                let mut cursor = axion_protocol::Cursor::new(&body);
+                registry_ids.push(cursor.read_string().unwrap().to_owned());
             }
             if id == packets::config::TAGS {
                 tags = true;
@@ -2984,7 +2998,16 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(registry_count, registries().len());
+        assert_eq!(
+            registry_ids.len(),
+            registries().len() - UNSYNCHRONIZED_REGISTRIES.len()
+        );
+        for id in &registry_ids {
+            assert!(
+                !UNSYNCHRONIZED_REGISTRIES.contains(&id.as_str()),
+                "unsynchronized registry {id} was sent to the client"
+            );
+        }
         assert!(tags);
 
         client.send(packets::config::FINISH, Vec::new());

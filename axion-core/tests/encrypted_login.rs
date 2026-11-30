@@ -208,7 +208,10 @@ fn encrypted_offline_login_reaches_play_state() {
             break;
         }
     }
-    assert_eq!(registries, 32);
+    assert_eq!(
+        registries, 30,
+        "expected only vanilla synchronized registries"
+    );
     assert!(tags, "expected Update Tags");
 
     shared.stop();

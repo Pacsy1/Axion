@@ -9,7 +9,7 @@ Axion is an experimental Minecraft Java **26.3** (protocol **777**) server writt
 - **No crates.io dependencies.** Every crate uses only `std`/`core` plus direct FFI to system zlib, OpenSSL `libcrypto` and libcurl.
 - **Version locked.** The wire format and packet ids are vendored for 26.3/777 rather than guessed at runtime.
 - **Vanilla login path.** Encryption, compression and online-mode session verification follow the 26.3 login sequence.
-- **Vanilla registries.** 32 vanilla registries are pre-encoded to a binary blob and sent during configuration in vanilla order.
+- **Vanilla registries.** The 32 captured 26.3 registries are pre-encoded to a binary blob; the 30 vanilla synchronized registries are sent during configuration in captured order. The two codec-only ids (`minecraft:decorated_pot_pattern`, `minecraft:worldgen/block_state_provider`) are filtered out because the client rejects them at Finish Configuration.
 - **Plugin system from day one.** In-process Rust plugins and dynamically loaded C ABI `cdylib` plugins share the same event model.
 - **Small release binary.** `panic = "abort"`, LTO, stripping and a release profile tuned for size/speed.
 
@@ -136,13 +136,13 @@ cargo run -p axion-tools --bin packet_ids --
 cargo run --release -p axion-tools --bin smoke_test
 ```
 
-`gen_registries --check` compares the regenerated registry blob byte-for-byte (159,541 bytes, 32 registries, 432 entries); `packet_ids` verifies all 48 compiled packet ids against `data/26.3/protocol.json`. Run the smoke test only after the release build: it starts `target/release/axion` and the two release `cdylib`s on ports 25596–25601.
+`gen_registries --check` compares the regenerated registry blob byte-for-byte (159,541 bytes, 32 captured registries, 432 entries); `packet_ids` verifies all 49 compiled packet ids against `data/26.3/protocol.json`. Run the smoke test only after the release build: it starts `target/release/axion` and the two release `cdylib`s on ports 25596–25601.
 
 ### Rustdoc API reference
 
 The public Rust API reference is generated from `///` docs in the source; this README and [PLUGINS.md](PLUGINS.md) intentionally do not duplicate signatures. Generate and browse it with `cargo doc --no-deps --workspace --open`, or open `target/doc/axion_api/index.html` for the plugin API, `target/doc/axion_core/index.html` for the runtime, `target/doc/axion_protocol/index.html` for the codec and `target/doc/axion_tools/index.html` for the Rust tooling. C ABI layout and lifecycle rules, which Rustdoc cannot express as Rust signatures, are in [PLUGINS.md](PLUGINS.md); long-tail `[?]` work is in [RESEARCH.md](RESEARCH.md).
 
-Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers status ping/pong, uncompressed, compressed and encrypted+compressed logins, all 32 registry packets, play join and chat broadcast, dynamic plugin loading, and protocol/state/crypto disconnect paths.
+Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers status ping/pong, uncompressed, compressed and encrypted+compressed logins, all 30 synchronized registry packets (and rejects the two codec-only ids), play join and chat broadcast, dynamic plugin loading, and protocol/state/crypto disconnect paths.
 
 ## Known limitations
 

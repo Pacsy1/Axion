@@ -65,7 +65,7 @@ for each registry:
         if present: u32 little-endian length + raw unnamed root NBT
 ```
 
-There are 32 registries in the 26.3 capture. Long values encoded as `{"value":[high,low]}` are 64-bit integers split into two 32-bit halves; the generator recombines them before NBT encoding.
+There are 32 registries in the captured 26.3 login codec, but vanilla 26.3 synchronizes only 30 of them. Axion omits `minecraft:decorated_pot_pattern` and `minecraft:worldgen/block_state_provider` from the configuration burst; sending either makes the client reject Finish Configuration. Long values encoded as `{"value":[high,low]}` are 64-bit integers split into two 32-bit halves; the generator recombines them before NBT encoding.
 
 Axion sends one `minecraft:vanilla` feature flag and an empty `select_known_packs` list (`0x0f`).
 
@@ -137,8 +137,8 @@ Unknown play packets are logged and ignored instead of disconnecting the client,
 
 ## Validation
 
-`cargo test --workspace` covers VarInt framing, Java NBT, zlib round-trips and threshold boundaries, RSA/AES/SHA-1 primitives, auth parsing, offline UUIDs, registry blob/NBT validity and ABI layout. `cargo run -p axion-tools --bin packet_ids --` verifies all 48 compiled packet-id constants against `data/26.3/protocol.json`, and `cargo run -p axion-tools --bin gen_registries -- --check` verifies the 159,541-byte registry blob byte-for-byte (32 registries, 432 entries).
+`cargo test --workspace` covers VarInt framing, Java NBT, zlib round-trips and threshold boundaries, RSA/AES/SHA-1 primitives, auth parsing, offline UUIDs, registry blob/NBT validity and ABI layout. `cargo run -p axion-tools --bin packet_ids --` verifies all 49 compiled packet-id constants against `data/26.3/protocol.json`, and `cargo run -p axion-tools --bin gen_registries -- --check` verifies the 159,541-byte registry blob byte-for-byte (32 captured registries, 432 entries).
 
-The Rust-only smoke test is implemented in `axion-tools/src/bin/smoke_test.rs`. After `cargo build --release --workspace`, run `cargo run --release -p axion-tools --bin smoke_test`: it checks status ping/pong, offline uncompressed/compressed/encrypted+compressed logins, login success and session UUID, all 32 registry packets plus flags/known packs, play join and chat broadcast, dynamic plugin load with the C ABI event bridge, and the protocol/state/crypto disconnect paths. Interpreters and crates.io dependencies are not part of the supported workflow.
+The Rust-only smoke test is implemented in `axion-tools/src/bin/smoke_test.rs`. After `cargo build --release --workspace`, run `cargo run --release -p axion-tools --bin smoke_test`: it checks status ping/pong, offline uncompressed/compressed/encrypted+compressed logins, login success and session UUID, all 30 synchronized registry packets plus flags/known packs, play join and chat broadcast, dynamic plugin load with the C ABI event bridge, and the protocol/state/crypto disconnect paths. Interpreters and crates.io dependencies are not part of the supported workflow.
 
 The vendored schema snapshots live in `data/26.3/`; see [NOTICE](NOTICE) for provenance and [COMPATIBILITY.md](COMPATIBILITY.md) for verification and versioning rules.

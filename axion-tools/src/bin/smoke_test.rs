@@ -28,7 +28,12 @@ use axion_tools::rsa::encrypt_public_der;
 const BASE_PORT: u16 = 25599;
 const DISCONNECT_BASE_PORT: u16 = BASE_PORT - 3;
 const COMPRESSION_THRESHOLD: i32 = 256;
-const REGISTRY_COUNT: usize = 32;
+const REGISTRY_COUNT: usize = 30;
+/// Captured codec ids that vanilla 26.3 does not synchronize to the client.
+const UNSYNCHRONIZED_REGISTRIES: &[&str] = &[
+    "minecraft:decorated_pot_pattern",
+    "minecraft:worldgen/block_state_provider",
+];
 const CONFIG_CUSTOM_PAYLOAD: u32 = 0x02;
 const MAX_CHAT_CHARS: usize = 256;
 const PLUGIN_NAMES: [&str; 2] = [
@@ -870,6 +875,12 @@ fn finish_login_and_play(
         let frame = client.read_frame()?;
         match frame.id {
             config::REGISTRY_DATA => {
+                let mut cursor = Cursor::new(&frame.body);
+                let registry = wire(cursor.read_string())?;
+                ensure(
+                    !UNSYNCHRONIZED_REGISTRIES.contains(&registry.as_str()),
+                    format!("server sent unsynchronized registry {registry}"),
+                )?;
                 registries += 1;
                 if frame.compressed {
                     compressed_registries += 1;
