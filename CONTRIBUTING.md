@@ -102,7 +102,7 @@ Run the smoke test after the release build: it always launches `target/release/a
 the two release `cdylib`s into temporary plugin directories. It binds `127.0.0.1` ports
 **25596–25601** and creates/removes temporary directories under the system temp directory. The
 checked scenarios are status ping/pong, offline uncompressed login, compressed login,
-encrypted+compressed login, 30 synchronized registry packets plus feature flags/known packs, play join and
+encrypted+compressed login, 32 synchronized registry packets plus feature flags/known packs, play join and
 chat broadcast, dynamic plugin load/event bridge, protocol-version rejection, bad login-state
 packet and malformed Encryption Response. Success ends with `all Rust smoke tests passed`.
 

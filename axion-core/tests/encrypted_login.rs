@@ -209,8 +209,8 @@ fn encrypted_offline_login_reaches_play_state() {
         }
     }
     assert_eq!(
-        registries, 30,
-        "expected only vanilla synchronized registries"
+        registries, 32,
+        "expected all vanilla synchronized registries"
     );
     assert!(tags, "expected Update Tags");
 

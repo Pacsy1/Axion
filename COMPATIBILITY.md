@@ -46,7 +46,7 @@ struct layouts to follow a Minecraft release.
 | --- | --- | --- |
 | `data/26.3/protocol.json` | ProtoDef-style schema snapshot of 26.3 packet names, ids and field types; development reference | `axion-tools::packet_ids` and the Rust verifier binary (and its unit test). It is **not** parsed or shipped by the running server. |
 | `data/26.3/loginPacket.json` | Captured vanilla 26.3 login/configuration payload; its `dimensionCodec` is the registry source | `axion-tools::gen_registries` only. It is **not** parsed at runtime. |
-| `axion-protocol/data/registries-26.3.bin` | Generated blob: magic `AXRG\x01`, then 32 captured registries / 432 entries; currently 159,541 bytes | Embedded with `include_bytes!` in `axion-protocol/src/registries.rs`, parsed once via `OnceLock`; the 30 vanilla synchronized registries are sent in captured order after filtering the two codec-only ids. |
+| `axion-protocol/data/registries-26.3.bin` | Generated blob: magic `AXRG\x01`, then 32 captured registries / 432 entries; currently 159,541 bytes | Embedded with `include_bytes!` in `axion-protocol/src/registries.rs`, parsed once via `OnceLock`; all 32 vanilla synchronized registries are sent in captured order. |
 | [NOTICE](NOTICE) | States that the data files are development snapshots, that no Mojang code, assets or client binaries are redistributed, and the trademark disclaimer | Humans auditing provenance |
 
 The repository does not record an upstream URL or capture hash for the two JSON snapshots; treat

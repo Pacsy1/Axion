@@ -9,7 +9,7 @@ Axion is an experimental Minecraft Java **26.3** (protocol **777**) server writt
 - **No crates.io dependencies.** Every crate uses only `std`/`core` plus direct FFI to system zlib, OpenSSL `libcrypto` and libcurl.
 - **Version locked.** The wire format and packet ids are vendored for 26.3/777 rather than guessed at runtime.
 - **Vanilla login path.** Encryption, compression and online-mode session verification follow the 26.3 login sequence.
-- **Vanilla registries.** The 32 captured 26.3 registries are pre-encoded to a binary blob; the 30 vanilla synchronized registries are sent during configuration in captured order. The two codec-only ids (`minecraft:decorated_pot_pattern`, `minecraft:worldgen/block_state_provider`) are filtered out because the client rejects them at Finish Configuration.
+- **Vanilla registries.** The 32 captured 26.3 registries are pre-encoded to a binary blob and all 32 are sent during configuration in captured order, matching vanilla's synchronized-registry list.
 - **Plugin system from day one.** In-process Rust plugins and dynamically loaded C ABI `cdylib` plugins share the same event model.
 - **Small release binary.** `panic = "abort"`, LTO, stripping and a release profile tuned for size/speed.
 
@@ -156,7 +156,7 @@ Use `--profile acceptance` for the §11 P0.8 case: 50 clients, 10 clients/s ramp
 
 The public Rust API reference is generated from `///` docs in the source; this README and [PLUGINS.md](PLUGINS.md) intentionally do not duplicate signatures. Generate and browse it with `cargo doc --no-deps --workspace --open`, or open `target/doc/axion_api/index.html` for the plugin API, `target/doc/axion_core/index.html` for the runtime, `target/doc/axion_protocol/index.html` for the codec and `target/doc/axion_tools/index.html` for the Rust tooling. C ABI layout and lifecycle rules, which Rustdoc cannot express as Rust signatures, are in [PLUGINS.md](PLUGINS.md); long-tail `[?]` work is in [RESEARCH.md](RESEARCH.md).
 
-Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers status ping/pong, uncompressed, compressed and encrypted+compressed logins, all 30 synchronized registry packets (and rejects the two codec-only ids), play join and chat broadcast, dynamic plugin loading, and protocol/state/crypto disconnect paths. The load generator reuses `axion-protocol` framing for synthetic traffic and emits §10-shaped metrics without adding crates.
+Tooling follows the Rust/low-level C-only policy: no Python or other interpreted scripts are part of the supported workflow. The Rust smoke test covers status ping/pong, uncompressed, compressed and encrypted+compressed logins, all 32 synchronized registry packets (with exact ids and order), play join and chat broadcast, dynamic plugin loading, and protocol/state/crypto disconnect paths. The load generator reuses `axion-protocol` framing for synthetic traffic and emits §10-shaped metrics without adding crates.
 
 ## Known limitations
 

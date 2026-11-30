@@ -58,16 +58,6 @@ const MAX_CATCHUP_TICKS: usize = 4;
 /// Minimum spacing between repeated accept/tick warning logs.
 const WARNING_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const OVERWORLD_SEA_LEVEL: i32 = 63;
-/// Registry ids present in the captured 26.3 login codec but absent from the
-/// vanilla synchronized-registry list.
-///
-/// The client validates the registry set when it receives Finish Configuration.
-/// Sending either id triggers a generic Network Protocol Error before play,
-/// so they are filtered even though the captured blob still contains them.
-const UNSYNCHRONIZED_REGISTRIES: &[&str] = &[
-    "minecraft:decorated_pot_pattern",
-    "minecraft:worldgen/block_state_provider",
-];
 const VANILLA_HASHED_SEED: i64 = -2_885_373_439_924_820_622;
 const SURVIVAL_GAMEMODE: i8 = 0;
 const PREVIOUS_GAMEMODE: u8 = 0;
@@ -1211,9 +1201,6 @@ fn play_update_light_body(cx: i32, cz: i32, sections: usize) -> Vec<u8> {
 /// Sends the registry burst after the client answers Clientbound Known Packs.
 fn send_configuration_data(shared: &SharedState, connection: &Arc<Connection>) {
     for registry in registries() {
-        if UNSYNCHRONIZED_REGISTRIES.contains(&registry.id.as_str()) {
-            continue;
-        }
         send(
             shared,
             connection,
@@ -3332,16 +3319,11 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(
-            registry_ids.len(),
-            registries().len() - UNSYNCHRONIZED_REGISTRIES.len()
-        );
-        for id in &registry_ids {
-            assert!(
-                !UNSYNCHRONIZED_REGISTRIES.contains(&id.as_str()),
-                "unsynchronized registry {id} was sent to the client"
-            );
-        }
+        let expected_registry_ids: Vec<String> = registries()
+            .iter()
+            .map(|registry| registry.id.to_owned())
+            .collect();
+        assert_eq!(registry_ids, expected_registry_ids);
         assert!(tags);
 
         client.send(packets::config::FINISH, Vec::new());

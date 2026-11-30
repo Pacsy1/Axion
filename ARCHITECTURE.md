@@ -25,7 +25,7 @@ Pure encoding and packet construction. It owns:
 - `crypto.rs`: OpenSSL `libcrypto` FFI for RSA, AES-128-CFB8 and SHA-1.
 - `nbt.rs`: Java network NBT (unnamed root, `u16` string lengths, big-endian payloads).
 - `packets.rs`: 26.3 packet ids plus builders and parsers used by the runtime.
-- `registries.rs`: parses the checked-in `registries-26.3.bin` into 32 captured registries once via `OnceLock`; the server filters the two codec-only ids before sending the 30 vanilla synchronized registries.
+- `registries.rs`: parses the checked-in `registries-26.3.bin` into 32 captured registries once via `OnceLock`; the server sends all 32 in captured order, matching vanilla's synchronized-registry list.
 
 This crate has no sockets, threads or global server state.
 
@@ -68,7 +68,7 @@ Any protocol error sends a state-appropriate disconnect packet and closes the co
 
 - **Handshake**: validates protocol `777` only for login; status accepts the handshake and responds with server info and pong.
 - **Login**: optionally completes Encryption Begin/Response and enables AES-128-CFB8, sends Set Compression when enabled, then replies with `Login Success` and a generated session UUID. Offline identity is derived from the username; online mode verifies the session with Mojang before success. Login Acknowledged enters Config.
-- **Config**: sends the 30 vanilla synchronized registries, the `minecraft:vanilla` feature flag and known packs, then finishes configuration. Codec-only registries are filtered before transmission.
+- **Config**: sends all 32 vanilla synchronized registries, the `minecraft:vanilla` feature flag and known packs, then finishes configuration.
 - **Play**: sends join game, spawn position, position, health, ticking state, header, welcome message, a chunk batch and light data, then player info and entity positions. Chat, movement, keep-alive and tick-end packets are handled.
 
 ## Shared state

@@ -20,6 +20,7 @@ use axion_protocol::compression::decode_compressed;
 use axion_protocol::crypto::CipherStream;
 use axion_protocol::nbt::Nbt;
 use axion_protocol::packets::{config, login, play, status};
+use axion_protocol::registries::registries;
 use axion_protocol::{
     frame_packet_compressed, offline_uuid, Cursor, Writer, MAX_FRAME_LEN, PROTOCOL_VERSION,
 };
@@ -28,12 +29,7 @@ use axion_tools::rsa::encrypt_public_der;
 const BASE_PORT: u16 = 25599;
 const DISCONNECT_BASE_PORT: u16 = BASE_PORT - 3;
 const COMPRESSION_THRESHOLD: i32 = 256;
-const REGISTRY_COUNT: usize = 30;
-/// Captured codec ids that vanilla 26.3 does not synchronize to the client.
-const UNSYNCHRONIZED_REGISTRIES: &[&str] = &[
-    "minecraft:decorated_pot_pattern",
-    "minecraft:worldgen/block_state_provider",
-];
+const REGISTRY_COUNT: usize = 32;
 const CONFIG_CUSTOM_PAYLOAD: u32 = 0x02;
 const MAX_CHAT_CHARS: usize = 256;
 const PLUGIN_NAMES: [&str; 2] = [
@@ -937,7 +933,7 @@ fn finish_login_and_play(
     expect_compression: bool,
 ) -> Result<(), String> {
     client.send(login::ACKNOWLEDGED, &[])?;
-    let mut registries = 0usize;
+    let mut registry_ids = Vec::new();
     let mut compressed_registries = 0usize;
     let mut flags = false;
     let mut packs = false;
@@ -949,11 +945,7 @@ fn finish_login_and_play(
             config::REGISTRY_DATA => {
                 let mut cursor = Cursor::new(&frame.body);
                 let registry = wire(cursor.read_string())?;
-                ensure(
-                    !UNSYNCHRONIZED_REGISTRIES.contains(&registry.as_str()),
-                    format!("server sent unsynchronized registry {registry}"),
-                )?;
-                registries += 1;
+                registry_ids.push(registry);
                 if frame.compressed {
                     compressed_registries += 1;
                 }
@@ -975,10 +967,19 @@ fn finish_login_and_play(
         }
     }
     ensure(
-        registries == REGISTRY_COUNT && flags && packs && answered_packs && tags,
+        registry_ids.len() == REGISTRY_COUNT && flags && packs && answered_packs && tags,
         format!(
-            "expected {REGISTRY_COUNT} registries, flags, packs, pack answer and tags; got {registries}/{flags}/{packs}/{answered_packs}/{tags}"
+            "expected {REGISTRY_COUNT} registries, flags, packs, pack answer and tags; got {}/{flags}/{packs}/{answered_packs}/{tags}",
+            registry_ids.len()
         ),
+    )?;
+    let expected_registry_ids: Vec<String> = registries()
+        .iter()
+        .map(|registry| registry.id.to_owned())
+        .collect();
+    ensure(
+        registry_ids == expected_registry_ids,
+        format!("registry ids or order differ from vanilla: {registry_ids:?}"),
     )?;
     if expect_compression {
         ensure(
