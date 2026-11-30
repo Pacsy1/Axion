@@ -233,6 +233,8 @@ pub struct Connection {
     profile: RwLock<Option<PlayerProfile>>,
     last_pong: AtomicU64,
     pending_keepalive: AtomicI64,
+    pending_teleport: Mutex<Option<i32>>,
+    next_teleport_id: AtomicI32,
     protocol_version: AtomicI32,
     /// Single lock so the server id and verify token cannot be observed or
     /// consumed independently by concurrent tasks.
@@ -259,6 +261,8 @@ impl Connection {
             profile: RwLock::new(None),
             last_pong: AtomicU64::new(0),
             pending_keepalive: AtomicI64::new(0),
+            pending_teleport: Mutex::new(None),
+            next_teleport_id: AtomicI32::new(1),
             protocol_version: AtomicI32::new(0),
             pending_login: RwLock::new(None),
             compression_threshold: AtomicI32::new(-1),
@@ -352,6 +356,41 @@ impl Connection {
     /// Records a player position update.
     pub fn set_position(&self, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
         *self.position.write().unwrap_or_else(|e| e.into_inner()) = (x, y, z, yaw, pitch);
+    }
+
+    /// Issues a new server teleport id and records it as pending.
+    pub fn issue_teleport(&self) -> i32 {
+        let mut current = self.next_teleport_id.load(Ordering::Relaxed);
+        loop {
+            let id = if current > 0 { current } else { 1 };
+            let next = if id == i32::MAX { 1 } else { id + 1 };
+            if self
+                .next_teleport_id
+                .compare_exchange(current, next, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                *self
+                    .pending_teleport
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(id);
+                return id;
+            }
+            current = self.next_teleport_id.load(Ordering::Relaxed);
+        }
+    }
+
+    /// Consumes a teleport id issued by the server, rejecting stale responses.
+    pub fn confirm_teleport(&self, id: i32) -> bool {
+        let mut pending = self
+            .pending_teleport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *pending == Some(id) {
+            *pending = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Last chunk centre sent to this client.

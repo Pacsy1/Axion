@@ -33,7 +33,7 @@ use crate::persistence::{
     load_player, prepare_data_paths as prepare_persistent_paths, record_from_connection,
     save_player, PlayerRecord,
 };
-use crate::player::GameMode;
+use crate::player::{is_finite_position, normalize_yaw, GameMode};
 use crate::plugins::PluginManager;
 use crate::security::ConnectionPermit;
 use crate::state::{
@@ -46,6 +46,11 @@ const OVERWORLD_SEA_LEVEL: i32 = 63;
 const VANILLA_HASHED_SEED: i64 = -2_885_373_439_924_820_622;
 const SURVIVAL_GAMEMODE: i8 = 0;
 const PREVIOUS_GAMEMODE: u8 = 0;
+/// Largest positional change accepted in one tick before resynchronising.
+///
+/// The bound is intentionally generous: 64 blocks per 50 ms tick leaves ample
+/// headroom for vehicles and latency bursts while bounding teleport hacks.
+const MAX_MOVEMENT_PER_TICK: f64 = 64.0;
 
 /// Successful process exit.
 pub const EXIT_OK: u8 = 0;
@@ -979,6 +984,41 @@ fn game_mode_id(mode: GameMode) -> i8 {
     }
 }
 
+/// Validates and normalises one client movement update.
+fn validated_position(
+    connection: &Connection,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> Result<(f64, f64, f64, f32, f32), String> {
+    if !is_finite_position((x, y, z)) || !yaw.is_finite() || !pitch.is_finite() {
+        return Err("movement contained a non-finite value".to_owned());
+    }
+    let (current_x, current_y, current_z, _, _) = connection.position();
+    let delta =
+        ((x - current_x).powi(2) + (y - current_y).powi(2) + (z - current_z).powi(2)).sqrt();
+    if delta > MAX_MOVEMENT_PER_TICK {
+        return Err(format!(
+            "movement delta {delta} exceeds {MAX_MOVEMENT_PER_TICK} blocks per tick"
+        ));
+    }
+    Ok((x, y, z, normalize_yaw(yaw), pitch.clamp(-90.0, 90.0)))
+}
+
+/// Reissues the client's current position with a fresh teleport id.
+fn resync_player(shared: &SharedState, connection: &Connection) {
+    let (x, y, z, yaw, pitch) = connection.position();
+    let id = connection.issue_teleport();
+    send(
+        shared,
+        connection,
+        packets::play::POSITION,
+        packets::play_position(id, x, y, z, yaw, pitch, 0),
+    );
+}
+
 /// Keeps the authoritative entity position in sync with a connection.
 fn update_entity_position(shared: &SharedState, connection: &Connection) {
     if let Some(profile) = connection.profile() {
@@ -1098,12 +1138,19 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
     );
     connection.set_position(position.0, position.1, position.2, position.3, position.4);
     update_entity_position(shared, connection);
+    let teleport_id = connection.issue_teleport();
     send(
         shared,
         connection,
         packets::play::POSITION,
         packets::play_position(
-            1, position.0, position.1, position.2, position.3, position.4, 0,
+            teleport_id,
+            position.0,
+            position.1,
+            position.2,
+            position.3,
+            position.4,
+            0,
         ),
     );
     send(
@@ -1255,11 +1302,25 @@ fn handle_play(
 ) -> Result<(), String> {
     match id {
         packets::play::TELEPORT_CONFIRM => {
-            let Some((_, x, y, z, y_rot, x_rot)) = packets::parse_teleport_confirm(body) else {
+            let Some((teleport_id, x, y, z, y_rot, x_rot)) = packets::parse_teleport_confirm(body)
+            else {
                 return Err("invalid teleport confirmation".to_owned());
             };
-            connection.set_position(x, y, z, y_rot, x_rot);
-            update_entity_position(shared, connection);
+            if !connection.confirm_teleport(teleport_id) {
+                shared.log(3, &format!("ignoring stale teleport {teleport_id}"));
+                resync_player(shared, connection);
+                return Ok(());
+            }
+            match validated_position(connection, x, y, z, y_rot, x_rot) {
+                Ok((x, y, z, yaw, pitch)) => {
+                    connection.set_position(x, y, z, yaw, pitch);
+                    update_entity_position(shared, connection);
+                }
+                Err(reason) => {
+                    shared.log(3, &format!("rejected teleport position: {reason}"));
+                    resync_player(shared, connection);
+                }
+            }
         }
         packets::play::CHAT_MESSAGE => {
             let message = packets::parse_chat_message(body)
@@ -1301,6 +1362,17 @@ fn handle_play(
             let look = id == packets::play::POSITION_LOOK_IN;
             let (x, y, z, yaw, pitch) = packets::parse_position(body, look)
                 .ok_or_else(|| "invalid position packet".to_owned())?;
+            let (x, y, z, yaw, pitch) = match validated_position(connection, x, y, z, yaw, pitch) {
+                Ok(position) => position,
+                Err(reason) => {
+                    shared.log(
+                        3,
+                        &format!("rejected movement from {}: {reason}", connection.addr),
+                    );
+                    resync_player(shared, connection);
+                    return Ok(());
+                }
+            };
             connection.set_position(x, y, z, yaw, pitch);
             update_entity_position(shared, connection);
             let profile = connection
@@ -1486,6 +1558,64 @@ mod tests {
         );
         drop(server);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn teleport_confirmations_must_match_a_pending_server_id() {
+        let (socket, _peer) = tcp_pair();
+        let connection = Connection::new(socket, "127.0.0.1:30".parse().unwrap(), 30).unwrap();
+        let id = connection.issue_teleport();
+        assert!(id > 0);
+        assert!(!connection.confirm_teleport(id.wrapping_add(1)));
+        assert!(connection.confirm_teleport(id));
+        assert!(!connection.confirm_teleport(id));
+        connection.close();
+    }
+
+    #[test]
+    fn movement_validation_normalizes_and_bounds_updates() {
+        let (socket, _peer) = tcp_pair();
+        let connection = Connection::new(socket, "127.0.0.1:31".parse().unwrap(), 31).unwrap();
+        connection.set_position(0.0, 64.0, 0.0, 0.0, 0.0);
+
+        let (x, y, z, yaw, pitch) =
+            validated_position(&connection, 1.0, 64.0, 2.0, 370.0, 100.0).unwrap();
+        assert_eq!((x, y, z), (1.0, 64.0, 2.0));
+        assert_eq!(yaw, normalize_yaw(370.0));
+        assert_eq!(pitch, 90.0);
+        assert!(validated_position(&connection, f64::NAN, 64.0, 0.0, 0.0, 0.0).is_err());
+        assert!(validated_position(&connection, f64::INFINITY, 64.0, 0.0, 0.0, 0.0).is_err());
+        assert!(validated_position(&connection, 1000.0, 64.0, 0.0, 0.0, 0.0).is_err());
+        connection.close();
+    }
+
+    #[test]
+    fn rejected_movement_resyncs_with_a_fresh_teleport_id() {
+        let shared = SharedState::new(ServerConfig::default());
+        let (socket, mut peer) = tcp_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let connection =
+            Arc::new(Connection::new(socket, "127.0.0.1:32".parse().unwrap(), 32).unwrap());
+        connection.set_state(ClientState::Play);
+
+        resync_player(&shared, &connection);
+
+        let mut decoder = FrameDecoder::new(MAX_FRAME_LEN);
+        let mut buffer = [0u8; 512];
+        let frame = loop {
+            if let Some(frame) = decoder.next_frame().unwrap() {
+                break frame;
+            }
+            let count = peer.read(&mut buffer).unwrap();
+            assert!(count > 0, "no resync teleport received");
+            decoder.push(&buffer[..count]);
+        };
+        assert_eq!(frame.0, packets::play::POSITION);
+        let id = axion_protocol::Cursor::new(&frame.1).read_varint().unwrap();
+        assert!(connection.confirm_teleport(id));
+        assert!(!connection.confirm_teleport(id));
+        shared.remove_player(connection.id);
+        connection.close();
     }
 
     #[test]
