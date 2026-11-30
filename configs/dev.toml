@@ -1,0 +1,10 @@
+# Axion dev mode: local debugging only, never for untrusted networks.
+# Offline login and -1 (no compression) make frame inspection easier;
+# debug-mode logs decoded packet ids and bounded body hex.
+config-version = 1
+bind = 127.0.0.1
+online-mode = false
+encryption = false
+compression-threshold = -1
+debug-mode = true
+log-level = debug

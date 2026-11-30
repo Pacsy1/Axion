@@ -580,8 +580,7 @@ Policy: Rust and low-level C only. Docs must not present Python or other interpr
 - [x] Troubleshooting guide. `TROUBLESHOOTING.md` covers missing system libraries, bind failures and exit code 3, frame/VarInt errors, compression mismatch, Mojang verification and `retry_after_message`, and plugin load errors.
 - [x] Security policy. `SECURITY.md` states the supported 26.3/protocol 777 target and reporting channel, and summarizes the RSA handshake, AES-128-CFB8 session ciphers, SHA-1 server hash, and Mojang contact in online mode.
 - [x] Release notes template. `RELEASE_NOTES_TEMPLATE.md` has sections for protocol version, security/auth changes, config changes, breaking ABI changes, system library requirements and the validation checklist.
-- [ ] Example configs for offline, online, and dev modes.
-  - Accept: offline uses `online-mode = false`; online uses `online-mode = true` and notes encryption is forced; dev uses `compression-threshold = -1`. Examples use only Rust/C tooling commands.
+- [x] Example configs for offline, online, and dev modes. `configs/offline.toml` uses `online-mode = false`, `configs/online.toml` uses `online-mode = true` and notes forced encryption, and `configs/dev.toml` uses `compression-threshold = -1`; all pass `ServerConfig::load_strict` in a unit test and are linked from README with Rust-only commands.
 
 ---
 

@@ -1,0 +1,6 @@
+# Axion online mode: verifies the login session with Mojang via libcurl.
+# online-mode forces AES-128-CFB8 encryption; encryption = true is listed
+# explicitly for clarity and cannot be disabled while online-mode is true.
+config-version = 1
+online-mode = true
+encryption = true

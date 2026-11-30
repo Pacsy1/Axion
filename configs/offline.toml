@@ -1,0 +1,6 @@
+# Axion offline mode: local/testing login only.
+# No Mojang session verification: any username is accepted and its UUID is
+# derived from the name. Do not expose this mode on an untrusted network.
+config-version = 1
+online-mode = false
+encryption = false

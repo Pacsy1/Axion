@@ -82,6 +82,18 @@ The `axion` binary uses `ServerConfig::load`, which warns on unknown keys and in
 | `connection-rate-window-seconds` | `u64` | `1` | Strict range `1..=3600`; raw accept throttle window |
 | `connection-rate-per-ip` | `usize` | `32` | Strict range `1..=1000`; raw accepts per IP per window |
 
+Ready-to-use presets are in [`configs/`](configs/):
+
+- [`configs/offline.toml`](configs/offline.toml) — offline login (`online-mode = false`), no Mojang verification.
+- [`configs/online.toml`](configs/online.toml) — Mojang session verification (`online-mode = true`); encryption is forced.
+- [`configs/dev.toml`](configs/dev.toml) — loopback-only debugging with `compression-threshold = -1` and `debug-mode = true`.
+
+Each preset uses only keys from the table above and passes strict validation. Select one with the Rust binary:
+
+```sh
+cargo run --release -p axion-server -- -c configs/offline.toml
+```
+
 ### CLI and console commands
 
 `axion [OPTIONS] [CONFIG]` accepts `-h`/`--help`, `-V`/`--version` (prints `Axion 0.1.0 (Minecraft Java 26.3, protocol 777)`) and `-c`/`--config <PATH>` or a positional config path. The default config path is `server.toml`. On the server console, `stop` (case-insensitive) shuts down gracefully and `tps` logs the current tick; EOF on stdin does not stop the server.

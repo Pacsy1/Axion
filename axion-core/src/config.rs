@@ -1157,6 +1157,33 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("allowlist-uuids")));
     }
 
+    fn example_config(name: &str) -> ServerConfig {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../configs")
+            .join(name);
+        let (config, warnings) = ServerConfig::load_strict(&path)
+            .unwrap_or_else(|errors| panic!("{}: {}", path.display(), errors.join("; ")));
+        assert!(warnings.is_empty(), "{}: {warnings:?}", path.display());
+        assert_eq!(config.config_version, 1);
+        config
+    }
+
+    #[test]
+    fn example_configs_pass_strict_validation() {
+        let offline = example_config("offline.toml");
+        assert!(!offline.online_mode);
+        assert!(!offline.encryption);
+
+        let online = example_config("online.toml");
+        assert!(online.online_mode);
+        assert!(online.encryption);
+
+        let dev = example_config("dev.toml");
+        assert!(!dev.online_mode);
+        assert_eq!(dev.compression_threshold, -1);
+        assert!(dev.debug_mode);
+    }
+
     #[test]
     fn resolves_data_paths_under_the_data_root() {
         let (config, warnings) = ServerConfig::parse("data-root = state\nplugins-dir = plugins\n");
