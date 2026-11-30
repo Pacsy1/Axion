@@ -438,6 +438,32 @@ impl ContainerKind {
             Err(DecodeError::InvalidValue(self.name()))
         }
     }
+
+    /// Storage bits vanilla's `PalettedContainer.Strategy` uses for a wire
+    /// `bits` value, or `None` when that value selects the global palette.
+    ///
+    /// Blocks: 1..=4 is a linear palette always stored at 4 bits, 5..=8 a
+    /// hash palette at the given width. Biomes: 1..=3 is a linear palette at
+    /// the given width. Anything larger is global (direct ids). Sending the
+    /// exact minimum width for a small block palette (e.g. 1 bit) makes the
+    /// client read 4 bits per entry, desynchronising the rest of the packet.
+    fn inline_storage_bits(self, bits: u8) -> Option<u8> {
+        match self {
+            Self::Block if (1..=8).contains(&bits) => Some(bits.max(4)),
+            Self::Biome if (1..=3).contains(&bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// Bits per direct id in the global palette: `ceil(log2(registry size))`.
+    fn direct_bits(self) -> u8 {
+        match self {
+            Self::Block => DIRECT_PALETTE_BITS,
+            Self::Biome => bits_needed(
+                registry("minecraft:worldgen/biome").map_or(1, |biomes| biomes.entries.len()),
+            ),
+        }
+    }
 }
 
 fn bits_needed(entries: usize) -> u8 {
@@ -518,6 +544,7 @@ fn encode_container(out: &mut Writer, values: &[i32], kind: ContainerKind) -> De
     // container switches to direct ids without having emitted a partial palette.
     let mut palette: Vec<i32> = Vec::new();
     let mut indices = Vec::with_capacity(values.len());
+    let mut overflow = false;
     for &value in values {
         match palette.iter().position(|&entry| entry == value) {
             Some(index) => indices.push(index as u32),
@@ -526,20 +553,27 @@ fn encode_container(out: &mut Writer, values: &[i32], kind: ContainerKind) -> De
                 palette.push(value);
             }
             None => {
-                out.write_varint(i32::from(DIRECT_PALETTE_BITS));
-                let raw: Vec<u32> = values.iter().map(|&value| value as u32).collect();
-                let data = pack_values(&raw, DIRECT_PALETTE_BITS);
-                // 1.21.5+ derives the data-array length from bits and entry
-                // count; adding a length prefix shifts every later field.
-                for long in data {
-                    out.write_i64(long);
-                }
-                return Ok(());
+                overflow = true;
+                break;
             }
         }
     }
 
-    let bits = bits_for_entries(palette.len());
+    let inline_bits = (!overflow)
+        .then(|| kind.inline_storage_bits(bits_for_entries(palette.len())))
+        .flatten();
+    let Some(bits) = inline_bits else {
+        let direct_bits = kind.direct_bits();
+        out.write_varint(i32::from(direct_bits));
+        let raw: Vec<u32> = values.iter().map(|&value| value as u32).collect();
+        let data = pack_values(&raw, direct_bits);
+        // 1.21.5+ derives the data-array length from bits and entry
+        // count; adding a length prefix shifts every later field.
+        for long in data {
+            out.write_i64(long);
+        }
+        return Ok(());
+    };
     out.write_varint(i32::from(bits));
     out.write_varint(palette.len() as i32);
     for entry in palette {
@@ -566,9 +600,12 @@ fn decode_container(
     if !(1..=i32::from(DIRECT_PALETTE_BITS)).contains(&bits) {
         return Err(DecodeError::InvalidValue("palette bits"));
     }
-    let bits = bits as u8;
+    // Mirror the vanilla client: the wire value only selects the palette
+    // kind; the storage width comes from the strategy.
+    let inline_bits = kind.inline_storage_bits(bits as u8);
+    let bits = inline_bits.unwrap_or_else(|| kind.direct_bits());
 
-    let palette: Vec<i32> = if bits <= 8 {
+    let palette: Vec<i32> = if inline_bits.is_some() {
         let palette_len = cursor.read_varint()?;
         if palette_len <= 0 || palette_len as usize > MAX_INLINE_PALETTE {
             return Err(DecodeError::TooLarge {
@@ -1581,7 +1618,7 @@ mod tests {
         encode_container(&mut writer, &values, ContainerKind::Block).unwrap();
         let encoded = writer.into_inner();
         assert_eq!(encoded.len(), 1 + 1 + values.len() / 2 + 8);
-        assert_eq!(encoded[0], 1); // bits per entry
+        assert_eq!(encoded[0], 4); // bits per entry (linear block palettes are stored at 4 bits)
         assert_eq!(encoded[1], 2); // palette length
         assert_eq!(&encoded[2..4], &[0, 1]);
         assert_eq!(
@@ -1787,6 +1824,61 @@ mod tests {
         let index = 6 * 16 + 5;
         assert_eq!(column.heightmaps().world_surface()[index], 70);
         assert_eq!(column.heightmaps().motion_blocking()[index], 60);
+    }
+
+    #[test]
+    fn container_widths_follow_vanilla_strategies() {
+        // A two-state block section (e.g. stone and air) must use the 4-bit
+        // linear palette: 4096 entries at 16 per long = 256 longs.
+        let mut blocks = vec![BlockState::STONE.id(); BLOCKS_PER_SECTION];
+        blocks[0] = BlockState::AIR.id();
+        let mut writer = Writer::new();
+        encode_container(&mut writer, &blocks, ContainerKind::Block).unwrap();
+        let encoded = writer.into_inner();
+        assert_eq!(encoded[0], 4);
+        assert_eq!(encoded.len(), 1 + 1 + 2 + 256 * 8);
+        let decoded = decode_container(
+            &mut Cursor::new(&encoded),
+            BLOCKS_PER_SECTION,
+            ContainerKind::Block,
+        )
+        .unwrap();
+        assert_eq!(decoded, blocks);
+
+        // Five biomes need 3 bits: still a linear biome palette.
+        let ids: Vec<i32> = ["plains", "forest", "desert", "ocean", "beach", "taiga"]
+            .iter()
+            .map(|key| biome_id(key).unwrap())
+            .collect();
+        let five: Vec<i32> = (0..BIOMES_PER_SECTION).map(|i| ids[i % 5]).collect();
+        let mut writer = Writer::new();
+        encode_container(&mut writer, &five, ContainerKind::Biome).unwrap();
+        assert_eq!(writer.as_slice()[0], 3);
+
+        // Nine biomes would need 4 bits, which vanilla treats as global ids.
+        let more: Vec<i32> = [
+            "plains", "forest", "desert", "ocean", "beach", "taiga", "savanna", "meadow", "swamp",
+        ]
+        .iter()
+        .map(|key| biome_id(key).unwrap())
+        .collect();
+        let nine: Vec<i32> = (0..BIOMES_PER_SECTION).map(|i| more[i % 9]).collect();
+        let mut writer = Writer::new();
+        encode_container(&mut writer, &nine, ContainerKind::Biome).unwrap();
+        let encoded = writer.into_inner();
+        let direct_bits = ContainerKind::Biome.direct_bits();
+        assert_eq!(encoded[0], direct_bits);
+        assert_eq!(
+            encoded.len(),
+            1 + long_count(BIOMES_PER_SECTION, direct_bits) * 8
+        );
+        let decoded = decode_container(
+            &mut Cursor::new(&encoded),
+            BIOMES_PER_SECTION,
+            ContainerKind::Biome,
+        )
+        .unwrap();
+        assert_eq!(decoded, nine);
     }
 
     #[test]
