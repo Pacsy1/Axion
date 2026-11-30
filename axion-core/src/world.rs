@@ -24,6 +24,7 @@
 use std::fmt;
 
 use axion_protocol::codec::{Cursor, DecodeError, Result as DecodeResult, Writer};
+use axion_protocol::nbt::Nbt;
 use axion_protocol::packets::{PROTOCOL_VERSION, VERSION_NAME};
 use axion_protocol::registries::registry;
 
@@ -814,12 +815,247 @@ impl HeightmapSet {
     }
 }
 
+/// Curated 26.3 `minecraft:block_entity_type` registry ids.
+///
+/// This is a built-in registry (not part of the configuration registry blob), so
+/// ids are version-checked against protocol 777 here. Unknown ids are accepted on
+/// decode but skipped with a warning during `map_chunk` encoding to avoid
+/// corrupting the packet.
+static BLOCK_ENTITY_TYPES: &[(&str, i32)] = &[
+    ("minecraft:furnace", 0),
+    ("minecraft:chest", 1),
+    ("minecraft:trapped_chest", 2),
+    ("minecraft:ender_chest", 3),
+    ("minecraft:jukebox", 4),
+    ("minecraft:dispenser", 5),
+    ("minecraft:dropper", 6),
+    ("minecraft:sign", 7),
+    ("minecraft:hanging_sign", 8),
+    ("minecraft:mob_spawner", 9),
+    ("minecraft:piston", 10),
+    ("minecraft:brewing_stand", 11),
+    ("minecraft:enchanting_table", 12),
+    ("minecraft:end_portal", 13),
+    ("minecraft:beacon", 14),
+    ("minecraft:skull", 15),
+    ("minecraft:daylight_detector", 16),
+    ("minecraft:hopper", 17),
+    ("minecraft:comparator", 18),
+    ("minecraft:banner", 19),
+    ("minecraft:structure_block", 20),
+    ("minecraft:end_gateway", 21),
+    ("minecraft:command_block", 22),
+    ("minecraft:shulker_box", 23),
+    ("minecraft:bed", 24),
+    ("minecraft:conduit", 25),
+    ("minecraft:barrel", 26),
+    ("minecraft:smoker", 27),
+    ("minecraft:blast_furnace", 28),
+    ("minecraft:lectern", 29),
+    ("minecraft:bell", 30),
+    ("minecraft:jigsaw", 31),
+    ("minecraft:campfire", 32),
+    ("minecraft:beehive", 33),
+    ("minecraft:sculk_sensor", 34),
+    ("minecraft:calibrated_sculk_sensor", 35),
+    ("minecraft:sculk_catalyst", 36),
+    ("minecraft:sculk_shrieker", 37),
+    ("minecraft:chiseled_bookshelf", 38),
+    ("minecraft:brushable_block", 39),
+    ("minecraft:decorated_pot", 40),
+    ("minecraft:crafter", 41),
+    ("minecraft:trial_spawner", 42),
+    ("minecraft:vault", 43),
+];
+
+/// Returns the `minecraft:block_entity_type` registry id for a known key.
+pub fn block_entity_type_id(key: &str) -> Option<i32> {
+    let key = key.strip_prefix("minecraft:").unwrap_or(key);
+    BLOCK_ENTITY_TYPES
+        .iter()
+        .find(|(candidate, _)| candidate.strip_prefix("minecraft:").unwrap_or(candidate) == key)
+        .map(|(_, id)| *id)
+}
+
+/// Returns the canonical key for a known `minecraft:block_entity_type` id.
+pub fn block_entity_type_key(id: i32) -> Option<&'static str> {
+    BLOCK_ENTITY_TYPES
+        .iter()
+        .find(|(_, candidate)| *candidate == id)
+        .map(|(key, _)| *key)
+}
+
+fn is_supported_block_entity_type(id: i32) -> bool {
+    block_entity_type_key(id).is_some()
+}
+
+/// A block entity stored in a chunk column.
+///
+/// Coordinates are chunk-local: `x`/`z` are 0..16 and `y` is an absolute world
+/// coordinate. The on-wire `map_chunk` format packs `x`/`z` into one byte and
+/// encodes `y` as an `i16`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockEntity {
+    x: u8,
+    y: i16,
+    z: u8,
+    type_id: i32,
+    nbt: Option<Nbt>,
+}
+
+impl BlockEntity {
+    /// Creates a block entity after validating chunk-local coordinates and type id.
+    ///
+    /// `type_id` is the `minecraft:block_entity_type` registry id sent on the wire.
+    /// It must be non-negative. Unsupported types are preserved in memory but skipped
+    /// when encoding `map_chunk` block entities, as required by TODO 6.5.
+    pub fn new(x: u8, y: i16, z: u8, type_id: i32, nbt: Option<Nbt>) -> DecodeResult<Self> {
+        if x >= 16 || z >= 16 {
+            return Err(DecodeError::InvalidValue("block entity coordinate"));
+        }
+        if type_id < 0 {
+            return Err(DecodeError::InvalidValue("block entity type"));
+        }
+        Ok(Self {
+            x,
+            y,
+            z,
+            type_id,
+            nbt,
+        })
+    }
+
+    /// Returns the chunk-local x coordinate (0..16).
+    pub const fn x(&self) -> u8 {
+        self.x
+    }
+
+    /// Returns the absolute world y coordinate.
+    pub const fn y(&self) -> i16 {
+        self.y
+    }
+
+    /// Returns the chunk-local z coordinate (0..16).
+    pub const fn z(&self) -> u8 {
+        self.z
+    }
+
+    /// Returns the `minecraft:block_entity_type` registry id.
+    pub const fn type_id(&self) -> i32 {
+        self.type_id
+    }
+
+    /// Returns the optional unnamed NBT payload.
+    pub fn nbt(&self) -> Option<&Nbt> {
+        self.nbt.as_ref()
+    }
+}
+
+fn encode_optional_nbt(out: &mut Writer, nbt: Option<&Nbt>) {
+    match nbt {
+        Some(nbt) => {
+            nbt.encode(out);
+        }
+        None => {
+            out.write_u8(axion_protocol::nbt::tag::END);
+        }
+    }
+}
+
+fn decode_optional_nbt(cursor: &mut Cursor<'_>) -> DecodeResult<Option<Nbt>> {
+    let ty = cursor.read_u8()?;
+    if ty == axion_protocol::nbt::tag::END {
+        return Ok(None);
+    }
+    Ok(Some(read_nbt_payload(cursor, ty, 0)?))
+}
+
+fn read_nbt_payload(cursor: &mut Cursor<'_>, ty: u8, depth: usize) -> DecodeResult<Nbt> {
+    if depth > 512 {
+        return Err(DecodeError::TooLarge { limit: 512 });
+    }
+    match ty {
+        axion_protocol::nbt::tag::BYTE => Ok(Nbt::Byte(cursor.read_i8()?)),
+        axion_protocol::nbt::tag::SHORT => Ok(Nbt::Short(cursor.read_u16()? as i16)),
+        axion_protocol::nbt::tag::INT => Ok(Nbt::Int(cursor.read_i32()?)),
+        axion_protocol::nbt::tag::LONG => Ok(Nbt::Long(cursor.read_i64()?)),
+        axion_protocol::nbt::tag::FLOAT => Ok(Nbt::Float(cursor.read_f32()?)),
+        axion_protocol::nbt::tag::DOUBLE => Ok(Nbt::Double(cursor.read_f64()?)),
+        axion_protocol::nbt::tag::BYTE_ARRAY => {
+            let len = cursor.read_i32()?;
+            if !(0..=1_048_576).contains(&len) {
+                return Err(DecodeError::TooLarge { limit: 1_048_576 });
+            }
+            Ok(Nbt::ByteArray(cursor.read_bytes(len as usize)?.to_vec()))
+        }
+        axion_protocol::nbt::tag::STRING => {
+            let len = cursor.read_u16()? as usize;
+            let bytes = cursor.read_bytes(len)?;
+            let value = std::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+            Ok(Nbt::String(value.to_owned()))
+        }
+        axion_protocol::nbt::tag::LIST => {
+            let item_type = cursor.read_u8()?;
+            let len = cursor.read_i32()?;
+            if !(0..=65_536).contains(&len) {
+                return Err(DecodeError::TooLarge { limit: 65_536 });
+            }
+            let mut items = Vec::with_capacity(len as usize);
+            for _ in 0..len {
+                items.push(read_nbt_payload(cursor, item_type, depth + 1)?);
+            }
+            Ok(Nbt::List(items))
+        }
+        axion_protocol::nbt::tag::COMPOUND => {
+            let mut fields = Vec::new();
+            loop {
+                let field_type = cursor.read_u8()?;
+                if field_type == axion_protocol::nbt::tag::END {
+                    break;
+                }
+                let name_len = cursor.read_u16()? as usize;
+                let name_bytes = cursor.read_bytes(name_len)?;
+                let name = std::str::from_utf8(name_bytes)
+                    .map_err(|_| DecodeError::InvalidUtf8)?
+                    .to_owned();
+                let value = read_nbt_payload(cursor, field_type, depth + 1)?;
+                fields.push((name, value));
+            }
+            Ok(Nbt::Compound(fields))
+        }
+        axion_protocol::nbt::tag::INT_ARRAY => {
+            let len = cursor.read_i32()?;
+            if !(0..=262_144).contains(&len) {
+                return Err(DecodeError::TooLarge { limit: 262_144 });
+            }
+            let mut values = Vec::with_capacity(len as usize);
+            for _ in 0..len {
+                values.push(cursor.read_i32()?);
+            }
+            Ok(Nbt::IntArray(values))
+        }
+        axion_protocol::nbt::tag::LONG_ARRAY => {
+            let len = cursor.read_i32()?;
+            if !(0..=131_072).contains(&len) {
+                return Err(DecodeError::TooLarge { limit: 131_072 });
+            }
+            let mut values = Vec::with_capacity(len as usize);
+            for _ in 0..len {
+                values.push(cursor.read_i64()?);
+            }
+            Ok(Nbt::LongArray(values))
+        }
+        _ => Err(DecodeError::InvalidTag(ty)),
+    }
+}
+
 /// One generated or loaded chunk column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChunkColumn {
     key: ChunkKey,
     sections: Vec<ChunkSection>,
     heightmaps: HeightmapSet,
+    block_entities: Vec<BlockEntity>,
 }
 
 impl ChunkColumn {
@@ -832,6 +1068,7 @@ impl ChunkColumn {
                 .map(|_| ChunkSection::new(default_biome))
                 .collect(),
             heightmaps: HeightmapSet::new(key.dimension),
+            block_entities: Vec::new(),
         }
     }
 
@@ -858,6 +1095,46 @@ impl ChunkColumn {
     /// Mutably borrows this column's heightmaps.
     pub fn heightmaps_mut(&mut self) -> &mut HeightmapSet {
         &mut self.heightmaps
+    }
+
+    /// Returns block entities attached to this column.
+    pub fn block_entities(&self) -> &[BlockEntity] {
+        &self.block_entities
+    }
+
+    /// Returns the block entity at the given chunk-local/absolute coordinate, if any.
+    pub fn block_entity_at(&self, x: u8, y: i16, z: u8) -> Option<&BlockEntity> {
+        self.block_entities
+            .iter()
+            .find(|entity| entity.x == x && entity.y == y && entity.z == z)
+    }
+
+    /// Inserts or replaces a block entity at its coordinates.
+    ///
+    /// Coordinates are validated against the column bounds. Replacing an entry at the
+    /// same coordinates is O(n) in the number of block entities in the column.
+    pub fn set_block_entity(&mut self, entity: BlockEntity) -> DecodeResult<()> {
+        let info = self.key.info();
+        if i32::from(entity.y) < info.min_y || i32::from(entity.y) > info.max_y() {
+            return Err(DecodeError::InvalidValue("block entity y"));
+        }
+        if let Some(existing) = self.block_entities.iter_mut().find(|existing| {
+            existing.x == entity.x && existing.y == entity.y && existing.z == entity.z
+        }) {
+            *existing = entity;
+        } else {
+            self.block_entities.push(entity);
+        }
+        Ok(())
+    }
+
+    /// Removes and returns the block entity at the given coordinate, if present.
+    pub fn remove_block_entity(&mut self, x: u8, y: i16, z: u8) -> Option<BlockEntity> {
+        let index = self
+            .block_entities
+            .iter()
+            .position(|entity| entity.x == x && entity.y == y && entity.z == z)?;
+        Some(self.block_entities.remove(index))
     }
 
     /// Returns the section index containing absolute y, if y is in range.
@@ -969,20 +1246,134 @@ impl ChunkColumn {
         Ok(out.into_inner())
     }
 
-    /// Builds the complete `map_chunk` (0x2e) body, including heightmaps.
+    /// Encodes block entities in 26.3 `map_chunk` order.
     ///
-    /// Block entities and light arrays remain empty placeholders for a later P0 item.
+    /// Unsupported block entity types are skipped with a warning and reported as
+    /// skipped entries in the returned count tuple `(encoded, skipped)`, so a bad
+    /// entry cannot corrupt the packet.
+    pub fn encode_block_entities(&self, out: &mut Writer) -> (usize, usize) {
+        let mut encoded = 0usize;
+        let mut skipped = 0usize;
+        // Write count after we know how many are encodable? No, varint-counted array;
+        // we must know count first. Build into temp buffer.
+        let mut body = Writer::new();
+        for entity in &self.block_entities {
+            if !is_supported_block_entity_type(entity.type_id) {
+                eprintln!(
+                    "warning: skipping unsupported block entity type {} at chunk ({}, {}) local ({}, {}, {})",
+                    entity.type_id, self.key.x, self.key.z, entity.x, entity.y, entity.z
+                );
+                skipped += 1;
+                continue;
+            }
+            let packed_xz = ((entity.x & 0x0f) << 4) | (entity.z & 0x0f);
+            body.write_u8(packed_xz);
+            body.write_u16(entity.y as u16);
+            body.write_varint(entity.type_id);
+            encode_optional_nbt(&mut body, entity.nbt.as_ref());
+            encoded += 1;
+        }
+        out.write_varint(encoded as i32);
+        out.write_bytes(body.as_slice());
+        (encoded, skipped)
+    }
+
+    /// Decodes block entities from a 26.3 `map_chunk` varint-counted array.
+    pub fn decode_block_entities(cursor: &mut Cursor<'_>) -> DecodeResult<Vec<BlockEntity>> {
+        let count = cursor.read_varint()?;
+        if count < 0 {
+            return Err(DecodeError::InvalidValue("block entity count"));
+        }
+        let mut entities = Vec::with_capacity(count.min(4096) as usize);
+        for _ in 0..count {
+            let packed_xz = cursor.read_u8()?;
+            let x = (packed_xz >> 4) & 0x0f;
+            let z = packed_xz & 0x0f;
+            let y = cursor.read_u16()? as i16;
+            let type_id = cursor.read_varint()?;
+            let nbt = decode_optional_nbt(cursor)?;
+            if type_id < 0 {
+                return Err(DecodeError::InvalidValue("block entity type"));
+            }
+            entities.push(BlockEntity {
+                x,
+                y,
+                z,
+                type_id,
+                nbt,
+            });
+        }
+        Ok(entities)
+    }
+
+    /// Builds the complete `map_chunk` (0x2e) body, including heightmaps and block entities.
+    ///
+    /// Light arrays remain empty placeholders for a later P0 item.
     pub fn encode_map_chunk_body(&self) -> DecodeResult<Vec<u8>> {
         let mut out = Writer::new();
         out.write_i32(self.key.x).write_i32(self.key.z);
         self.heightmaps.encode(&mut out)?;
         out.write_byte_array(&self.encode_chunk_data()?);
-        out.write_varint(0); // block entities
+        self.encode_block_entities(&mut out);
+        // Light masks are BitSets; zero longs means an empty mask.
         for _ in 0..4 {
-            out.write_byte_array(&[]); // empty light BitSets (zero longs)
+            out.write_varint(0); // empty light mask
         }
         out.write_varint(0).write_varint(0); // no light arrays
         Ok(out.into_inner())
+    }
+
+    /// Decodes a complete `map_chunk` (0x2e) body for `key`.
+    ///
+    /// This validates sections, heightmaps, block entity bounds, and trailing data.
+    /// Light data is consumed but not stored yet.
+    pub fn decode_map_chunk_body(key: ChunkKey, data: &[u8]) -> DecodeResult<Self> {
+        let mut cursor = Cursor::new(data);
+        let x = cursor.read_i32()?;
+        let z = cursor.read_i32()?;
+        if x != key.x || z != key.z {
+            return Err(DecodeError::InvalidValue("chunk coordinates"));
+        }
+        let heightmaps = HeightmapSet::decode(&mut cursor, key.dimension)?;
+        let chunk_data = cursor.read_byte_array()?;
+        let mut column = Self::decode_chunk_data(key, &chunk_data)?;
+        column.heightmaps = heightmaps;
+        let block_entities = Self::decode_block_entities(&mut cursor)?;
+        let info = key.info();
+        for entity in &block_entities {
+            if i32::from(entity.y) < info.min_y || i32::from(entity.y) > info.max_y() {
+                return Err(DecodeError::InvalidValue("block entity y"));
+            }
+        }
+        column.block_entities = block_entities;
+
+        // Light masks and arrays - consume to validate framing.
+        for _ in 0..4 {
+            let longs = cursor.read_varint()?;
+            if longs < 0 {
+                return Err(DecodeError::InvalidValue("light mask length"));
+            }
+            for _ in 0..longs {
+                cursor.read_i64()?;
+            }
+        }
+        for _ in 0..2 {
+            let arrays = cursor.read_varint()?;
+            if arrays < 0 {
+                return Err(DecodeError::InvalidValue("light array count"));
+            }
+            for _ in 0..arrays {
+                let len = cursor.read_varint()?;
+                if len < 0 {
+                    return Err(DecodeError::InvalidValue("light array length"));
+                }
+                cursor.read_bytes(len as usize)?;
+            }
+        }
+        if !cursor.is_empty() {
+            return Err(DecodeError::InvalidValue("trailing map_chunk data"));
+        }
+        Ok(column)
     }
 
     /// Builds a `chunk_biomes` (0x0d) body for biome-only deltas.
@@ -1412,5 +1803,160 @@ mod tests {
         assert!(column.block_at(0, 255, 0).is_ok());
         assert!(column.block_at(0, 256, 0).is_err());
         assert!(column.set_biome(4, 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn block_entity_packed_coordinates_and_nbt_roundtrip() {
+        let key = ChunkKey::new(Dimension::Overworld, 3, -2);
+        let mut column = ChunkColumn::new(key, 0);
+        let chest_type = block_entity_type_id("minecraft:chest").expect("chest type id");
+        let nbt = Nbt::Compound(vec![
+            ("Items".to_string(), Nbt::List(vec![])),
+            ("id".to_string(), Nbt::String("minecraft:chest".to_string())),
+        ]);
+        let entity = BlockEntity::new(5, 64, 12, chest_type, Some(nbt.clone())).unwrap();
+        column.set_block_entity(entity).unwrap();
+
+        let mut out = Writer::new();
+        let (encoded, skipped) = column.encode_block_entities(&mut out);
+        assert_eq!(encoded, 1);
+        assert_eq!(skipped, 0);
+        let bytes = out.into_inner();
+        let mut cursor = Cursor::new(&bytes);
+        assert_eq!(cursor.read_varint().unwrap(), 1);
+        let packed_xz = cursor.read_u8().unwrap();
+        assert_eq!(packed_xz >> 4, 5);
+        assert_eq!(packed_xz & 0x0f, 12);
+        assert_eq!(cursor.read_u16().unwrap() as i16, 64);
+        assert_eq!(cursor.read_varint().unwrap(), chest_type);
+        let decoded_nbt = decode_optional_nbt(&mut cursor).unwrap();
+        assert_eq!(decoded_nbt.as_ref(), Some(&nbt));
+        assert!(cursor.is_empty());
+
+        let mut cursor = Cursor::new(&bytes);
+        let decoded = ChunkColumn::decode_block_entities(&mut cursor).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0], column.block_entities()[0]);
+    }
+
+    #[test]
+    fn block_entity_empty_list_roundtrip() {
+        let key = ChunkKey::new(Dimension::Overworld, 0, 0);
+        let column = ChunkColumn::new(key, 0);
+        let mut out = Writer::new();
+        let (encoded, skipped) = column.encode_block_entities(&mut out);
+        assert_eq!((encoded, skipped), (0, 0));
+        assert_eq!(out.as_slice(), &[0]);
+        let decoded = ChunkColumn::decode_block_entities(&mut Cursor::new(out.as_slice())).unwrap();
+        assert!(decoded.is_empty());
+    }
+
+    #[test]
+    fn block_entity_unsupported_type_is_skipped_without_corrupting_packet() {
+        let key = ChunkKey::new(Dimension::Overworld, 1, 2);
+        let mut column = ChunkColumn::new(key, 0);
+        let chest_type = block_entity_type_id("minecraft:chest").unwrap();
+        column
+            .set_block_entity(BlockEntity::new(1, 70, 2, chest_type, None).unwrap())
+            .unwrap();
+        // 99999 is not in curated supported table; should be skipped on encode.
+        column
+            .set_block_entity(BlockEntity::new(3, 71, 4, 99_999, None).unwrap())
+            .unwrap();
+        let mut out = Writer::new();
+        let (encoded, skipped) = column.encode_block_entities(&mut out);
+        assert_eq!(encoded, 1);
+        assert_eq!(skipped, 1);
+        let decoded = ChunkColumn::decode_block_entities(&mut Cursor::new(out.as_slice())).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].type_id(), chest_type);
+    }
+
+    #[test]
+    fn block_entity_bounds_and_malformed_data_are_rejected() {
+        let key = ChunkKey::new(Dimension::Overworld, 0, 0);
+        let mut column = ChunkColumn::new(key, 0);
+        let chest_type = block_entity_type_id("minecraft:chest").unwrap();
+        assert!(BlockEntity::new(16, 0, 0, chest_type, None).is_err());
+        assert!(BlockEntity::new(0, 0, 16, chest_type, None).is_err());
+        assert!(BlockEntity::new(0, 0, 0, -1, None).is_err());
+        assert!(column
+            .set_block_entity(BlockEntity::new(0, 320, 0, chest_type, None).unwrap())
+            .is_err());
+        assert!(column
+            .set_block_entity(BlockEntity::new(0, -65, 0, chest_type, None).unwrap())
+            .is_err());
+
+        // malformed: count says 1 but payload truncated
+        let malformed = [1u8];
+        assert!(ChunkColumn::decode_block_entities(&mut Cursor::new(&malformed)).is_err());
+        // malformed: negative count
+        let mut neg = Writer::new();
+        neg.write_varint(-1);
+        assert!(ChunkColumn::decode_block_entities(&mut Cursor::new(neg.as_slice())).is_err());
+        // malformed: bad nbt tag
+        let mut bad_nbt = Writer::new();
+        bad_nbt.write_varint(1);
+        bad_nbt.write_u8(0x11); // x=1,z=1
+        bad_nbt.write_u16(64);
+        bad_nbt.write_varint(chest_type);
+        bad_nbt.write_u8(255); // invalid tag
+        assert!(ChunkColumn::decode_block_entities(&mut Cursor::new(bad_nbt.as_slice())).is_err());
+    }
+
+    #[test]
+    fn map_chunk_body_roundtrips_block_entities_and_preserves_light_masks() {
+        let key = ChunkKey::new(Dimension::Overworld, 7, -3);
+        let mut column = ChunkColumn::new(key, biome_id("minecraft:plains").unwrap());
+        column.set_block(1, 64, 2, BlockState::STONE).unwrap();
+        let chest_type = block_entity_type_id("minecraft:chest").unwrap();
+        let nbt = Nbt::Compound(vec![(
+            "CustomName".to_string(),
+            Nbt::String("test".to_string()),
+        )]);
+        column
+            .set_block_entity(BlockEntity::new(1, 64, 2, chest_type, Some(nbt)).unwrap())
+            .unwrap();
+
+        let body = column.encode_map_chunk_body().unwrap();
+        let decoded = ChunkColumn::decode_map_chunk_body(key, &body).unwrap();
+        assert_eq!(decoded.block_entities().len(), 1);
+        assert_eq!(decoded.block_entities()[0].x(), 1);
+        assert_eq!(decoded.block_entities()[0].y(), 64);
+        assert_eq!(decoded.block_entities()[0].z(), 2);
+        assert_eq!(decoded.block_entities()[0].type_id(), chest_type);
+        assert_eq!(decoded.block_at(1, 64, 2).unwrap(), BlockState::STONE);
+
+        // Verify light masks are still BitSets (4 empty masks = 4 varints of 0)
+        // by checking the tail of the encoded body.
+        let mut cursor = Cursor::new(&body);
+        cursor.read_i32().unwrap();
+        cursor.read_i32().unwrap();
+        // heightmaps
+        let hm_count = cursor.read_varint().unwrap();
+        for _ in 0..hm_count {
+            cursor.read_varint().unwrap(); // type
+            let longs = cursor.read_varint().unwrap();
+            for _ in 0..longs {
+                cursor.read_i64().unwrap();
+            }
+        }
+        let _chunk_data = cursor.read_byte_array().unwrap();
+        let be_count = cursor.read_varint().unwrap();
+        assert_eq!(be_count, 1);
+        // skip block entity payload
+        cursor.read_u8().unwrap();
+        cursor.read_u16().unwrap();
+        cursor.read_varint().unwrap();
+        let _ = decode_optional_nbt(&mut cursor).unwrap();
+        // 4 light masks as BitSets: varint 0 each
+        assert_eq!(cursor.read_varint().unwrap(), 0);
+        assert_eq!(cursor.read_varint().unwrap(), 0);
+        assert_eq!(cursor.read_varint().unwrap(), 0);
+        assert_eq!(cursor.read_varint().unwrap(), 0);
+        // no light arrays
+        assert_eq!(cursor.read_varint().unwrap(), 0);
+        assert_eq!(cursor.read_varint().unwrap(), 0);
+        assert!(cursor.is_empty());
     }
 }
