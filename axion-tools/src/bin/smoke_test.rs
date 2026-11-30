@@ -558,9 +558,10 @@ fn validate_map_chunk(body: &[u8]) -> Result<(), String> {
             format!("expected heightmap mapper {expected}, got {mapper}"),
         )?;
         let longs = wire(cursor.read_varint())?;
+        // 256 columns at 9 bits each; 1.21.5+ packs 7 per long with padding.
         ensure(
-            longs == 36,
-            format!("expected 36 heightmap longs, got {longs}"),
+            longs == 37,
+            format!("expected 37 heightmap longs, got {longs}"),
         )?;
         for _ in 0..longs {
             wire(cursor.read_i64())?;

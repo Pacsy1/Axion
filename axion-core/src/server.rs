@@ -726,8 +726,19 @@ fn handle_client(
                 if connection.state() == ClientState::Play {
                     joined = true;
                 }
+                watchdog.client_beat(connection.id, ClientTaskPhase::Writing);
+                if let Err(error) = connection.flush_outbound() {
+                    shared.log(1, &format!("{}: write failed: {error}", connection.addr));
+                    break;
+                }
             }
-            Ok(ReadOutcome::Timeout) => continue,
+            Ok(ReadOutcome::Timeout) => {
+                if let Err(error) = connection.flush_outbound() {
+                    shared.log(1, &format!("{}: write failed: {error}", connection.addr));
+                    break;
+                }
+                continue;
+            }
             Ok(ReadOutcome::Closed) => break,
             Err(error) => {
                 shared.log(0, &format!("{}: packet error: {error}", connection.addr));
@@ -1054,6 +1065,11 @@ fn finish_login(
             packets::login::COMPRESS,
             packets::login_compress(threshold),
         );
+        // Set Compression must reach the client before the threshold changes,
+        // otherwise later queued frames are compressed too early.
+        connection
+            .flush_outbound()
+            .map_err(|error| format!("could not send Set Compression: {error}"))?;
     }
     connection.enable_compression(threshold);
     let profile = connection
@@ -1586,6 +1602,9 @@ fn disconnect(connection: &Connection, shared: &SharedState, reason: &str) {
     } else {
         shared.send(connection, id, body);
     }
+    // The disconnect frame is queued like any other packet; flush it before
+    // closing so the client receives the reason instead of a bare reset.
+    let _ = connection.flush_outbound();
     remove_player_entity(shared, connection);
     connection.close();
 }
@@ -1933,6 +1952,7 @@ mod tests {
         connection.set_state(ClientState::Play);
 
         resync_player(&shared, &connection);
+        connection.flush_outbound().unwrap();
 
         let mut decoder = FrameDecoder::new(MAX_FRAME_LEN);
         let mut buffer = [0u8; 512];
@@ -1981,6 +2001,7 @@ mod tests {
         shared.add_player(Arc::clone(&player_b));
 
         broadcast_player_remove(&shared, &[2; 16], Some(player_b.id));
+        player_a.flush_outbound().unwrap();
 
         let mut decoder = FrameDecoder::new(MAX_FRAME_LEN);
         let mut buffer = [0u8; 512];
@@ -2305,6 +2326,7 @@ mod tests {
             &chat.into_inner(),
         )
         .unwrap();
+        connection.flush_outbound().unwrap();
 
         let mut decoder = FrameDecoder::new(MAX_FRAME_LEN);
         let mut buffer = [0u8; 2048];

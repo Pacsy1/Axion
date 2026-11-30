@@ -397,27 +397,33 @@ fn bits_for_entries(entries: usize) -> u8 {
     bits_needed(entries).min(8)
 }
 
+/// Number of entries that fit in one 64-bit long without splitting an entry.
+///
+/// Minecraft 1.21.5+ pads each long instead of allowing entries to span
+/// long boundaries, so this rounding is significant and cannot be replaced
+/// with `ceil(entries * bits / 64)`.
+fn entries_per_long(bits: u8) -> usize {
+    64 / usize::from(bits)
+}
+
 fn long_count(entries: usize, bits: u8) -> usize {
-    (entries * bits as usize + 63) / 64
+    if bits == 0 {
+        return 0;
+    }
+    let per_long = entries_per_long(bits);
+    (entries + per_long - 1) / per_long
 }
 
 fn pack_values(values: &[u32], bits: u8) -> Vec<i64> {
     debug_assert!(bits > 0 && bits <= DIRECT_PALETTE_BITS);
-    let mask = (1u128 << bits) - 1;
-    let mut data = Vec::with_capacity(long_count(values.len(), bits));
-    let mut acc = 0u128;
-    let mut used = 0u32;
-    for &value in values {
-        acc |= (u128::from(value) & mask) << used;
-        used += u32::from(bits);
-        while used >= 64 {
-            data.push((acc as u64) as i64);
-            acc >>= 64;
-            used -= 64;
-        }
-    }
-    if used > 0 {
-        data.push((acc as u64) as i64);
+    let per_long = entries_per_long(bits);
+    let mask = (1u64 << bits) - 1;
+    let mut data = vec![0i64; long_count(values.len(), bits)];
+    for (index, &value) in values.iter().enumerate() {
+        let bit = (index % per_long) * usize::from(bits);
+        let slot = &mut data[index / per_long];
+        let packed = (*slot as u64 & !(mask << bit)) | ((u64::from(value) & mask) << bit);
+        *slot = packed as i64;
     }
     data
 }
@@ -429,23 +435,13 @@ fn unpack_values(data: &[i64], bits: u8, len: usize) -> DecodeResult<Vec<u32>> {
     if data.len() != long_count(len, bits) {
         return Err(DecodeError::InvalidValue("palette data length"));
     }
-    let mask = (1u128 << bits) - 1;
+    let per_long = entries_per_long(bits);
+    let mask = (1u64 << bits) - 1;
     let mut values = Vec::with_capacity(len);
-    let mut acc = 0u128;
-    let mut available = 0u32;
-    let mut next = 0usize;
-    for _ in 0..len {
-        while available < u32::from(bits) {
-            let long = *data
-                .get(next)
-                .ok_or(DecodeError::InvalidValue("palette data length"))?;
-            acc |= u128::from(long as u64) << available;
-            available += 64;
-            next += 1;
-        }
-        values.push((acc & mask) as u32);
-        acc >>= bits;
-        available -= u32::from(bits);
+    for index in 0..len {
+        let long = data[index / per_long] as u64;
+        let bit = (index % per_long) * usize::from(bits);
+        values.push(((long >> bit) & mask) as u32);
     }
     Ok(values)
 }
@@ -478,7 +474,8 @@ fn encode_container(out: &mut Writer, values: &[i32], kind: ContainerKind) -> De
                 out.write_varint(i32::from(DIRECT_PALETTE_BITS));
                 let raw: Vec<u32> = values.iter().map(|&value| value as u32).collect();
                 let data = pack_values(&raw, DIRECT_PALETTE_BITS);
-                out.write_varint(data.len() as i32);
+                // 1.21.5+ derives the data-array length from bits and entry
+                // count; adding a length prefix shifts every later field.
                 for long in data {
                     out.write_i64(long);
                 }
@@ -494,7 +491,6 @@ fn encode_container(out: &mut Writer, values: &[i32], kind: ContainerKind) -> De
         out.write_varint(entry);
     }
     let data = pack_values(&indices, bits);
-    out.write_varint(data.len() as i32);
     for long in data {
         out.write_i64(long);
     }
@@ -538,11 +534,9 @@ fn decode_container(
         Vec::new()
     };
 
-    let longs = cursor.read_varint()?;
-    if longs < 0 || longs as usize != long_count(len, bits) {
-        return Err(DecodeError::InvalidValue("palette data length"));
-    }
-    let mut data = Vec::with_capacity(longs as usize);
+    // The data-array length is computed, not transmitted, since 1.21.5.
+    let longs = long_count(len, bits);
+    let mut data = Vec::with_capacity(longs);
     for _ in 0..longs {
         data.push(cursor.read_i64()?);
     }
@@ -1113,8 +1107,50 @@ mod tests {
         assert_eq!(bits_for_entries(5), 3);
         assert_eq!(bits_for_entries(17), 5);
         assert_eq!(bits_for_entries(MAX_INLINE_PALETTE), 8);
+        assert_eq!(entries_per_long(1), 64);
+        assert_eq!(entries_per_long(9), 7);
         assert_eq!(long_count(4096, 1), 64);
-        assert_eq!(long_count(BLOCKS_PER_SECTION, DIRECT_PALETTE_BITS), 960);
+        // 9-bit values cannot cross longs: 7 per long, not 36*64/9 flushes.
+        assert_eq!(long_count(HEIGHTMAP_COLUMNS, 9), 37);
+        assert_eq!(long_count(BLOCKS_PER_SECTION, DIRECT_PALETTE_BITS), 1024);
+    }
+
+    #[test]
+    fn packed_values_pad_each_long_without_crossing() {
+        let values: Vec<u32> = (0..9).collect();
+        let data = pack_values(&values, 9);
+        assert_eq!(data.len(), 2);
+        for (index, &value) in values.iter().take(7).enumerate() {
+            assert_eq!((data[0] as u64 >> (index * 9)) & 0x1ff, u64::from(value));
+        }
+        assert_eq!(data[0] as u64 >> 63, 0, "padding bits must stay clear");
+        assert_eq!(data[1] as u64 & 0x1ff, 7);
+        assert_eq!((data[1] as u64 >> 9) & 0x1ff, 8);
+        assert_eq!(unpack_values(&data, 9, values.len()).unwrap(), values);
+
+        let full = pack_values(&vec![0; HEIGHTMAP_COLUMNS], 9);
+        assert_eq!(full.len(), 37);
+    }
+
+    #[test]
+    fn indirect_container_omits_the_data_array_length() {
+        let values = [0, 1, 0, 1];
+        let mut writer = Writer::new();
+        encode_container(&mut writer, &values, ContainerKind::Block).unwrap();
+        let encoded = writer.into_inner();
+        assert_eq!(encoded.len(), 1 + 1 + values.len() / 2 + 8);
+        assert_eq!(encoded[0], 1); // bits per entry
+        assert_eq!(encoded[1], 2); // palette length
+        assert_eq!(&encoded[2..4], &[0, 1]);
+        assert_eq!(
+            decode_container(
+                &mut Cursor::new(&encoded),
+                values.len(),
+                ContainerKind::Block
+            )
+            .unwrap(),
+            values.to_vec()
+        );
     }
 
     #[test]
@@ -1128,13 +1164,12 @@ mod tests {
         );
 
         let mut writer = Writer::new();
-        writer
-            .write_varint(i32::from(DIRECT_PALETTE_BITS))
-            .write_varint(data.len() as i32);
+        writer.write_varint(i32::from(DIRECT_PALETTE_BITS));
         for &long in &data {
             writer.write_i64(long);
         }
         let encoded = writer.into_inner();
+        assert_eq!(encoded.len(), 1 + data.len() * 8);
         let decoded = decode_container(
             &mut Cursor::new(&encoded),
             values.len(),
@@ -1146,9 +1181,7 @@ mod tests {
         let bad = [0, 12]; // id 12 is absent from the curated table
         let bad_data = pack_values(&[bad[0] as u32, bad[1] as u32], DIRECT_PALETTE_BITS);
         let mut bad_writer = Writer::new();
-        bad_writer
-            .write_varint(i32::from(DIRECT_PALETTE_BITS))
-            .write_varint(bad_data.len() as i32);
+        bad_writer.write_varint(i32::from(DIRECT_PALETTE_BITS));
         for &long in &bad_data {
             bad_writer.write_i64(long);
         }
@@ -1287,8 +1320,9 @@ mod tests {
         let bits = bits_needed(385);
         assert_eq!(bits, 9);
         // One entry-count byte, then two entries of mapper varint, long-array
-        // length varint and 36 big-endian i64 values. No column-count field.
-        assert_eq!(encoded.len(), 1 + 2 * (1 + 1 + 36 * 8));
+        // length varint and 37 big-endian i64 values (7 entries per long).
+        // No column-count field.
+        assert_eq!(encoded.len(), 1 + 2 * (1 + 1 + 37 * 8));
 
         let mut cursor = Cursor::new(&encoded);
         let decoded = HeightmapSet::decode(&mut cursor, Dimension::Overworld).unwrap();
@@ -1296,7 +1330,7 @@ mod tests {
         assert_eq!(decoded, *column.heightmaps());
         assert_eq!(decoded.motion_blocking()[2 * 16 + 1], 62);
         let body = column.encode_map_chunk_body().unwrap();
-        assert!(body.starts_with(&[0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 36]));
+        assert!(body.starts_with(&[0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 37]));
     }
 
     #[test]
@@ -1321,16 +1355,20 @@ mod tests {
         assert!(decode_container(&mut cursor, 2, ContainerKind::Block).is_ok());
         assert!(cursor.is_empty());
 
+        let bad_index = [
+            2, 2, 1, 2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff,
+        ];
         let cases: [&[u8]; 9] = [
-            &[16],                  // bits above direct limit
-            &[9, 1, 1],             // direct bits with a palette
-            &[1, 0],                // empty palette
-            &[1, 129, 2],           // oversized palette (257)
-            &[1, 2, 1, 2, 0],       // zero longs
-            &[1, 2, 1, 2, 1, 0, 0], // wrong long count
-            &[1, 1, 12, 1, 0, 0],   // unknown block state id in palette
-            &[1, 1, 1, 1, 0, 0],    // palette index 1 outside one-entry palette
-            &[1, 1, 1, 0],          // truncated data array
+            &[16],                                                      // bits above direct limit
+            &[15, 1, 1],          // direct data array is truncated
+            &[1, 0],              // empty palette
+            &[1, 129, 2],         // oversized palette (257)
+            &[1, 2, 1, 2, 0],     // truncated data array
+            &bad_index,           // palette index outside palette
+            &[1, 1, 12, 1, 0, 0], // unknown block state id in palette
+            &[1, 1, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // bad index
+            &[1, 1, 1, 0],        // truncated data array
         ];
         for case in cases {
             assert!(

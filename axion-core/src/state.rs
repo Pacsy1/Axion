@@ -1,5 +1,6 @@
 //! Shared server state and per-connection wire I/O.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -375,6 +376,55 @@ pub enum ReadOutcome {
     Closed,
 }
 
+/// Maximum bytes queued for one client before it is disconnected.
+pub const MAX_OUTBOUND_QUEUE_BYTES: usize = MAX_FRAME_LEN;
+
+/// One serialized, already compressed/encrypted outbound frame.
+#[derive(Debug)]
+struct OutboundFrame {
+    bytes: std::sync::Arc<Vec<u8>>,
+    offset: usize,
+}
+
+/// Bounded FIFO of outbound frames for one connection.
+///
+/// Producers append complete frames and never touch the socket, so a slow
+/// reader cannot block the tick loop or another client. The owning client
+/// task drains the queue with `Connection::flush_outbound`.
+#[derive(Debug, Default)]
+struct WriteQueue {
+    frames: VecDeque<OutboundFrame>,
+    queued_bytes: usize,
+}
+
+impl WriteQueue {
+    fn push(&mut self, frame: Vec<u8>) -> io::Result<()> {
+        let len = frame.len();
+        if len == 0 {
+            return Ok(());
+        }
+        if len > MAX_OUTBOUND_QUEUE_BYTES
+            || self.queued_bytes.saturating_add(len) > MAX_OUTBOUND_QUEUE_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "outbound queue is full",
+            ));
+        }
+        self.queued_bytes += len;
+        self.frames.push_back(OutboundFrame {
+            bytes: std::sync::Arc::new(frame),
+            offset: 0,
+        });
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.queued_bytes = 0;
+    }
+}
+
 /// One TCP client connection.
 pub struct Connection {
     /// Stable connection handle used by the plugin API.
@@ -399,6 +449,7 @@ pub struct Connection {
     view_position: RwLock<(i32, i32)>,
     position: RwLock<(f64, f64, f64, f32, f32)>,
     settings: RwLock<Option<ClientSettings>>,
+    write_queue: Mutex<WriteQueue>,
 }
 
 impl Connection {
@@ -426,6 +477,7 @@ impl Connection {
             view_position: RwLock::new((i32::MAX, i32::MAX)),
             position: RwLock::new((0.5, 64.0, 0.5, 0.0, 0.0)),
             settings: RwLock::new(None),
+            write_queue: Mutex::new(WriteQueue::default()),
         })
     }
 
@@ -717,14 +769,98 @@ impl Connection {
                     .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
             }
         }
-        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        stream.write_all(&frame)?;
-        stream.flush()
+        let pushed = self
+            .write_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(frame);
+        if let Err(error) = pushed {
+            // A producer must never block on a slow reader. Overflow is a
+            // protocol-level backpressure signal: disconnect that client.
+            self.close();
+            return Err(error);
+        }
+        Ok(())
     }
 
-    /// Closes the underlying socket.
+    /// Writes queued frames from the owning client task.
+    ///
+    /// Returns early on `WouldBlock`/`TimedOut`; the caller retries on its
+    /// next loop iteration. Other threads may keep enqueueing while this runs.
+    pub fn flush_outbound(&self) -> io::Result<()> {
+        if self.is_closed() {
+            return Ok(());
+        }
+        for _ in 0..256 {
+            let (bytes, offset) = {
+                let queue = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
+                match queue.frames.front() {
+                    Some(frame) => (frame.bytes.clone(), frame.offset),
+                    None => return Ok(()),
+                }
+            };
+            if offset >= bytes.len() {
+                let mut queue = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(frame) = queue.frames.pop_front() {
+                    queue.queued_bytes = queue.queued_bytes.saturating_sub(frame.bytes.len());
+                }
+                continue;
+            }
+            let written = {
+                let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+                stream.write(&bytes[offset..])
+            };
+            match written {
+                Ok(0) => {
+                    self.close();
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "client socket accepted no bytes",
+                    ));
+                }
+                Ok(count) => {
+                    let mut queue = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(frame) = queue.frames.front_mut() {
+                        frame.offset += count;
+                        let frame_len = frame.bytes.len();
+                        if frame.offset >= frame_len {
+                            queue.queued_bytes = queue.queued_bytes.saturating_sub(frame_len);
+                            queue.frames.pop_front();
+                        }
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.close();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of bytes currently waiting for the client task to write.
+    pub fn queued_outbound_bytes(&self) -> usize {
+        self.write_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued_bytes
+    }
+
+    /// Closes the underlying socket and discards queued frames.
     pub fn close(&self) {
         self.mark_closed();
+        self.write_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
@@ -1589,9 +1725,18 @@ mod tests {
     use super::*;
     use axion_api::EventPayload;
     use std::fs;
+    use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = TcpStream::connect(address).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        (socket, peer)
+    }
 
     fn lifecycle_at(state: LifecycleState) -> Lifecycle {
         let lifecycle = Lifecycle::new();
@@ -1896,5 +2041,137 @@ mod tests {
         assert!(shared.poll_config_reload().is_none());
         drop(shared);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn write_queue_rejects_frames_beyond_its_budget() {
+        let mut queue = WriteQueue::default();
+        queue
+            .push(vec![0xab; MAX_OUTBOUND_QUEUE_BYTES])
+            .expect("one full-budget frame fits");
+        assert_eq!(queue.queued_bytes, MAX_OUTBOUND_QUEUE_BYTES);
+        assert_eq!(queue.frames.len(), 1);
+
+        let error = queue.push(vec![1]).expect_err("queue is full");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(queue.frames.len(), 1);
+        assert_eq!(queue.queued_bytes, MAX_OUTBOUND_QUEUE_BYTES);
+
+        queue.clear();
+        assert!(queue.frames.is_empty());
+        assert_eq!(queue.queued_bytes, 0);
+    }
+
+    #[test]
+    fn flush_outbound_writes_queued_frames_in_order() {
+        let (socket, mut peer) = tcp_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let connection = Connection::new(socket, "127.0.0.1:41".parse().unwrap(), 41).unwrap();
+
+        connection.write_frame(0x01, b"first").unwrap();
+        connection.write_frame(0x02, b"second").unwrap();
+        assert!(connection.queued_outbound_bytes() > 0);
+        connection.flush_outbound().unwrap();
+        assert_eq!(connection.queued_outbound_bytes(), 0);
+
+        let mut decoder = axion_protocol::FrameDecoder::new(MAX_FRAME_LEN);
+        let mut buffer = [0u8; 128];
+        let mut bodies = Vec::new();
+        while bodies.len() < 2 {
+            if let Some((id, body)) = decoder.next_frame().unwrap() {
+                bodies.push((id, body));
+                continue;
+            }
+            let count = peer.read(&mut buffer).unwrap();
+            assert!(count > 0, "peer received no frames");
+            decoder.push(&buffer[..count]);
+        }
+        assert_eq!(bodies[0], (0x01, b"first".to_vec()));
+        assert_eq!(bodies[1], (0x02, b"second".to_vec()));
+    }
+
+    #[test]
+    fn flush_outbound_resumes_a_partially_written_frame() {
+        let (socket, mut peer) = tcp_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut server_writer = socket.try_clone().unwrap();
+        let connection = Connection::new(socket, "127.0.0.1:42".parse().unwrap(), 42).unwrap();
+        connection.write_frame(0x03, b"partial").unwrap();
+
+        // Simulate an earlier short write: the first two bytes already
+        // reached the peer, so only the remainder should be written now.
+        {
+            let mut queue = connection
+                .write_queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let frame = queue.frames.front().unwrap();
+            server_writer.write_all(&frame.bytes[..2]).unwrap();
+            queue.frames.front_mut().unwrap().offset = 2;
+        }
+        connection.flush_outbound().unwrap();
+
+        let mut decoder = axion_protocol::FrameDecoder::new(MAX_FRAME_LEN);
+        let mut buffer = [0u8; 128];
+        let frame = loop {
+            if let Some(frame) = decoder.next_frame().unwrap() {
+                break frame;
+            }
+            let count = peer.read(&mut buffer).unwrap();
+            decoder.push(&buffer[..count]);
+        };
+        assert_eq!(frame.0, 0x03);
+        assert_eq!(frame.1, b"partial".to_vec());
+        assert_eq!(connection.queued_outbound_bytes(), 0);
+    }
+
+    #[test]
+    fn producer_thread_enqueues_and_owner_flushes_to_the_peer() {
+        let (socket, mut peer) = tcp_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let connection = Connection::new(socket, "127.0.0.1:44".parse().unwrap(), 44).unwrap();
+        let enqueued = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                connection.write_frame(0x05, b"from-producer").unwrap();
+                enqueued.store(true, Ordering::Release);
+            });
+            while !enqueued.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            connection.flush_outbound().unwrap();
+            producer.join().unwrap();
+
+            let mut decoder = axion_protocol::FrameDecoder::new(MAX_FRAME_LEN);
+            let mut buffer = [0u8; 128];
+            let frame = loop {
+                if let Some(frame) = decoder.next_frame().unwrap() {
+                    break frame;
+                }
+                let count = peer.read(&mut buffer).unwrap();
+                assert!(count > 0, "peer received no frames");
+                decoder.push(&buffer[..count]);
+            };
+            assert_eq!(frame, (0x05, b"from-producer".to_vec()));
+        });
+        assert_eq!(connection.queued_outbound_bytes(), 0);
+    }
+
+    #[test]
+    fn outbound_overflow_closes_and_drops_the_queue() {
+        let (socket, _peer) = tcp_pair();
+        let connection = Connection::new(socket, "127.0.0.1:43".parse().unwrap(), 43).unwrap();
+        let mut rejected = None;
+        for _ in 0..4096 {
+            if let Err(error) = connection.write_frame(0x04, &vec![0; 1024]) {
+                rejected = Some(error);
+                break;
+            }
+        }
+        let error = rejected.expect("bounded queue must eventually reject a frame");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(connection.is_closed());
+        assert_eq!(connection.queued_outbound_bytes(), 0);
     }
 }
