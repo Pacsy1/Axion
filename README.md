@@ -78,6 +78,9 @@ The `axion` binary uses `ServerConfig::load`, which warns on unknown keys and in
 | `encryption` | bool | `false` | AES-128-CFB8; forced on by online mode |
 | `compression-threshold` | `i32` | `256` | Strict range `-1..=1048576`; `-1` disables compression |
 | `spawn-chunk-radius` | `i32` | `2` | Strict range `0..=8` |
+| `max-connections-per-ip` | `usize` | `8` | Strict range `1..=1000`; simultaneous connections |
+| `connection-rate-window-seconds` | `u64` | `1` | Strict range `1..=3600`; raw accept throttle window |
+| `connection-rate-per-ip` | `usize` | `32` | Strict range `1..=1000`; raw accepts per IP per window |
 
 ### CLI and console commands
 

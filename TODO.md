@@ -53,9 +53,9 @@ MVP acceptance criteria: server starts, accepts clients, ticks at 20 TPS, and st
 - [x] Watchdog for stalled ticks and stuck client tasks. `tick-watchdog-ms` (default 1000, `0` disables) drives a dedicated `axion-watchdog` thread that samples the tick heartbeat's phase and reports stalls in logs, health and Prometheus metrics; per-client task heartbeats detect tasks blocked in plugin callbacks or socket writes.
 - [x] Clean shutdown of client tasks and plugin callbacks. `shutdown()` closes every client socket, reaps finished task handles during the run loop, then joins all client threads within a five-second window and warns about stragglers; plugin tasks/subscriptions are cleared by `PluginManager::shutdown()` and callbacks run synchronously on the joining threads.
 - [x] Backpressure and per-client write queues. Each `Connection` owns a bounded byte budget FIFO; producers only enqueue and the client task drains it with non-blocking writes. Queue overflow closes that connection and drops its frames, so a slow client cannot block the tick loop or other clients. Unit tests cover FIFO order, partial-write resume, overflow and queue clearing.
-- [ ] Connection rate limiting and accept-loop fairness. Criteria: burst floods are rejected without starving normal accepts.
+- [x] Connection rate limiting and accept-loop fairness. `connection-rate-window-seconds` (default `1`) and `connection-rate-per-ip` (default `32`) drive a short-window accept throttle separate from login backoff. The accept loop handles at most 64 sockets per pass, rejects bursts before spawning client tasks, and keeps a separate per-IP bucket so a flooded address cannot starve normal accepts. Tests cover burst rejection, fairness across IPv4/IPv6 loopback addresses, simultaneous-limit interaction and bounded warning logs.
 - [x] Stable thread names for spawned runtime threads: `axion-main`, `axion-stdin`, `axion-console`, `axion-signals` and `axion-client-<id>`. Dedicated pools are still a follow-up.
-- [ ] Deterministic tick timing and tick lag warnings. Criteria: tick backlog is reported and caught up without drift.
+- [x] Deterministic tick timing and tick lag warnings. The run loop now follows a fixed 20 TPS deadline schedule with bounded catch-up (four ticks per pass), backlog warnings suppressed to one per interval, and resynchronisation after a long stall. Tests prove phase preservation without drift, bounded catch-up, warning content and warning suppression.
 
 ---
 
@@ -372,8 +372,7 @@ ABI guardrail: `AXION_ABI_VERSION == 1` is frozen (struct sizes/offsets pinned i
 - [ ] **P0 · Command registration API for plugins.** Bridge §9's dispatcher without giving plugins raw console access.
   - Acceptance: `PluginContext::commands()` (Rust) and `get_api("axion.commands.v1")` (C) register `(namespace, name, permission_node, handler)`; handlers receive source (`Player(handle)`/`Console`), parsed args, and raw input, and return a typed result/status; duplicate or unnamespaced built-in names are rejected; all registrations are removed on `on_disable`; §9 checks permissions before invoking handlers; example plugin registers `/helloplugin` and passes a smoke test from both console and chat.
   - ABI: v1-safe via `get_api` with borrowed strings/handles. New command/suggestion C events may be added as new ids + new `#[repr(C)]` structs; changing `AxionEventContext` would be **ABI v2**.
-- [ ] **P0 · Event catalogue documentation.** Make the frozen contract reviewable by plugin authors.
-  - Acceptance: table lists every `EVENT_*` id and `PK_*` kind from `axion-api/src/lib.rs`, each `#[repr(C)]` payload, field-id matrix matching `field_allowed`, cancellation semantics (join rejects, chat suppresses, last field write wins), priority/registration order, and thread affinity implied by `AXION_CAP_MULTI_THREAD_DISPATCH`; ids are documented as append-only (retired ids are reserved, never reused); a Rust test/check in CI flags any public event/packet constant missing from the table.
+- [x] **P0 · Event catalogue documentation.** `EVENT_CATALOGUE.md` lists every `EVENT_*` id and `PK_*` kind, each `#[repr(C)]` payload, the field-id matrix, cancellation semantics, priority/registration order, append-only id rules and dispatch affinity; `axion-api/tests/event_catalogue.rs` flags any public event/packet constant missing from the table or any duplicate numeric id.
 - [ ] **P0 · Rustdoc API reference.** Generate the Rust plugin and embedding API reference from Rustdoc comments, not from a parallel hand-written document.
   - Acceptance: `cargo doc --no-deps --workspace` succeeds with no broken intra-doc links; every public type/function in `axion-api`, `axion-core`, and `axion-protocol` has a `///` comment; key plugin usage examples are doc tests; `PLUGINS.md` links to the generated Rustdoc output instead of duplicating signatures.
 
@@ -578,12 +577,9 @@ Policy: Rust and low-level C only. Docs must not present Python or other interpr
 - [x] Config reference. README has a table of every `ServerConfig` key with defaults, types and strict ranges, including `bind`/`address`, `data-root`, `config-version`, and the note that online mode forces encryption. It also states that the binary's loader warns instead of rejecting invalid values.
 - [x] Command reference. README documents `axion --help`, `--version`, `-c`/`--config <PATH>`, positional config path, and console `stop`/`tps`.
 - [x] Plugin author guide with ABI rules. PLUGINS covers frozen C ABI v1, Linux `cdylib`/`dlopen`, no Rust types across the ABI boundary, event priority/cancellation, host-table handle ownership and status codes.
-- [ ] Troubleshooting guide.
-  - Accept: covers missing system libraries, bind failures, malformed frames, compression threshold mismatch, failed Mojang verification, and plugin load errors.
-- [ ] Security policy.
-  - Accept: states supported versions and reporting channel, and summarizes the 1024-bit RSA handshake, AES-128-CFB8 session ciphers, SHA-1 server hash, and that online mode contacts Mojang.
-- [ ] Release notes template.
-  - Accept: sections for protocol version, security/auth changes, config changes, breaking ABI changes, and system library requirements.
+- [x] Troubleshooting guide. `TROUBLESHOOTING.md` covers missing system libraries, bind failures and exit code 3, frame/VarInt errors, compression mismatch, Mojang verification and `retry_after_message`, and plugin load errors.
+- [x] Security policy. `SECURITY.md` states the supported 26.3/protocol 777 target and reporting channel, and summarizes the RSA handshake, AES-128-CFB8 session ciphers, SHA-1 server hash, and Mojang contact in online mode.
+- [x] Release notes template. `RELEASE_NOTES_TEMPLATE.md` has sections for protocol version, security/auth changes, config changes, breaking ABI changes, system library requirements and the validation checklist.
 - [ ] Example configs for offline, online, and dev modes.
   - Accept: offline uses `online-mode = false`; online uses `online-mode = true` and notes encryption is forced; dev uses `compression-threshold = -1`. Examples use only Rust/C tooling commands.
 
