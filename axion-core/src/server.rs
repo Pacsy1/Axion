@@ -1464,59 +1464,6 @@ fn restored_player(shared: &SharedState, connection: &Connection) -> Option<Play
     }
 }
 
-/// Builds the play `update_light` body with protocol 777 BitSets.
-///
-/// Light masks are length-prefixed arrays of `i64` words, not byte arrays. The
-/// old protocol-crate helper writes byte arrays, so play-state clients would
-/// desynchronise on the first chunk update.
-fn update_light_body(cx: i32, cz: i32, sections: usize) -> Vec<u8> {
-    let bits = sections.saturating_add(2);
-    let words = bits.div_ceil(64).max(1);
-    let mut sky_mask = vec![0u64; words];
-    let mut block_mask = vec![0u64; words];
-    let mut empty_sky = vec![0u64; words];
-    let mut empty_block = vec![0u64; words];
-
-    fn set(mask: &mut [u64], bit: usize) {
-        if let Some(word) = mask.get_mut(bit / 64) {
-            *word |= 1u64 << (bit % 64);
-        }
-    }
-
-    set(&mut empty_sky, 0);
-    set(&mut empty_block, 0);
-    for section in 0..sections {
-        set(&mut sky_mask, section + 1);
-        set(&mut block_mask, section + 1);
-    }
-    set(&mut empty_sky, sections + 1);
-    set(&mut empty_block, sections + 1);
-
-    let sky_arrays = sky_mask.iter().map(|word| word.count_ones() as usize).sum();
-    let block_arrays = block_mask
-        .iter()
-        .map(|word| word.count_ones() as usize)
-        .sum();
-    let capacity = (sections * 4096 * 2) + (words * 4 * 9) + 16;
-    let mut out = axion_protocol::Writer::with_capacity(capacity);
-    out.write_varint(cx).write_varint(cz);
-    for mask in [&sky_mask, &block_mask, &empty_sky, &empty_block] {
-        out.write_varint(mask.len() as i32);
-        for word in mask {
-            out.write_i64(*word as i64);
-        }
-    }
-    out.write_varint(sky_arrays as i32);
-    for _ in 0..sky_arrays {
-        out.write_byte_array(&[0xff; 2048]);
-    }
-    out.write_varint(block_arrays as i32);
-    for _ in 0..block_arrays {
-        out.write_byte_array(&[0x00; 2048]);
-    }
-    out.into_inner()
-}
-
 fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), String> {
     let Some(profile) = connection.profile() else {
         return Err("login profile missing".to_owned());
@@ -1661,7 +1608,7 @@ fn enter_play(shared: &SharedState, connection: &Arc<Connection>) -> Result<(), 
                 shared,
                 connection,
                 packets::play::UPDATE_LIGHT,
-                update_light_body(cx, cz, sections),
+                packets::play_update_light(cx, cz, sections),
             );
             chunks += 1;
         }
@@ -1907,7 +1854,7 @@ fn disconnect(connection: &Connection, shared: &SharedState, reason: &str) {
 mod tests {
     use super::*;
     use axion_api::{EVENT_SERVER_STARTING, EVENT_SERVER_STOPPED, EVENT_SERVER_STOPPING};
-    use axion_protocol::{Cursor, FrameDecoder, Writer, MAX_FRAME_LEN};
+    use axion_protocol::{FrameDecoder, Writer, MAX_FRAME_LEN};
     use std::io::Write;
     use std::net::{IpAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
@@ -3052,34 +2999,5 @@ mod tests {
         handle.join().unwrap();
         std::fs::remove_dir_all(&plugins_dir).unwrap();
         std::fs::remove_dir_all(&data_root).unwrap();
-    }
-
-    #[test]
-    fn update_light_body_uses_protocol_bit_sets() {
-        let body = update_light_body(-3, 7, 24);
-        let mut cursor = Cursor::new(&body);
-        assert_eq!(cursor.read_varint().unwrap(), -3);
-        assert_eq!(cursor.read_varint().unwrap(), 7);
-
-        let mut masks = [0u64; 4];
-        for mask in &mut masks {
-            assert_eq!(cursor.read_varint().unwrap(), 1);
-            *mask = cursor.read_i64().unwrap() as u64;
-        }
-        let expected_daylight = ((1u64 << 25) - 1) ^ 1;
-        assert_eq!(masks[0], expected_daylight);
-        assert_eq!(masks[1], expected_daylight);
-        assert_eq!(masks[2], 1 | (1u64 << 25));
-        assert_eq!(masks[3], 1 | (1u64 << 25));
-
-        assert_eq!(cursor.read_varint().unwrap(), 24);
-        for _ in 0..24 {
-            assert_eq!(cursor.read_byte_array().unwrap().len(), 2048);
-        }
-        assert_eq!(cursor.read_varint().unwrap(), 24);
-        for _ in 0..24 {
-            assert_eq!(cursor.read_byte_array().unwrap().len(), 2048);
-        }
-        assert!(cursor.is_empty());
     }
 }

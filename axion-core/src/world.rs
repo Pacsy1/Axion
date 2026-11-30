@@ -978,9 +978,8 @@ impl ChunkColumn {
         self.heightmaps.encode(&mut out)?;
         out.write_byte_array(&self.encode_chunk_data()?);
         out.write_varint(0); // block entities
-                             // Light masks are BitSets; zero longs means an empty mask.
         for _ in 0..4 {
-            out.write_varint(0); // empty light mask
+            out.write_byte_array(&[]); // empty light masks
         }
         out.write_varint(0).write_varint(0); // no light arrays
         Ok(out.into_inner())
